@@ -1,12 +1,17 @@
-use gpui::{FocusHandle, KeyDownEvent, Task, Window, div, prelude::*, px, rems};
-use koma_core::{AppConfig, ComicDetail};
-use koma_storage::ConfigStore;
+use std::collections::{HashMap, HashSet};
 
-use super::{detail::OpenTarget, library::Library, pages, reader::ReaderView};
+use gpui::{FocusHandle, KeyDownEvent, Task, Window, div, prelude::*, px, rems};
+use koma_core::{AppConfig, ComicDetail, ComicId, FavoriteImage, ReadingProgress};
+use koma_storage::{AppPaths, ConfigStore};
+
+use super::{
+    detail::OpenTarget, favorites::Gallery, library::Library, pages, persistence::Persistence,
+    reader::ReaderView,
+};
 use crate::{
     media::MediaWindow,
     router::{NavigationHistory, Route},
-    theme::{TEXT_BODY, ThemePalette},
+    theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
     ui,
 };
 
@@ -25,12 +30,22 @@ pub struct AppShell {
     pub(crate) media: MediaWindow,
     pub(super) installed_fonts: Vec<String>,
     pub(super) settings: pages::SettingsState,
+    pub(super) favorite_comic_ids: HashSet<ComicId>,
+    pub(super) reading_progress: HashMap<ComicId, ReadingProgress>,
+    pub(super) favorite_images: Vec<FavoriteImage>,
+    pub(super) gallery: Gallery,
+    pub(super) persistence: Persistence,
     pending_save: Option<Task<()>>,
     save_error: Option<String>,
 }
 
 impl AppShell {
-    pub fn new(config: AppConfig, store: ConfigStore, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        config: AppConfig,
+        store: ConfigStore,
+        paths: &AppPaths,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let installed_fonts = cx.text_system().all_font_names();
         let mut shell = Self {
             media: MediaWindow::new(config.decode_cache_mib),
@@ -47,9 +62,15 @@ impl AppShell {
             focus_handle: cx.focus_handle(),
             settings: pages::SettingsState::new(cx, &installed_fonts),
             installed_fonts,
+            favorite_comic_ids: HashSet::new(),
+            reading_progress: HashMap::new(),
+            favorite_images: Vec::new(),
+            gallery: Gallery::default(),
+            persistence: Persistence::default(),
             pending_save: None,
             save_error: None,
         };
+        shell.start_database(paths.library_db(), paths.favorite_images_dir(), cx);
         if !shell.config.library_roots.is_empty() {
             shell.refresh(cx);
         }
@@ -60,14 +81,16 @@ impl AppShell {
         self.focus_handle.clone()
     }
 
-    pub fn take_pending_save(&mut self) -> Option<Task<()>> {
-        self.pending_save.take()
+    pub fn take_pending_saves(&mut self, cx: &mut Context<Self>) -> [Option<Task<()>>; 2] {
+        self.flush_progress(cx);
+        [self.pending_save.take(), self.persistence.pending.take()]
     }
 
     pub fn change_config(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut AppConfig)) {
         change(&mut self.config);
         if let Some(reader) = &mut self.reader {
             reader.set_mode(self.config.default_reading_mode);
+            self.schedule_progress(cx);
         }
         cx.notify();
 
@@ -117,6 +140,7 @@ impl AppShell {
         self.context_menu.dismiss();
         self.library.managing = false;
         self.settings.close_picker();
+        self.gallery.lightbox = None;
         self.sidebar_drag = None;
     }
 
@@ -125,6 +149,7 @@ impl AppShell {
         window.focus(&self.focus_handle, cx);
         self.opening = None;
         self.open_error = None;
+        self.flush_progress(cx);
         self.reader = None;
         match self.history.current() {
             Route::ComicDetail(id) | Route::Reader { comic_id: id, .. }
@@ -136,7 +161,7 @@ impl AppShell {
             Route::Reader {
                 comic_id,
                 chapter_id,
-            } => self.load_pages(comic_id.clone(), chapter_id.clone(), cx),
+            } => self.load_pages(comic_id.clone(), chapter_id.clone(), None, cx),
             Route::ComicDetail(_) => {}
             _ => self.detail = None,
         }
@@ -155,6 +180,7 @@ impl Render for AppShell {
             .as_ref()
             .map_or(self.config.sidebar_width_px, ui::SidebarDrag::width);
         let content = match self.history.current() {
+            Route::FavoriteImages => self.favorites_view(palette, window, cx).into_any_element(),
             Route::Library => self.library_view(palette, window, cx).into_any_element(),
             Route::ComicDetail(_) => self.detail_view(palette, window, cx).into_any_element(),
             Route::Reader { .. } => self.reader_view(palette, window, cx).into_any_element(),
@@ -172,21 +198,35 @@ impl Render for AppShell {
             .min_h_0()
             .overflow_hidden()
             .child(content)
-            .when_some(self.save_error.clone(), |el, message| {
-                el.child(
-                    div()
-                        .id("save-error")
-                        .absolute()
-                        .bottom_0()
-                        .w_full()
-                        .max_h(px(112.))
-                        .overflow_y_scroll()
-                        .px(px(28.))
-                        .py(px(10.))
-                        .bg(palette.surface)
-                        .child(message),
-                )
-            });
+            .when_some(
+                self.persistence
+                    .error
+                    .clone()
+                    .or_else(|| self.save_error.clone()),
+                |el, message| {
+                    el.child(
+                        div()
+                            .id("save-error")
+                            .occlude()
+                            .text_size(rems(TEXT_CONTROL))
+                            .on_click(cx.listener(|shell, _, _, cx| {
+                                if shell.persistence.error.take().is_none() {
+                                    shell.save_error = None;
+                                }
+                                cx.notify();
+                            }))
+                            .absolute()
+                            .bottom_0()
+                            .w_full()
+                            .max_h(px(112.))
+                            .overflow_y_scroll()
+                            .px(px(28.))
+                            .py(px(10.))
+                            .bg(palette.surface)
+                            .child(message),
+                    )
+                },
+            );
 
         div()
             .track_focus(&self.focus_handle)
@@ -214,17 +254,14 @@ impl Render for AppShell {
                 {
                     shell.choose_paths(!event.keystroke.modifiers.shift, cx);
                     cx.stop_propagation();
+                } else if shell.gallery.lightbox.is_some() {
+                    shell.gallery_key(event, cx);
                 } else if matches!(shell.history.current(), Route::Reader { .. }) {
                     shell.reader_key(event, window, cx);
                 }
             }))
             .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
-                if let Some(chosen) = shell.settings.handle_key(
-                    &event.keystroke.key,
-                    event.keystroke.modifiers.shift,
-                    window,
-                    cx,
-                ) {
+                if let Some(chosen) = shell.settings.handle_key(&event.keystroke, window, cx) {
                     let family = chosen.into_option();
                     shell.change_config(cx, |config| config.font.ui_family = family);
                 }

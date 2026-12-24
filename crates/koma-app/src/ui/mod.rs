@@ -19,10 +19,11 @@ pub fn popover(id: &'static str, palette: ThemePalette) -> Stateful<Div> {
         .id(id)
         .flex()
         .flex_col()
-        .rounded(px(10.))
+        .rounded(px(12.))
         .border_1()
-        .border_color(palette.rule_strong)
-        .bg(palette.elevated)
+        .border_color(palette.popover_border)
+        .bg(palette.popover_bg)
+        .text_color(palette.ink)
         .shadow(vec![
             BoxShadow::new(px(0.), px(5.), palette.shadow.into()).blur_radius(px(18.)),
         ])

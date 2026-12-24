@@ -1,13 +1,16 @@
-use std::ops::Range;
+use std::{ops::Range, path::Path, time::Duration};
 
 use gpui::{
-    Div, ImageSource, KeyDownEvent, MouseButton, ObjectFit, Pixels, Point, ScrollDelta,
-    ScrollEvent, ScrollHandle, Size, Window, WindowControlArea, div, img, point, prelude::*, px,
-    rems, size,
+    Div, KeyDownEvent, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle, Size,
+    Task, Window, WindowControlArea, div, point, prelude::*, px, rems, size,
 };
-use koma_core::{ChapterId, ComicId, PageRef, ReaderState, ReadingAxis, ReadingMode};
+use koma_core::{
+    ChapterId, ComicId, FavoriteImage, FavoriteImageId, PageLocation, PageRef, ReaderState,
+    ReadingAxis, ReadingMode, ReadingProgress, model::PageId,
+};
+use koma_storage::{FavoriteImageMeta, LibraryDb, LocalPageReader, content_hash_hex};
 
-use super::{AppShell, pages};
+use super::{AppShell, pages, persistence::timestamp};
 use crate::{
     media::MediaWindow,
     theme::{TEXT_CONTROL, ThemePalette},
@@ -22,6 +25,8 @@ pub(super) struct ReaderView {
     strip: Strip,
     mounted: Range<usize>,
     pending_target: Option<usize>,
+    fraction: f32,
+    hint: Option<(&'static str, Task<()>)>,
     turn_pixels: f32,
 }
 
@@ -97,7 +102,7 @@ fn known_aspect(page: &PageRef) -> Option<f32> {
     }
 }
 
-fn fitted(view: Size<f32>, aspect: f32, zoom: f32) -> Size<f32> {
+pub(super) fn fitted(view: Size<f32>, aspect: f32, zoom: f32) -> Size<f32> {
     let width = view.width.min(view.height * aspect) * zoom;
     size(width, width / aspect)
 }
@@ -146,16 +151,45 @@ impl ReaderView {
         title: String,
         pages: Vec<PageRef>,
         mode: ReadingMode,
+        (index, fraction): (usize, f32),
     ) -> Self {
+        let state = ReaderState::new(comic, chapter, pages.len(), index, mode);
+        let current = state.current_page();
         Self {
-            state: ReaderState::new(comic, chapter, pages.len(), 0, mode),
+            state,
             title,
             pages,
             scroll: ScrollHandle::new(),
             strip: Strip::default(),
             mounted: 0..0,
-            pending_target: Some(0),
+            pending_target: Some(current),
+            fraction: if mode.is_continuous() && current == index && fraction.is_finite() {
+                fraction.clamp(0., 1.)
+            } else {
+                0.
+            },
+            hint: None,
             turn_pixels: 0.,
+        }
+    }
+
+    fn page_id(&self) -> PageId {
+        let snapshot = self.state.snapshot();
+        PageId {
+            comic_id: snapshot.comic_id,
+            chapter_id: snapshot.chapter_id,
+            index: snapshot.current_page,
+        }
+    }
+
+    pub(super) fn progress(&self) -> ReadingProgress {
+        let id = self.page_id();
+        ReadingProgress {
+            comic_id: id.comic_id,
+            chapter_id: id.chapter_id,
+            page_index: id.index,
+            scroll_fraction: self.fraction,
+            updated_at_unix: timestamp(),
         }
     }
 
@@ -172,7 +206,9 @@ impl ReaderView {
     }
 
     fn anchor_current(&mut self) {
+        self.hint = None;
         self.pending_target = Some(self.state.current_page());
+        self.fraction = 0.;
         self.turn_pixels = 0.;
     }
 
@@ -211,7 +247,19 @@ impl ReaderView {
             ReadingAxis::Horizontal => -offset.x,
             ReadingAxis::Vertical => -offset.y,
         };
-        self.set_current(self.strip.page_at(f32::from(distance)));
+        if !self.strip.edges.is_empty() {
+            self.follow_offset(f32::from(distance));
+        }
+    }
+
+    fn follow_offset(&mut self, distance: f32) {
+        let page = self.strip.page_at(distance);
+        if page != self.state.current_page() {
+            self.hint = None;
+        }
+        self.set_current(page);
+        self.fraction =
+            ((distance - self.strip.edges[page]) / self.strip.extent(page)).clamp(0., 1.);
     }
 
     fn wheel(&mut self, event: &ScrollEvent) {
@@ -344,17 +392,7 @@ impl ReaderView {
             .h(dimensions.height)
             .overflow_hidden();
         match media.get(&self.pages[index].location) {
-            Some(Ok(image)) => page
-                .flex()
-                .flex_col()
-                .children(image.tiles.iter().map(|tile| {
-                    let fraction = tile.size(0).height.0 as f32 / image.height as f32;
-                    img(ImageSource::Render(tile.clone()))
-                        .flex_none()
-                        .w_full()
-                        .h(dimensions.height * fraction)
-                        .object_fit(ObjectFit::Fill)
-                })),
+            Some(Ok(image)) => image.paint(page, dimensions.height),
             Some(Err(error)) => page
                 .flex()
                 .items_center()
@@ -417,7 +455,8 @@ impl ReaderView {
         let limit = (self.strip.total() - span).max(0.);
         let aligning = self.pending_target.is_some();
         if let Some(target) = self.pending_target {
-            distance = self.strip.edges[target];
+            // Reapply the logical anchor as estimated pages acquire real dimensions.
+            distance = self.strip.edges[target] + self.fraction * self.strip.extent(target);
             // The trailing pages also determine the clamp near the strip end.
             let through = if distance > limit {
                 self.pages.len()
@@ -429,7 +468,7 @@ impl ReaderView {
             }
         } else if distance < limit {
             // A resize can move a previously clamped selection off screen.
-            self.set_current(self.strip.page_at(distance));
+            self.follow_offset(distance);
         }
         distance = distance.clamp(0., limit);
         let pan = if aligning || resized {
@@ -474,7 +513,199 @@ impl ReaderView {
     }
 }
 
+fn extension(location: &PageLocation) -> Option<&str> {
+    let name = match location {
+        PageLocation::LocalFile { path } => path,
+        PageLocation::ArchiveEntry { entry_name, .. } => entry_name,
+        PageLocation::RemoteUrl { .. } => return None,
+    };
+    Path::new(name).extension()?.to_str()
+}
+
+enum PageFavoriteAction {
+    Toggle(Vec<FavoriteImageId>),
+    Save,
+    Remove(FavoriteImageId),
+}
+
+enum PageFavoriteOutcome {
+    Saved(FavoriteImage),
+    Removed(FavoriteImageId),
+    ContentChanged,
+}
+
+impl PageFavoriteAction {
+    fn apply(
+        self,
+        db: &LibraryDb,
+        local: &LocalPageReader,
+        location: &PageLocation,
+        dimensions: Option<(u32, u32)>,
+        mut meta: FavoriteImageMeta,
+    ) -> anyhow::Result<PageFavoriteOutcome> {
+        let bytes = local.read_page_bytes(location)?;
+        // A page index can point to different bytes after a chapter is edited.
+        let actual_id = || FavoriteImageId(content_hash_hex(&bytes));
+        let removal = match self {
+            Self::Save => None,
+            Self::Toggle(candidates) => {
+                let id = actual_id();
+                candidates.contains(&id).then_some(id)
+            }
+            Self::Remove(candidate) => {
+                if candidate != actual_id() {
+                    return Ok(PageFavoriteOutcome::ContentChanged);
+                }
+                Some(candidate)
+            }
+        };
+        if let Some(id) = removal {
+            db.remove_favorite_image(&id)?;
+            return Ok(PageFavoriteOutcome::Removed(id));
+        }
+        (meta.width, meta.height) = if let Some(size) = dimensions {
+            size
+        } else {
+            let decoded = koma_imaging::decode_bgra8(&bytes)?;
+            (decoded.width, decoded.height)
+        };
+        let image = db.save_favorite_image(&bytes, extension(location), meta)?;
+        Ok(PageFavoriteOutcome::Saved(image))
+    }
+}
+
+fn matches_page(image: &FavoriteImage, page: &PageId) -> bool {
+    image.source_page_index == Some(page.index)
+        && image.source_chapter_id.as_ref() == Some(&page.chapter_id)
+        && image.source_comic_id.as_ref() == Some(&page.comic_id)
+}
+
 impl AppShell {
+    fn saved_page(&self, page: &PageId) -> Option<&FavoriteImage> {
+        self.favorite_images
+            .iter()
+            .find(|image| matches_page(image, page))
+    }
+
+    pub(super) fn page_hint(&mut self, page: &PageId, text: &'static str, cx: &mut Context<Self>) {
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        if reader.page_id() != *page {
+            return;
+        }
+        let timer = cx.background_executor().timer(Duration::from_millis(1600));
+        reader.hint = Some((
+            text,
+            cx.spawn(async move |shell, cx| {
+                timer.await;
+                if let Err(error) = shell.update(cx, |shell, cx| {
+                    if let Some(reader) = &mut shell.reader {
+                        reader.hint = None;
+                        cx.notify();
+                    }
+                }) {
+                    eprintln!("Dismissing page status: {error}");
+                }
+            }),
+        ));
+        cx.notify();
+    }
+
+    fn toggle_page(&mut self, cx: &mut Context<Self>) {
+        let Some(reader) = &self.reader else { return };
+        let page = reader.page_id();
+        let location = reader.pages[page.index].location.clone();
+        let candidate_ids = self
+            .favorite_images
+            .iter()
+            .filter(|image| matches_page(image, &page))
+            .map(|image| image.id.clone())
+            .collect();
+        self.update_reader_page(
+            page,
+            location,
+            PageFavoriteAction::Toggle(candidate_ids),
+            cx,
+        );
+    }
+
+    fn save_reader_page(&mut self, page: PageId, location: PageLocation, cx: &mut Context<Self>) {
+        self.update_reader_page(page, location, PageFavoriteAction::Save, cx);
+    }
+
+    fn remove_reader_page(
+        &mut self,
+        page: PageId,
+        location: PageLocation,
+        candidate_id: FavoriteImageId,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_reader_page(page, location, PageFavoriteAction::Remove(candidate_id), cx);
+    }
+
+    fn update_reader_page(
+        &mut self,
+        page: PageId,
+        location: PageLocation,
+        action: PageFavoriteAction,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.persistence.saving.insert(page.clone()) {
+            return;
+        }
+        let dimensions = self
+            .media
+            .get(&location)
+            .and_then(|result| result.as_ref().ok())
+            .map(|image| image.original_size);
+        let local = self.media.page_reader();
+        let meta = FavoriteImageMeta {
+            source_comic_id: Some(page.comic_id.clone()),
+            source_chapter_id: Some(page.chapter_id.clone()),
+            source_page_index: Some(page.index),
+            source_comic_title: self.detail.as_ref().map(|d| d.summary.title.clone()),
+            added_at_unix: timestamp(),
+            ..FavoriteImageMeta::default()
+        };
+        self.write_db(
+            cx,
+            "更新画页收藏",
+            move |db| action.apply(db, &local, &location, dimensions, meta),
+            move |shell, outcome, cx| {
+                shell.persistence.saving.remove(&page);
+                let hint = match outcome {
+                    None => return,
+                    Some(PageFavoriteOutcome::ContentChanged) => "当前页内容已变化，保留原收藏",
+                    Some(PageFavoriteOutcome::Removed(id)) => {
+                        shell.forget_image(&id);
+                        "已取消收藏"
+                    }
+                    Some(PageFavoriteOutcome::Saved(image)) => {
+                        // Identical bytes retain the first source and original metadata.
+                        let hint = if matches_page(&image, &page) {
+                            "已收藏当前页"
+                        } else {
+                            "相同画页已收藏"
+                        };
+                        if !shell
+                            .favorite_images
+                            .iter()
+                            .any(|saved| saved.id == image.id)
+                        {
+                            shell.favorite_images.insert(0, image);
+                            if let Some(index) = &mut shell.gallery.lightbox {
+                                *index += 1;
+                            }
+                        }
+                        hint
+                    }
+                };
+                shell.page_hint(&page, hint, cx);
+            },
+        );
+    }
+
     fn reader_menu(&self, position: Point<Pixels>) -> ContextMenu {
         let mut menu = ContextMenu::new(position);
         if let Some(reader) = &self.reader {
@@ -494,7 +725,25 @@ impl AppShell {
             } else {
                 "显示顶栏"
             };
+            let page = reader.page_id();
+            let location = reader.pages[page.index].location.clone();
+            let candidate = self.saved_page(&page);
+            menu = if self.persistence.saving.contains(&page)
+                || candidate.is_some_and(|image| self.persistence.removing.contains(&image.id))
+            {
+                menu.disabled_item("正在更新收藏…")
+            } else if let Some(candidate) = candidate {
+                let id = candidate.id.clone();
+                menu.item("取消收藏当前页", move |shell, _, cx| {
+                    shell.remove_reader_page(page.clone(), location.clone(), id.clone(), cx);
+                })
+            } else {
+                menu.item("收藏当前页", move |shell, _, cx| {
+                    shell.save_reader_page(page.clone(), location.clone(), cx);
+                })
+            };
             menu = menu
+                .separator()
                 .item(axis_label, move |shell, _, cx| {
                     shell.change_config(cx, |config| {
                         config.default_reading_mode = mode.with_axis(axis);
@@ -520,6 +769,7 @@ impl AppShell {
     fn reader_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(reader) = &mut self.reader {
             reader.command(command);
+            self.schedule_progress(cx);
             window.focus(&self.focus_handle(), cx);
             cx.notify();
         }
@@ -534,6 +784,13 @@ impl AppShell {
         let key = event.keystroke.key.as_str();
         if key == "escape" {
             self.back(window, cx);
+        } else if key.eq_ignore_ascii_case("f")
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+        {
+            if !event.is_held {
+                self.toggle_page(cx);
+            }
         } else if let Some(reader) = &self.reader
             && let Some(command) = shortcut(key, reader.state.mode().axis())
         {
@@ -568,6 +825,7 @@ impl AppShell {
         if reader.hud_visible() {
             view.height -= 36.;
         }
+        let before = (reader.state.current_page(), reader.fraction);
         reader.prepare(view, &mut self.media, window, cx);
         let continuous = reader.state.mode().is_continuous();
         let content = if continuous {
@@ -579,6 +837,7 @@ impl AppShell {
             .on_scroll(cx.listener(|shell, event: &ScrollEvent, _, cx| {
                 if let Some(reader) = &mut shell.reader {
                     reader.wheel(event);
+                    shell.schedule_progress(cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -599,15 +858,42 @@ impl AppShell {
                     }),
                 )
             });
-        canvas.child(
-            div()
-                .id("reader")
-                .size_full()
-                .overflow_x_scroll()
-                .overflow_y_scroll()
-                .track_scroll(&reader.scroll)
-                .child(content),
-        )
+        let scroll = reader.scroll.clone();
+        let hint = reader.hint.as_ref().map(|(text, _)| *text);
+        if before.0 != reader.state.current_page()
+            || (before.1 - reader.fraction).abs() > f32::EPSILON
+        {
+            self.schedule_progress(cx);
+        }
+        canvas
+            .child(
+                div()
+                    .id("reader")
+                    .size_full()
+                    .overflow_x_scroll()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .child(content),
+            )
+            .when_some(hint, |el, text| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(30.))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .rounded_full()
+                                .bg(palette.popover_bg)
+                                .px(px(14.))
+                                .py(px(6.))
+                                .text_size(rems(TEXT_CONTROL))
+                                .child(text),
+                        ),
+                )
+            })
     }
 
     pub(super) fn reader_hud(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
@@ -726,6 +1012,10 @@ mod tests {
     }
 
     fn reader(count: usize, mode: ReadingMode) -> ReaderView {
+        reader_at(count, mode, (0, 0.))
+    }
+
+    fn reader_at(count: usize, mode: ReadingMode, position: (usize, f32)) -> ReaderView {
         ReaderView::new(
             ComicId {
                 source_id: SourceId::local(),
@@ -735,7 +1025,124 @@ mod tests {
             String::new(),
             (0..count).map(page).collect(),
             mode,
+            position,
         )
+    }
+
+    #[test]
+    fn progress_survives_estimated_dimensions_on_both_axes() {
+        let view = size(200., 200.);
+        for mode in [
+            ReadingMode::HorizontalContinuous,
+            ReadingMode::VerticalContinuous,
+        ] {
+            let mut reader = reader_at(20, mode, (5, 0.375));
+            reader.pages[3].width = None;
+            reader.pages[5].width = None;
+            reader.layout_strip(view, false);
+            let saved = reader.progress();
+            assert_eq!(saved.page_index, 5);
+            assert!((saved.scroll_fraction - 0.375).abs() < f32::EPSILON);
+            reader.pages[5].width = Some(800);
+            reader.layout_strip(view, true);
+            reader.pages[3].width = Some(400);
+            reader.layout_strip(view, true);
+            let (distance, moved) = if mode == ReadingMode::HorizontalContinuous {
+                (-reader.scroll.offset().x, point(px(-650.), px(0.)))
+            } else {
+                (-reader.scroll.offset().y, point(px(0.), px(-2150.)))
+            };
+            assert_eq!(distance, px(reader.strip.edges[5] + 75.));
+            reader.scroll_strip(moved);
+            assert!((reader.progress().scroll_fraction - 0.75).abs() < f32::EPSILON);
+            reader.command(Command::Next);
+            assert_eq!(reader.progress().page_index, 6);
+            assert!(reader.progress().scroll_fraction.abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn shorter_chapter_clamps_resume_and_discards_invalid_fraction() {
+        let reader = reader_at(4, ReadingMode::VerticalContinuous, (9, 0.5));
+        assert_eq!(reader.progress().page_index, 3);
+        assert!(reader.progress().scroll_fraction.abs() < f32::EPSILON);
+        let reader = reader_at(4, ReadingMode::VerticalContinuous, (1, f32::NAN));
+        assert!(reader.progress().scroll_fraction.abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn changed_page_preserves_original_favorite_and_toggles_only_matching_bytes()
+    -> anyhow::Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("koma-page-{}-{}", std::process::id(), timestamp()));
+        std::fs::create_dir(&root)?;
+        let db = LibraryDb::open(root.join("library.sqlite"), root.join("gallery"))?;
+        let path = root.join("page.png");
+        let location = PageLocation::LocalFile {
+            path: path.to_string_lossy().into_owned(),
+        };
+        let local = LocalPageReader::new();
+        let page = reader(1, ReadingMode::HorizontalPaged).page_id();
+        let apply = |action: PageFavoriteAction| {
+            action.apply(
+                &db,
+                &local,
+                &location,
+                None,
+                FavoriteImageMeta {
+                    source_comic_id: Some(page.comic_id.clone()),
+                    source_chapter_id: Some(page.chapter_id.clone()),
+                    source_page_index: Some(page.index),
+                    ..FavoriteImageMeta::default()
+                },
+            )
+        };
+
+        image::RgbaImage::new(2, 2).save(&path)?;
+        let original_bytes = std::fs::read(&path)?;
+        let original = FavoriteImageId(content_hash_hex(&original_bytes));
+        apply(PageFavoriteAction::Save)?;
+        image::RgbaImage::new(3, 2).save(&path)?;
+        let current = FavoriteImageId(content_hash_hex(&std::fs::read(&path)?));
+        assert!(matches!(
+            apply(PageFavoriteAction::Remove(original.clone()))?,
+            PageFavoriteOutcome::ContentChanged
+        ));
+        assert!(matches!(
+            apply(PageFavoriteAction::Toggle(vec![original.clone()]))?,
+            PageFavoriteOutcome::Saved(image) if image.id == current
+        ));
+        // A save requested before the toggle completed must stay a save.
+        apply(PageFavoriteAction::Save)?;
+        let images = db.list_favorite_images()?;
+        assert_eq!(images.len(), 2);
+        assert!(images.iter().all(|image| matches_page(image, &page)));
+        assert!(images.iter().any(|image| image.id == current));
+        assert!(matches!(
+            apply(PageFavoriteAction::Toggle(vec![original.clone(), current.clone()]))?,
+            PageFavoriteOutcome::Removed(id) if id == current
+        ));
+        let remaining = db.list_favorite_images()?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, original);
+        assert_eq!(
+            std::fs::read(&remaining[0].local_file_path)?,
+            original_bytes
+        );
+        drop(db);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn archive_image_uses_entry_extension() {
+        assert_eq!(
+            extension(&PageLocation::ArchiveEntry {
+                archive_path: "book.cbz".into(),
+                entry_name: "02/001.WebP".into()
+            }),
+            Some("WebP")
+        );
     }
 
     #[test]

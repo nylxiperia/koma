@@ -16,7 +16,8 @@ use views::AppShell;
 
 fn main() -> Result<()> {
     let smoke = std::env::args_os().skip(1).any(|arg| arg == "--smoke");
-    let store = ConfigStore::new(AppPaths::discover()?.config_file());
+    let paths = AppPaths::discover()?;
+    let store = ConfigStore::new(paths.config_file());
     let config = store.load()?;
     let result = Rc::new(Cell::new(None));
     let outcome = result.clone();
@@ -47,7 +48,7 @@ fn main() -> Result<()> {
             let completed = outcome.clone();
             let opening = cx.open_window(options, move |window, cx| {
                 let shell = cx.new(|cx| {
-                    let shell = AppShell::new(config, store, cx);
+                    let shell = AppShell::new(config, store, &paths, cx);
                     window.focus(&shell.focus_handle(), cx);
                     shell
                 });
@@ -91,13 +92,13 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-// Keep the shell alive until the last queued settings write finishes.
+// Keep the shell alive until the settings and library writes finish.
 fn quit_on_last_window(root: Entity<AppShell>, cx: &App) {
     cx.on_window_closed(move |cx, _| {
         if cx.windows().is_empty() {
-            let pending = root.update(cx, |shell, _| shell.take_pending_save());
+            let pending = root.update(cx, AppShell::take_pending_saves);
             cx.spawn(async move |cx| {
-                if let Some(save) = pending {
+                for save in pending.into_iter().flatten() {
                     save.await;
                 }
                 cx.update(|cx| cx.quit());

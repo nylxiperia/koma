@@ -1,9 +1,9 @@
-use std::rc::Rc;
+use std::{ops::Range, rc::Rc};
 
 use gpui::{
-    Anchor, AnchoredPositionMode, App, Bounds, FocusHandle, ScrollStrategy,
-    UniformListScrollHandle, Window, anchored, deferred, div, point, prelude::*, px, rems, size,
-    uniform_list,
+    Anchor, AnchoredPositionMode, App, Bounds, ElementInputHandler, EntityInputHandler,
+    FocusHandle, Pixels, Point, ScrollStrategy, UTF16Selection, UniformListScrollHandle, Window,
+    anchored, canvas, deferred, div, point, prelude::*, px, rems, size, uniform_list,
 };
 
 use super::{AppShell, ThemePalette, button, icon};
@@ -61,7 +61,11 @@ pub(super) fn trigger(
             if shell.settings.picker.is_some() {
                 shell.settings.dismiss_picker(window, cx);
             } else {
-                let picker = FontPicker::new(shell, cx);
+                let picker = FontPicker::new(
+                    shell.config.font.ui_family.as_deref(),
+                    &shell.installed_fonts,
+                    cx,
+                );
                 window.focus(&picker.focus_handle(), cx);
                 shell.settings.picker = Some(picker);
                 cx.notify();
@@ -139,6 +143,9 @@ pub(super) struct FontPicker {
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     options: Rc<[FontOption]>,
+    filtered: Rc<[usize]>,
+    query: String,
+    marked: Option<Range<usize>>,
     active: usize,
 }
 
@@ -148,10 +155,22 @@ struct FontOption {
     selected: bool,
 }
 
+fn filter_choices(options: &[FontOption], query: &str) -> Rc<[usize]> {
+    let query = query.to_lowercase();
+    options
+        .iter()
+        .enumerate()
+        .filter_map(|(i, option)| {
+            (query.is_empty()
+                || option.name.to_lowercase().contains(&query)
+                || (option.family.is_none() && "default".contains(&query)))
+            .then_some(i)
+        })
+        .collect()
+}
+
 impl FontPicker {
-    fn new(shell: &AppShell, cx: &App) -> Self {
-        let current = shell.config.font.ui_family.as_deref();
-        let fonts = &shell.installed_fonts;
+    fn new(current: Option<&str>, fonts: &[String], cx: &App) -> Self {
         let scroll = UniformListScrollHandle::new();
         let options = choices(current, fonts)
             .into_iter()
@@ -181,6 +200,9 @@ impl FontPicker {
         Self {
             focus: cx.focus_handle(),
             scroll,
+            filtered: filter_choices(&options, ""),
+            query: String::new(),
+            marked: None,
             options,
             active,
         }
@@ -190,8 +212,48 @@ impl FontPicker {
         self.focus.clone()
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.query.is_empty()
+    }
+
+    fn refilter(&mut self) {
+        self.filtered = filter_choices(&self.options, &self.query);
+        self.active = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    pub(super) fn erase(&mut self, all: bool, window: &Window) {
+        self.marked = None;
+        if all {
+            self.query.clear();
+        } else {
+            self.query.pop();
+        }
+        self.refilter();
+        window.notify_text_input_changed(&self.focus);
+    }
+
+    fn replace(&mut self, range: Option<Range<usize>>, text: &str, mark: bool) {
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if text.is_empty() && range.is_none() && self.marked.is_none() {
+            return;
+        }
+        let mut units: Vec<_> = self.query.encode_utf16().collect();
+        let range = range
+            .or_else(|| self.marked.clone())
+            .unwrap_or(units.len()..units.len());
+        if units.get(range.clone()).is_none() {
+            return;
+        }
+        self.marked = (mark && !text.is_empty())
+            .then(|| range.start..range.start + text.encode_utf16().count());
+        units.splice(range, text.encode_utf16());
+        self.query = String::from_utf16_lossy(&units);
+        self.refilter();
+    }
+
     pub(super) fn move_focus(&mut self, reverse: bool, window: &mut Window, cx: &mut App) {
-        let count = self.options.len();
+        let count = self.filtered.len();
         if count == 0 {
             return;
         }
@@ -201,11 +263,13 @@ impl FontPicker {
             (self.active + 1) % count
         };
         window.focus(&self.focus, cx);
-        self.scroll.scroll_to_item(self.active, ScrollStrategy::Nearest);
+        self.scroll
+            .scroll_to_item(self.active, ScrollStrategy::Nearest);
     }
 
     pub(super) fn active_family(&self) -> Option<FontChoice> {
-        self.options.get(self.active).map(|option| {
+        self.filtered.get(self.active).map(|&i| {
+            let option = &self.options[i];
             option
                 .family
                 .clone()
@@ -217,10 +281,11 @@ impl FontPicker {
         let options = self.options.clone();
         let active = self.active;
         let shell = cx.entity();
-        let list = uniform_list("font-list", options.len(), move |range, window, _| {
+        let filtered = self.filtered.clone();
+        let list = uniform_list("font-list", filtered.len(), move |range, window, _| {
             range
                 .map(|index| {
-                    let option = &options[index];
+                    let option = &options[filtered[index]];
                     let family = option.family.clone();
                     let highlighted = index == active;
                     button(
@@ -256,7 +321,74 @@ impl FontPicker {
         })
         .track_scroll(&self.scroll)
         .w_full()
-        .h(px(28. * self.options.len().min(10) as f32));
+        .h(px(28. * self.filtered.len().min(10) as f32));
+
+        let focus = self.focus.clone();
+        let entity = cx.entity();
+        let search = div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .h(px(28.))
+            .mx(px(3.))
+            .my(px(4.))
+            .pl(px(10.))
+            .pr(px(3.))
+            .gap(px(7.))
+            .rounded_full()
+            .bg(palette.surface)
+            .child(icon(
+                "M17 17l4 4 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0",
+                palette.muted,
+                14.,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, (), window, cx| {
+                                window.handle_input(
+                                    &focus,
+                                    ElementInputHandler::new(bounds, entity),
+                                    cx,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .when(self.is_empty(), |el| {
+                        el.text_color(palette.muted).child("搜索字体…")
+                    })
+                    .when(!self.is_empty(), |el| {
+                        el.text_ellipsis_middle().child(self.query.clone())
+                    }),
+            )
+            .when(!self.is_empty(), |el| {
+                el.child(
+                    button(
+                        "clear-query",
+                        "清除搜索",
+                        palette,
+                        true,
+                        cx.listener(|shell, _, window, cx| {
+                            if let Some(picker) = &mut shell.settings.picker {
+                                window.focus(&picker.focus, cx);
+                                picker.erase(true, window);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .size(px(22.))
+                    .justify_center()
+                    .text_color(palette.muted)
+                    .child("×"),
+                )
+            });
 
         popover("font-picker", palette)
             .track_focus(&self.focus)
@@ -271,13 +403,156 @@ impl FontPicker {
                     }
                 }),
             )
-            .child(list)
+            .child(search)
+            .when(self.filtered.is_empty(), |el| {
+                el.child(
+                    div()
+                        .py(px(16.))
+                        .text_center()
+                        .text_color(palette.muted)
+                        .child("无匹配字体"),
+                )
+            })
+            .when(!self.filtered.is_empty(), |el| el.child(list))
+    }
+}
+
+// GPUI sends both ordinary character input and IME commits through this handler.
+// Only register it while the floating picker owns focus.
+impl EntityInputHandler for AppShell {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let units: Vec<_> = self
+            .settings
+            .picker
+            .as_ref()?
+            .query
+            .encode_utf16()
+            .collect();
+        Some(String::from_utf16_lossy(units.get(range)?))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self.settings.picker.as_ref()?.query.encode_utf16().count();
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.settings.picker.as_ref()?.marked.clone()
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(picker) = &mut self.settings.picker {
+            picker.marked = None;
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Windows can report Ctrl+Alt for printable AltGr input.
+        if let Some(picker) = &mut self.settings.picker {
+            picker.replace(range, text, false);
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(picker) = &mut self.settings.picker {
+            picker.replace(range, text, true);
+            cx.notify();
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.settings.picker.as_ref()?.query.encode_utf16().count())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{choices, label};
+    use super::{FontOption, FontPicker, choices, filter_choices, label};
+
+    #[test]
+    fn altgr_text_filters_fonts_and_control_input_preserves_selection() {
+        gpui_platform::headless().run(|cx| {
+            let fonts = ["Łódź", "Mały"].map(str::to_owned);
+            let mut picker = FontPicker::new(None, &fonts, cx);
+            picker.replace(None, "ł", false);
+            assert_eq!(picker.query, "ł");
+            assert_eq!(picker.filtered.len(), 2);
+            picker.active = 1;
+            picker.replace(None, "\u{1}\r\n", false);
+            assert_eq!(picker.query, "ł");
+            assert_eq!(picker.active, 1);
+            picker.replace(Some(0..1), "", false);
+            assert!(picker.is_empty());
+            cx.quit();
+        });
+    }
+
+    #[test]
+    fn search_matches_substrings_and_default_alias_in_display_order() {
+        let fonts = ["Noto Sans SC", "思源宋体", "Zeta Sans"].map(str::to_owned);
+        let options: Vec<_> = choices(None, &fonts)
+            .into_iter()
+            .map(|family| FontOption {
+                family: family.map(str::to_owned),
+                name: label(family, &fonts),
+                selected: false,
+            })
+            .collect();
+        for (query, matches) in [
+            ("", &[0, 1, 2, 3][..]),
+            ("系统", &[0]),
+            ("DeFaULT", &[0]),
+            ("sAnS", &[1, 2]),
+            ("o s", &[1]),
+            ("宋体", &[3]),
+            ("missing", &[]),
+        ] {
+            assert_eq!(&*filter_choices(&options, query), matches);
+        }
+    }
 
     #[test]
     fn lists_every_family_in_alphabetical_order_after_system_default() {

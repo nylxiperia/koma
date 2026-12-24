@@ -60,11 +60,9 @@ pub(super) fn page(
         .pt(px(36.))
         .pb(px(56.));
     let (note, art) = match route {
-        Route::Library | Route::ComicDetail(_) | Route::Reader { .. } => return viewport,
-        Route::FavoriteImages => (
-            "阅读时收藏的画页会保存在这里。",
-            "M12 21C9 18 2 13 2 8a5.5 5.5 0 0 1 10-3 5.5 5.5 0 0 1 10 3c0 5-7 10-10 13z",
-        ),
+        Route::Library | Route::FavoriteImages | Route::ComicDetail(_) | Route::Reader { .. } => {
+            return viewport;
+        }
         Route::Explore => (
             "图源中的漫画会显示在这里。",
             "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M16 8l-2.5 5.5L8 16l2.5-5.5z",
@@ -151,34 +149,32 @@ impl SettingsState {
 
     pub fn handle_key(
         &mut self,
-        key: &str,
-        shift: bool,
+        stroke: &gpui::Keystroke,
         window: &mut Window,
         cx: &mut Context<AppShell>,
     ) -> Option<fonts::FontChoice> {
+        let key = stroke.key.as_str();
+        let shift = stroke.modifiers.shift;
         if let Some(picker) = &mut self.picker {
+            if stroke.modifiers.alt || (stroke.modifiers.control && key != "backspace") {
+                return None;
+            }
             match key {
-                "escape" => self.dismiss_picker(window, cx),
-                "tab" => {
-                    picker.move_focus(shift, window, cx);
-                    cx.notify();
+                "escape" if picker.is_empty() => self.dismiss_picker(window, cx),
+                "escape" | "backspace" => picker.erase(key == "escape", window),
+                "tab" | "up" | "down" => {
+                    picker.move_focus(key == "up" || (key == "tab" && shift), window, cx);
                 }
-                "up" => {
-                    picker.move_focus(true, window, cx);
-                    cx.notify();
-                }
-                "down" => {
-                    picker.move_focus(false, window, cx);
-                    cx.notify();
-                }
-                "enter" | "space" => {
-                    let chosen = picker.active_family();
-                    self.dismiss_picker(window, cx);
+                "enter" => {
                     cx.stop_propagation();
-                    return chosen;
+                    let chosen = picker.active_family()?;
+                    self.dismiss_picker(window, cx);
+                    return Some(chosen);
                 }
+                // Native text commits include spaces and composed characters.
                 _ => return None,
             }
+            cx.notify();
             cx.stop_propagation();
         } else if key == "tab" {
             if shift {

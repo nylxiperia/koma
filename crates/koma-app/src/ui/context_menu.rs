@@ -11,7 +11,7 @@ use crate::{theme::ThemePalette, views::AppShell};
 type Action = dyn Fn(&mut AppShell, &mut Window, &mut Context<AppShell>);
 
 enum Entry {
-    Item(&'static str, Rc<Action>),
+    Item(&'static str, Option<Rc<Action>>),
     Separator,
 }
 
@@ -34,7 +34,12 @@ impl ContextMenu {
         label: &'static str,
         action: impl Fn(&mut AppShell, &mut Window, &mut Context<AppShell>) + 'static,
     ) -> Self {
-        self.entries.push(Entry::Item(label, Rc::new(action)));
+        self.entries.push(Entry::Item(label, Some(Rc::new(action))));
+        self
+    }
+
+    pub fn disabled_item(mut self, label: &'static str) -> Self {
+        self.entries.push(Entry::Item(label, None));
         self
     }
 
@@ -93,8 +98,9 @@ impl ContextMenu {
                             ("context-action", i),
                             *label,
                             palette,
-                            true,
+                            action.is_some(),
                             cx.listener(move |shell, _, window, cx| {
+                                let Some(action) = &action else { return };
                                 cx.stop_propagation();
                                 window.focus(&shell.focus_handle(), cx);
                                 action(shell, window, cx);

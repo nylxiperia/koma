@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use gpui::{App, RenderImage, Window, prelude::*};
+use gpui::{App, Div, ImageSource, ObjectFit, Pixels, RenderImage, Window, img, prelude::*};
 use image::{Frame, RgbaImage};
 use koma_core::PageLocation;
 use koma_imaging::{
@@ -25,12 +25,27 @@ struct Pipeline {
 const TEXTURE_LIMIT: u32 = 16_384;
 
 pub struct RenderedPage {
+    pub original_size: (u32, u32),
     pub width: u32,
     pub height: u32,
     pub tiles: Vec<Arc<RenderImage>>,
 }
 
 impl RenderedPage {
+    pub fn paint(&self, frame: Div, height: Pixels) -> Div {
+        frame
+            .flex()
+            .flex_col()
+            .children(self.tiles.iter().map(|tile| {
+                let fraction = tile.size(0).height.0 as f32 / self.height as f32;
+                img(ImageSource::Render(tile.clone()))
+                    .flex_none()
+                    .w_full()
+                    .h(height * fraction)
+                    .object_fit(ObjectFit::Fill)
+            }))
+    }
+
     fn new(decoded: &DecodedImage) -> Result<Self, String> {
         let resized;
         let image = if decoded.width > TEXTURE_LIMIT {
@@ -62,6 +77,7 @@ impl RenderedPage {
             tiles.push(Arc::new(RenderImage::new(smallvec![Frame::new(pixels)])));
         }
         Ok(Self {
+            original_size: (decoded.width, decoded.height),
             width,
             height,
             tiles,
@@ -129,6 +145,10 @@ impl MediaWindow {
             loading: HashSet::new(),
             prefetched: HashSet::new(),
         }
+    }
+
+    pub fn page_reader(&self) -> LocalPageReader {
+        self.pipeline.reader.clone()
     }
 
     pub fn reset(&mut self, budget: u32, cx: &mut App) {
