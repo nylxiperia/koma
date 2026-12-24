@@ -127,6 +127,7 @@ mod tests {
             },
             default_reading_mode: ReadingMode::VerticalContinuous,
             sidebar_collapsed: true,
+            sidebar_width_px: 210.0,
             library_roots: vec!["D:\\Manga".to_owned()],
             decode_cache_mib: 1024,
         };

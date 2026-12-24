@@ -1,21 +1,13 @@
-use crate::theme::TEXT_CONTROL;
+use std::rc::Rc;
+
 use gpui::{
-    Anchor, AnchoredPositionMode, App, Bounds, BoxShadow, FocusHandle, ScrollHandle, Window,
-    anchored, deferred, div, point, prelude::*, px, rems, size,
+    Anchor, AnchoredPositionMode, App, Bounds, FocusHandle, ScrollStrategy,
+    UniformListScrollHandle, Window, anchored, deferred, div, point, prelude::*, px, rems, size,
+    uniform_list,
 };
 
 use super::{AppShell, ThemePalette, button, icon};
-
-const PREFERRED_FAMILIES: [&str; 8] = [
-    "LXGW Neo XiHei Plus",
-    "LXGW Neo ZhiSong Plus",
-    "Sarasa Gothic SC",
-    "Noto Sans SC",
-    "Noto Serif SC",
-    "MiSans VF",
-    "Microsoft YaHei UI",
-    "Segoe UI",
-];
+use crate::{theme::TEXT_CONTROL, ui::popover};
 
 pub(super) fn installed(name: &str, fonts: &[String]) -> bool {
     fonts.iter().any(|f| f.eq_ignore_ascii_case(name))
@@ -29,25 +21,18 @@ fn label(family: Option<&str>, fonts: &[String]) -> String {
     }
 }
 
-fn choices<'a>(current: Option<&'a str>, fonts: &[String]) -> Vec<Option<&'a str>> {
-    let mut families = vec![None];
-    families.extend(
-        PREFERRED_FAMILIES
-            .into_iter()
-            .filter(|name| installed(name, fonts))
-            .map(Some),
-    );
-    if let Some(name) = current {
-        if let Some(preset) = families
-            .iter_mut()
-            .find(|family| family.is_some_and(|preset| preset.eq_ignore_ascii_case(name)))
-        {
-            *preset = current;
-        } else {
-            families.push(current);
-        }
+fn choices<'a>(current: Option<&'a str>, fonts: &'a [String]) -> Vec<Option<&'a str>> {
+    let mut families = fonts.iter().map(String::as_str).collect::<Vec<_>>();
+    families.sort_by_cached_key(|name| name.to_lowercase());
+    families.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    if let Some(name) = current
+        && !installed(name, fonts)
+    {
+        families.push(name);
     }
-    families
+    std::iter::once(None)
+        .chain(families.into_iter().map(Some))
+        .collect()
 }
 
 pub(super) fn trigger(
@@ -76,8 +61,9 @@ pub(super) fn trigger(
             if shell.settings.picker.is_some() {
                 shell.settings.dismiss_picker(window, cx);
             } else {
-                shell.settings.picker = Some(FontPicker::new(shell, cx));
-                window.focus(&shell.settings.font_trigger, cx);
+                let picker = FontPicker::new(shell, cx);
+                window.focus(&picker.focus_handle(), cx);
+                shell.settings.picker = Some(picker);
                 cx.notify();
             }
         }),
@@ -135,73 +121,147 @@ pub(super) fn trigger(
         })
 }
 
+pub(crate) enum FontChoice {
+    SystemDefault,
+    Family(String),
+}
+
+impl FontChoice {
+    pub(crate) fn into_option(self) -> Option<String> {
+        match self {
+            Self::SystemDefault => None,
+            Self::Family(name) => Some(name),
+        }
+    }
+}
+
 pub(super) struct FontPicker {
-    scroll: ScrollHandle,
-    options: Vec<FontOption>,
+    focus: FocusHandle,
+    scroll: UniformListScrollHandle,
+    options: Rc<[FontOption]>,
+    active: usize,
 }
 
 struct FontOption {
     family: Option<String>,
     name: String,
     selected: bool,
-    focus: FocusHandle,
 }
 
 impl FontPicker {
     fn new(shell: &AppShell, cx: &App) -> Self {
         let current = shell.config.font.ui_family.as_deref();
         let fonts = &shell.installed_fonts;
-        let scroll = ScrollHandle::new();
+        let scroll = UniformListScrollHandle::new();
         let options = choices(current, fonts)
             .into_iter()
-            .map(|family| FontOption {
-                family: family.map(str::to_owned),
-                name: label(family, fonts),
-                selected: family == current,
-                focus: cx.focus_handle().tab_stop(true),
+            .map(|family| {
+                let selected = match (family, current) {
+                    (Some(name), Some(current)) => name.eq_ignore_ascii_case(current),
+                    _ => family == current,
+                };
+                // Only a configured custom family can be missing.
+                let name = if selected {
+                    label(family, fonts)
+                } else {
+                    family.unwrap_or("系统默认").to_owned()
+                };
+                FontOption {
+                    family: family.map(str::to_owned),
+                    name,
+                    selected,
+                }
             })
-            .collect::<Vec<_>>();
-        if let Some(index) = options.iter().position(|option| option.selected) {
-            scroll.scroll_to_item(index);
+            .collect::<Rc<[_]>>();
+        let active = options
+            .iter()
+            .position(|option| option.selected)
+            .unwrap_or(0);
+        scroll.scroll_to_item(active, ScrollStrategy::Nearest);
+        Self {
+            focus: cx.focus_handle(),
+            scroll,
+            options,
+            active,
         }
-        Self { scroll, options }
     }
 
-    pub(super) fn move_focus(&self, reverse: bool, window: &mut Window, cx: &mut App) {
-        let current = self
-            .options
-            .iter()
-            .position(|option| option.focus.is_focused(window));
-        // The system default is always present. Keep Tab inside the deferred menu.
+    pub(super) fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub(super) fn move_focus(&mut self, reverse: bool, window: &mut Window, cx: &mut App) {
         let count = self.options.len();
-        let index = if reverse {
-            (current.unwrap_or(0) + count - 1) % count
+        if count == 0 {
+            return;
+        }
+        self.active = if reverse {
+            (self.active + count - 1) % count
         } else {
-            current.map_or(0, |i| (i + 1) % count)
+            (self.active + 1) % count
         };
-        window.focus(&self.options[index].focus, cx);
-        self.scroll.scroll_to_item(index);
+        window.focus(&self.focus, cx);
+        self.scroll.scroll_to_item(self.active, ScrollStrategy::Nearest);
+    }
+
+    pub(super) fn active_family(&self) -> Option<FontChoice> {
+        self.options.get(self.active).map(|option| {
+            option
+                .family
+                .clone()
+                .map_or(FontChoice::SystemDefault, FontChoice::Family)
+        })
     }
 
     pub(super) fn panel(&self, palette: ThemePalette, cx: &Context<AppShell>) -> impl IntoElement {
-        div()
-            .id("font-picker")
-            .flex()
-            .flex_col()
+        let options = self.options.clone();
+        let active = self.active;
+        let shell = cx.entity();
+        let list = uniform_list("font-list", options.len(), move |range, window, _| {
+            range
+                .map(|index| {
+                    let option = &options[index];
+                    let family = option.family.clone();
+                    let highlighted = index == active;
+                    button(
+                        ("font", index),
+                        option.name.clone(),
+                        palette,
+                        true,
+                        window.listener_for(&shell, move |shell, _, window, cx| {
+                            shell.settings.dismiss_picker(window, cx);
+                            shell.change_config(cx, |config| {
+                                config.font.ui_family.clone_from(&family);
+                            });
+                        }),
+                    )
+                    .aria_selected(option.selected)
+                    .h(px(28.))
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_ellipsis_middle()
+                            .child(option.name.clone()),
+                    )
+                    .when(option.selected || highlighted, |el| el.bg(palette.hover))
+                    .when(option.selected, |el| {
+                        el.child(icon("M4 12l5 5L20 6", palette.ink, 13.))
+                    })
+                })
+                .collect()
+        })
+        .track_scroll(&self.scroll)
+        .w_full()
+        .h(px(28. * self.options.len().min(10) as f32));
+
+        popover("font-picker", palette)
+            .track_focus(&self.focus)
             .w(px(264.))
-            .max_h(px(172.))
-            .rounded(px(12.))
-            .border_1()
-            .border_color(palette.rule_strong)
-            .bg(palette.elevated)
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(5.), palette.shadow.into()).blur_radius(px(18.)),
-            ])
-            .text_size(rems(TEXT_CONTROL))
-            .p(px(5.))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .occlude()
+            .overflow_hidden()
             .on_mouse_down_out(
                 cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
                     // Let a second trigger click toggle once, on release.
@@ -211,36 +271,7 @@ impl FontPicker {
                     }
                 }),
             )
-            .children(self.options.iter().enumerate().map(|(index, option)| {
-                let family = option.family.clone();
-                button(
-                    ("font", index),
-                    option.name.clone(),
-                    palette,
-                    true,
-                    cx.listener(move |shell, _, window, cx| {
-                        shell.settings.dismiss_picker(window, cx);
-                        shell.change_config(cx, |config| config.font.ui_family.clone_from(&family));
-                    }),
-                )
-                .track_focus(&option.focus)
-                .aria_selected(option.selected)
-                .h(px(28.))
-                .px(px(10.))
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_ellipsis_middle()
-                        .child(option.name.clone()),
-                )
-                .when(option.selected, |el| {
-                    el.bg(palette.hover)
-                        .child(icon("M4 12l5 5L20 6", palette.ink, 13.))
-                })
-            }))
+            .child(list)
     }
 }
 
@@ -249,23 +280,31 @@ mod tests {
     use super::{choices, label};
 
     #[test]
-    fn offers_only_installed_presets_in_preference_order_plus_the_current_font() {
-        let fonts = ["Custom", "Microsoft YaHei UI", "Noto Sans SC"].map(str::to_owned);
-        let presets = vec![None, Some("Noto Sans SC"), Some("Microsoft YaHei UI")];
-        assert_eq!(choices(None, &fonts), presets);
-        assert_eq!(choices(Some("Noto Sans SC"), &fonts), presets);
-        assert_eq!(
-            choices(Some("noto sans SC"), &fonts),
-            vec![None, Some("noto sans SC"), Some("Microsoft YaHei UI")]
-        );
+    fn lists_every_family_in_alphabetical_order_after_system_default() {
+        let fonts =
+            ["Zeta", "Custom", "alpha", "宋体", "Custom", "Noto Sans SC"].map(str::to_owned);
+        let all = vec![
+            None,
+            Some("alpha"),
+            Some("Custom"),
+            Some("Noto Sans SC"),
+            Some("Zeta"),
+            Some("宋体"),
+        ];
+        assert_eq!(choices(None, &fonts), all);
+        assert_eq!(choices(Some("CUSTOM"), &fonts), all);
+        assert_eq!(choices(None, &[]), vec![None]);
         assert_eq!(label(Some("CUSTOM"), &fonts), "CUSTOM");
-        for current in ["Custom", "Missing", "Segoe UI"] {
-            let mut expected = presets.clone();
-            expected.push(Some(current));
-            assert_eq!(choices(Some(current), &fonts), expected);
-        }
-        assert_eq!(label(Some("Missing"), &fonts), "Missing（未安装）");
-        assert_eq!(label(Some("Custom"), &fonts), "Custom");
         assert_eq!(label(None, &fonts), "系统默认");
+    }
+
+    #[test]
+    fn missing_current_family_is_appended_and_marked() {
+        let fonts = ["Zeta"].map(str::to_owned);
+        assert_eq!(
+            choices(Some("Missing"), &fonts),
+            vec![None, Some("Zeta"), Some("Missing")]
+        );
+        assert_eq!(label(Some("Missing"), &fonts), "Missing（未安装）");
     }
 }

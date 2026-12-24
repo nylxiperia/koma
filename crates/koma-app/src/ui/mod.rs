@@ -1,15 +1,35 @@
+mod context_menu;
 mod sidebar;
 mod topbar;
 
 use gpui::{
     App, BoxShadow, ClickEvent, Div, ElementId, Rgba, Role, SharedString, Stateful, Svg, Window,
-    div, prelude::*, px, svg,
+    div, prelude::*, px, rems, svg,
 };
 
-use crate::theme::ThemePalette;
+use crate::theme::{TEXT_CONTROL, ThemePalette};
 
-pub use sidebar::sidebar;
+pub use context_menu::{ContextMenu, ContextMenuExt};
+pub use sidebar::{SidebarDrag, divider, sidebar};
 pub use topbar::topbar;
+
+/// Shared floating surface for selectors and contextual actions.
+pub fn popover(id: &'static str, palette: ThemePalette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(palette.rule_strong)
+        .bg(palette.elevated)
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(5.), palette.shadow.into()).blur_radius(px(18.)),
+        ])
+        .text_size(rems(TEXT_CONTROL))
+        .p(px(5.))
+        .occlude()
+}
 
 /// Shared interaction and keyboard behavior for text and icon controls.
 pub fn button(

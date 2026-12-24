@@ -155,12 +155,29 @@ impl SettingsState {
         shift: bool,
         window: &mut Window,
         cx: &mut Context<AppShell>,
-    ) {
-        if let Some(picker) = &self.picker {
+    ) -> Option<fonts::FontChoice> {
+        if let Some(picker) = &mut self.picker {
             match key {
                 "escape" => self.dismiss_picker(window, cx),
-                "tab" => picker.move_focus(shift, window, cx),
-                _ => return,
+                "tab" => {
+                    picker.move_focus(shift, window, cx);
+                    cx.notify();
+                }
+                "up" => {
+                    picker.move_focus(true, window, cx);
+                    cx.notify();
+                }
+                "down" => {
+                    picker.move_focus(false, window, cx);
+                    cx.notify();
+                }
+                "enter" | "space" => {
+                    let chosen = picker.active_family();
+                    self.dismiss_picker(window, cx);
+                    cx.stop_propagation();
+                    return chosen;
+                }
+                _ => return None,
             }
             cx.stop_propagation();
         } else if key == "tab" {
@@ -176,6 +193,7 @@ impl SettingsState {
                 self.scroll.scroll_to_item(1);
             }
         }
+        None
     }
 }
 

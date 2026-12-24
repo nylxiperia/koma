@@ -1,4 +1,8 @@
-use gpui::{FontWeight, div, prelude::*, px, rems};
+use gpui::{
+    CursorStyle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    canvas, div, prelude::*, px, rems,
+};
+use koma_core::AppConfig;
 
 use super::{button, icon};
 use crate::{
@@ -7,9 +11,108 @@ use crate::{
     views::AppShell,
 };
 
+pub struct SidebarDrag {
+    offset: Pixels,
+    width: f32,
+}
+
+impl SidebarDrag {
+    fn new(width: f32, x: Pixels) -> Self {
+        Self {
+            offset: x - px(width),
+            width,
+        }
+    }
+
+    pub fn width(&self) -> f32 {
+        self.width
+    }
+
+    fn width_at(&self, x: Pixels) -> f32 {
+        f32::from(x - self.offset).clamp(
+            AppConfig::MIN_SIDEBAR_WIDTH_PX,
+            AppConfig::MAX_SIDEBAR_WIDTH_PX,
+        )
+    }
+}
+
+pub fn divider(
+    width: f32,
+    dragging: bool,
+    palette: ThemePalette,
+    cx: &Context<AppShell>,
+) -> impl IntoElement {
+    let moved = cx.listener(|shell, event: &MouseMoveEvent, _, cx| {
+        if let Some(drag) = &mut shell.sidebar_drag {
+            drag.width = drag.width_at(event.position.x);
+            cx.notify();
+        }
+    });
+    let released = cx.listener(|shell, event: &MouseUpEvent, _, cx| {
+        if event.button == MouseButton::Left
+            && let Some(drag) = shell.sidebar_drag.take()
+        {
+            let width = drag.width_at(event.position.x);
+            shell.change_config(cx, |config| config.sidebar_width_px = width);
+        }
+    });
+    div()
+        .absolute()
+        .left(px(width - 4.))
+        .top(px(20.))
+        .bottom(px(20.))
+        .w(px(8.))
+        .flex()
+        .justify_center()
+        .group("sidebar-divider")
+        .occlude()
+        .cursor(CursorStyle::ResizeLeftRight)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
+                shell.sidebar_drag = Some(SidebarDrag::new(width, event.position.x));
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .w(px(1.))
+                .bg(if dragging {
+                    palette.rule_strong
+                } else {
+                    palette.rule
+                })
+                .group_hover("sidebar-divider", |style| style.bg(palette.rule_strong)),
+        )
+        // Keep receiving moves and the final release outside the narrow hit zone.
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, _| {
+                    if dragging {
+                        window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+                    }
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase.capture() && event.dragging() {
+                            moved(event, window, cx);
+                        }
+                    });
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                        if phase.capture() {
+                            released(event, window, cx);
+                        }
+                    });
+                },
+            )
+            .absolute(),
+        )
+}
+
 pub fn sidebar(
     current: &Route,
     collapsed: bool,
+    width: f32,
     palette: ThemePalette,
     cx: &Context<AppShell>,
 ) -> impl IntoElement {
@@ -37,17 +140,18 @@ pub fn sidebar(
             el.bg(palette.hover).font_weight(FontWeight::MEDIUM)
         })
         .child(icon(route_icon(&route), color, 13.))
-        .when(!collapsed, |el| el.child(route.label()))
+        .when(!collapsed, |el| {
+            el.child(div().min_w_0().truncate().child(route.label()))
+        })
     };
 
     div()
         .flex()
         .flex_col()
         .flex_none()
-        .w(px(if collapsed { 48. } else { 168. }))
+        .w(px(if collapsed { 48. } else { width }))
         .my(px(20.))
-        .border_r_1()
-        .border_color(palette.rule)
+        .when(collapsed, |el| el.border_r_1().border_color(palette.rule))
         .px(px(if collapsed { 9. } else { 14. }))
         .pt(px(16.))
         .pb(px(4.))
@@ -77,6 +181,19 @@ fn route_icon(route: &Route) -> &'static str {
         Route::Downloads => "M12 3v12 M7 10l5 5 5-5 M4 15v4q0 1 1 1h14q1 0 1-1v-4",
         Route::Settings => {
             "M3 7h4m4 0h10 M3 17h10m4 0h4 M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_preserves_grab_offset_and_clamps_both_edges() {
+        let drag = SidebarDrag::new(168., px(171.));
+        for (x, expected) in [(20., 136.), (171., 168.), (245.5, 242.5), (540., 320.)] {
+            assert!((drag.width_at(px(x)) - expected).abs() < f32::EPSILON);
         }
     }
 }

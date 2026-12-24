@@ -11,7 +11,7 @@ use super::{AppShell, pages};
 use crate::{
     media::MediaWindow,
     theme::{TEXT_CONTROL, ThemePalette},
-    ui::button,
+    ui::{ContextMenu, ContextMenuExt, button},
 };
 
 pub(super) struct ReaderView {
@@ -475,6 +475,48 @@ impl ReaderView {
 }
 
 impl AppShell {
+    fn reader_menu(&self, position: Point<Pixels>) -> ContextMenu {
+        let mut menu = ContextMenu::new(position);
+        if let Some(reader) = &self.reader {
+            let mode = reader.state.mode();
+            let (axis_label, axis) = match mode.axis() {
+                ReadingAxis::Horizontal => ("切换为纵向", ReadingAxis::Vertical),
+                ReadingAxis::Vertical => ("切换为横向", ReadingAxis::Horizontal),
+            };
+            let continuous = !mode.is_continuous();
+            let layout_label = if continuous {
+                "切换为连续"
+            } else {
+                "切换为分页"
+            };
+            let bar_label = if reader.hud_visible() {
+                "隐藏顶栏"
+            } else {
+                "显示顶栏"
+            };
+            menu = menu
+                .item(axis_label, move |shell, _, cx| {
+                    shell.change_config(cx, |config| {
+                        config.default_reading_mode = mode.with_axis(axis);
+                    });
+                })
+                .item(layout_label, move |shell, _, cx| {
+                    shell.change_config(cx, |config| {
+                        config.default_reading_mode = mode.with_continuous(continuous);
+                    });
+                })
+                .separator()
+                .item("重置缩放 (100%)", |shell, window, cx| {
+                    shell.reader_command(Command::Reset, window, cx);
+                })
+                .item(bar_label, |shell, window, cx| {
+                    shell.reader_command(Command::Hud, window, cx);
+                })
+                .separator();
+        }
+        menu.item("退出阅读", Self::back)
+    }
+
     fn reader_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(reader) = &mut self.reader {
             reader.command(command);
@@ -508,11 +550,11 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let canvas = div().size_full().context_menu(cx, Self::reader_menu);
         let Some(reader) = &mut self.reader else {
             self.media.pages(&[], &[], window, cx);
-            return div()
+            return canvas
                 .flex()
-                .size_full()
                 .items_center()
                 .justify_center()
                 .text_color(palette.muted)
@@ -557,7 +599,7 @@ impl AppShell {
                     }),
                 )
             });
-        div().size_full().child(
+        canvas.child(
             div()
                 .id("reader")
                 .size_full()

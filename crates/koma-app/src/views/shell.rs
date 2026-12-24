@@ -2,7 +2,7 @@ use gpui::{FocusHandle, KeyDownEvent, Task, Window, div, prelude::*, px, rems};
 use koma_core::{AppConfig, ComicDetail};
 use koma_storage::ConfigStore;
 
-use super::{library::Library, pages, reader::ReaderView};
+use super::{detail::OpenTarget, library::Library, pages, reader::ReaderView};
 use crate::{
     media::MediaWindow,
     router::{NavigationHistory, Route},
@@ -13,7 +13,9 @@ use crate::{
 pub struct AppShell {
     pub(super) config: AppConfig,
     pub(super) store: ConfigStore,
-    pub history: NavigationHistory,
+    pub(super) history: NavigationHistory,
+    pub(crate) context_menu: ui::ContextMenu,
+    pub(crate) sidebar_drag: Option<ui::SidebarDrag>,
     focus_handle: FocusHandle,
     pub(super) library: Library,
     pub(super) detail: Option<ComicDetail>,
@@ -29,9 +31,7 @@ pub struct AppShell {
 
 impl AppShell {
     pub fn new(config: AppConfig, store: ConfigStore, cx: &mut Context<Self>) -> Self {
-        let mut installed_fonts = cx.text_system().all_font_names();
-        installed_fonts.sort_unstable();
-        installed_fonts.dedup();
+        let installed_fonts = cx.text_system().all_font_names();
         let mut shell = Self {
             media: MediaWindow::new(config.decode_cache_mib),
             library: Library::default(),
@@ -42,6 +42,8 @@ impl AppShell {
             config,
             store,
             history: NavigationHistory::default(),
+            context_menu: ui::ContextMenu::default(),
+            sidebar_drag: None,
             focus_handle: cx.focus_handle(),
             settings: pages::SettingsState::new(cx, &installed_fonts),
             installed_fonts,
@@ -111,7 +113,15 @@ impl AppShell {
         self.activate(window, cx);
     }
 
+    pub(super) fn dismiss_overlays(&mut self) {
+        self.context_menu.dismiss();
+        self.library.managing = false;
+        self.settings.close_picker();
+        self.sidebar_drag = None;
+    }
+
     fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_overlays();
         window.focus(&self.focus_handle, cx);
         self.opening = None;
         self.open_error = None;
@@ -121,7 +131,7 @@ impl AppShell {
                 if self.detail.as_ref().is_none_or(|d| &d.summary.id != id) =>
             {
                 self.detail = None;
-                self.load_detail(id.clone(), false, cx);
+                self.load_detail(id.clone(), OpenTarget::History, cx);
             }
             Route::Reader {
                 comic_id,
@@ -137,11 +147,13 @@ impl AppShell {
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::from(self.config.theme);
-        if self.history.current() != &Route::Settings {
-            self.settings.close_picker();
-        }
         window.set_rem_size(px(self.config.font.base_size_px));
         let reading = matches!(self.history.current(), Route::Reader { .. });
+        let collapsed = self.config.sidebar_collapsed;
+        let width = self
+            .sidebar_drag
+            .as_ref()
+            .map_or(self.config.sidebar_width_px, ui::SidebarDrag::width);
         let content = match self.history.current() {
             Route::Library => self.library_view(palette, window, cx).into_any_element(),
             Route::ComicDetail(_) => self.detail_view(palette, window, cx).into_any_element(),
@@ -186,17 +198,36 @@ impl Render for AppShell {
             .text_size(rems(TEXT_BODY))
             .when_some(self.config.font.ui_family.clone(), Styled::font_family)
             .capture_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
-                if matches!(shell.history.current(), Route::Reader { .. }) {
+                if shell.context_menu.is_open() {
+                    if event.keystroke.key == "escape" {
+                        shell.context_menu.dismiss();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                } else if event.keystroke.key == "escape" && shell.library.managing {
+                    shell.library.managing = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if matches!(shell.history.current(), Route::Library)
+                    && event.keystroke.modifiers.control
+                    && event.keystroke.key.eq_ignore_ascii_case("o")
+                {
+                    shell.choose_paths(!event.keystroke.modifiers.shift, cx);
+                    cx.stop_propagation();
+                } else if matches!(shell.history.current(), Route::Reader { .. }) {
                     shell.reader_key(event, window, cx);
                 }
             }))
             .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
-                shell.settings.handle_key(
+                if let Some(chosen) = shell.settings.handle_key(
                     &event.keystroke.key,
                     event.keystroke.modifiers.shift,
                     window,
                     cx,
-                );
+                ) {
+                    let family = chosen.into_option();
+                    shell.change_config(cx, |config| config.font.ui_family = family);
+                }
             }))
             .when(show_bar, |el| {
                 el.child(ui::topbar(
@@ -216,12 +247,19 @@ impl Render for AppShell {
                     .when(!reading, |el| {
                         el.child(ui::sidebar(
                             self.history.current(),
-                            self.config.sidebar_collapsed,
+                            collapsed,
+                            width,
                             palette,
                             cx,
                         ))
                     })
-                    .child(main),
+                    .child(main)
+                    .when(!reading && !collapsed, |el| {
+                        el.child(ui::divider(width, self.sidebar_drag.is_some(), palette, cx))
+                    }),
             )
+            .when(self.context_menu.is_open(), |el| {
+                el.child(self.context_menu.overlay(palette, cx))
+            })
     }
 }

@@ -1,16 +1,16 @@
 use std::ops::Range;
 
 use gpui::{
-    Div, ImageSource, ObjectFit, PathPromptOptions, ScrollHandle, Task, Window, div, img,
+    Div, ImageSource, ObjectFit, PathPromptOptions, ScrollHandle, Task, Window, div, img, point,
     prelude::*, px, rems,
 };
 use koma_core::{ComicSummary, PageLocation};
 use koma_storage::{is_supported_archive, scan_roots};
 
-use super::AppShell;
+use super::{AppShell, detail::OpenTarget};
 use crate::{
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
-    ui::{button, stroke_icon},
+    ui::{ContextMenu, ContextMenuExt, button, stroke_icon},
 };
 
 const CARD_WIDTH: f32 = 152.;
@@ -56,7 +56,7 @@ impl GridViewport {
 pub(super) struct Library {
     comics: Vec<ComicSummary>,
     scan: Option<Task<()>>,
-    managing: bool,
+    pub(super) managing: bool,
     scroll: ScrollHandle,
     viewport: GridViewport,
     message: Option<String>,
@@ -80,7 +80,7 @@ impl AppShell {
         cx.notify();
     }
 
-    fn choose_paths(&mut self, directories: bool, cx: &mut Context<Self>) {
+    pub(super) fn choose_paths(&mut self, directories: bool, cx: &mut Context<Self>) {
         self.library.message = None;
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             directories,
@@ -156,42 +156,6 @@ impl AppShell {
 
         let empty = library.comics.is_empty();
         let roots = &self.config.library_roots;
-        let strip = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_end()
-            .gap(px(8.))
-            .when(!roots.is_empty(), |el| {
-                el.child(
-                    pill(
-                        if library.managing {
-                            "收起目录"
-                        } else {
-                            "管理目录"
-                        },
-                        palette,
-                        cx,
-                        |shell, cx| {
-                            shell.library.managing = !shell.library.managing;
-                            cx.notify();
-                        },
-                    )
-                    .text_color(palette.muted),
-                )
-            })
-            .when(!empty, |el| el.children(import_buttons(palette, cx)))
-            .child(pill(
-                if library.scan.is_some() {
-                    "扫描中…"
-                } else {
-                    "刷新"
-                },
-                palette,
-                cx,
-                Self::refresh,
-            ));
-
         let mut column = div()
             .flex()
             .flex_col()
@@ -199,60 +163,23 @@ impl AppShell {
             .flex_grow(1.)
             .w_full()
             .max_w(px(960.))
-            .gap(px(20.))
-            .child(strip);
-        if library.managing {
-            for (index, root) in roots.iter().enumerate() {
-                let path = root.clone();
-                column = column.child(
-                    div()
-                        .flex()
-                        .gap(px(12.))
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_ellipsis_middle()
-                                .text_color(palette.muted)
-                                .child(root.clone()),
-                        )
-                        .child(
-                            button(
-                                ("remove", index),
-                                "移除",
-                                palette,
-                                true,
-                                cx.listener(move |shell, _, _, cx| {
-                                    shell.change_config(cx, |config| {
-                                        config.library_roots.retain(|root| root != &path);
-                                    });
-                                    shell.refresh(cx);
-                                }),
-                            )
-                            .px(px(12.))
-                            .h(px(26.))
-                            .bg(palette.surface)
-                            .text_size(rems(TEXT_CONTROL))
-                            .child("移除"),
-                        ),
-                );
-            }
+            .gap(px(20.));
+        if library.managing && !roots.is_empty() {
+            column = column.child(self.root_manager(palette, cx));
         }
         column = column
             .children(library.message.clone())
             .children(self.open_error.clone());
 
         let content = if empty {
-            let note = if roots.is_empty() {
-                "添加的漫画会显示在这里。"
-            } else if library.scan.is_some() {
-                "正在扫描书架…"
-            } else {
-                "未找到可阅读的漫画。"
-            };
             let art = "M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5Q16 3 12 6v14 M16 5v6l1.5-1 1.5 1V4.5";
+            let hint = if library.scan.is_some() {
+                "正在扫描本地漫画…"
+            } else if roots.is_empty() {
+                "右键空白处添加本地漫画文件夹或压缩包"
+            } else {
+                "未发现可读漫画，右键空白处管理导入目录或重新添加"
+            };
             div()
                 .flex()
                 .flex_col()
@@ -261,7 +188,6 @@ impl AppShell {
                 .items_center()
                 .justify_center()
                 .gap(px(16.))
-                .pb(px(64.))
                 .child(
                     div()
                         .flex()
@@ -276,16 +202,10 @@ impl AppShell {
                     div()
                         .text_size(rems(TEXT_BODY))
                         .text_color(palette.muted)
-                        .child(note),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .children(import_buttons(palette, cx)),
+                        .child(hint),
                 )
         } else {
-            // Measure just the grid container, including the variable-height toolbar above it.
+            // Measure the grid below any open root manager or status messages.
             let viewport = library.viewport;
             let scroll = library.scroll.clone();
             let entity = cx.weak_entity();
@@ -321,15 +241,39 @@ impl AppShell {
                     .children(comics.iter().enumerate().map(|(column, comic)| {
                         let i = start + column;
                         let id = comic.id.clone();
+                        let target = id.clone();
                         button(
                             ("comic", i),
                             comic.title.clone(),
                             palette,
                             true,
                             cx.listener(move |shell, _, window, cx| {
-                                shell.open_comic(id.clone(), window, cx);
+                                shell.open_comic(id.clone(), OpenTarget::Browse, window, cx);
                             }),
                         )
+                        .context_menu(cx, move |_, position| {
+                            let start = target.clone();
+                            let browse = target.clone();
+                            ContextMenu::new(position)
+                                .item("开始阅读", move |shell, window, cx| {
+                                    shell.open_comic(
+                                        start.clone(),
+                                        OpenTarget::FirstChapter,
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .item("查看章节", move |shell, window, cx| {
+                                    shell.open_comic(
+                                        browse.clone(),
+                                        OpenTarget::Detail,
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .separator()
+                                .reveal_comic(target.clone())
+                        })
                         .flex_col()
                         .items_start()
                         .rounded(px(10.))
@@ -374,6 +318,25 @@ impl AppShell {
         };
         div()
             .id("library")
+            .context_menu(cx, |shell, position| {
+                let mut menu = ContextMenu::new(position)
+                    .item("添加文件夹", |shell, _, cx| {
+                        shell.choose_paths(true, cx);
+                    })
+                    .item("打开压缩包", |shell, _, cx| {
+                        shell.choose_paths(false, cx);
+                    })
+                    .separator();
+                if !shell.config.library_roots.is_empty() {
+                    menu = menu.item("管理导入目录", |shell, _, _| {
+                        shell.library.managing = !shell.library.managing;
+                        if shell.library.managing {
+                            shell.library.scroll.set_offset(point(px(0.), px(0.)));
+                        }
+                    });
+                }
+                menu.item("刷新书架", |shell, _, cx| shell.refresh(cx))
+            })
             .flex()
             .flex_col()
             .items_center()
@@ -382,9 +345,87 @@ impl AppShell {
             .overflow_y_scroll()
             .track_scroll(&library.scroll)
             .px(px(32.))
-            .pt(px(24.))
-            .pb(px(40.))
+            .py(px(40.))
             .child(column.child(content))
+    }
+
+    fn root_manager(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
+        let mut rows = div()
+            .id("library-roots")
+            .max_h(px(140.))
+            .overflow_y_scroll();
+        let roots = &self.config.library_roots;
+        for (index, root) in roots.iter().enumerate() {
+            let path = root.clone();
+            rows = rows.child(
+                div()
+                    .flex()
+                    .pl(px(10.))
+                    .h(px(28.))
+                    .gap(px(12.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_ellipsis_middle()
+                            .text_color(palette.muted)
+                            .child(root.clone()),
+                    )
+                    .child(
+                        button(
+                            ("remove", index),
+                            "移除",
+                            palette,
+                            true,
+                            cx.listener(move |shell, _, _, cx| {
+                                shell.change_config(cx, |config| {
+                                    config.library_roots.retain(|root| root != &path);
+                                });
+                                shell.library.managing = !shell.config.library_roots.is_empty();
+                                shell.refresh(cx);
+                            }),
+                        )
+                        .px(px(12.))
+                        .h(px(26.))
+                        .text_size(rems(TEXT_CONTROL))
+                        .child("移除"),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .p(px(10.))
+            .bg(palette.surface)
+            .rounded(px(10.))
+            .text_size(rems(TEXT_CONTROL))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pl(px(10.))
+                    .child("导入目录")
+                    .child(
+                        button(
+                            "done",
+                            "完成",
+                            palette,
+                            true,
+                            cx.listener(|shell, _, _, cx| {
+                                shell.library.managing = false;
+                                cx.notify();
+                            }),
+                        )
+                        .h(px(26.))
+                        .px(px(12.))
+                        .child("完成"),
+                    ),
+            )
+            .child(rows)
     }
 
     pub(super) fn cover(
@@ -412,34 +453,6 @@ impl AppShell {
                 )
             })
     }
-}
-
-fn pill(
-    label: &'static str,
-    palette: ThemePalette,
-    cx: &Context<AppShell>,
-    action: impl Fn(&mut AppShell, &mut Context<AppShell>) + 'static,
-) -> gpui::Stateful<Div> {
-    button(
-        label,
-        label,
-        palette,
-        true,
-        cx.listener(move |shell, _, _, cx| action(shell, cx)),
-    )
-    .h(px(26.))
-    .px(px(12.))
-    .text_size(rems(TEXT_CONTROL))
-    .bg(palette.surface)
-    .child(label)
-}
-
-fn import_buttons(palette: ThemePalette, cx: &Context<AppShell>) -> [gpui::Stateful<Div>; 2] {
-    [("添加文件夹", true), ("打开压缩包", false)].map(|(label, folders)| {
-        pill(label, palette, cx, move |shell, cx| {
-            shell.choose_paths(folders, cx);
-        })
-    })
 }
 
 #[cfg(test)]

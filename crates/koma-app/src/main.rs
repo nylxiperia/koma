@@ -24,10 +24,18 @@ fn main() -> Result<()> {
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
-            let bounds = Bounds::centered(None, size(px(1120.), px(740.)), cx);
+            let preferred = size(px(1360.), px(860.));
+            let initial = cx.primary_display().map_or(preferred, |display| {
+                let available = display
+                    .visible_bounds()
+                    .size
+                    .map(|d| (d - px(32.)).max(px(1.)));
+                preferred.min(&available)
+            });
+            let bounds = Bounds::centered(None, initial, cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(680.), px(480.))),
+                window_min_size: Some(size(px(680.), px(480.)).min(&bounds.size)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Koma".into()),
                     appears_transparent: true,
@@ -51,8 +59,7 @@ fn main() -> Result<()> {
                     let preview = shell.clone();
                     window.on_next_frame(move |window, cx| {
                         preview.update(cx, |shell, cx| {
-                            shell.history.navigate(router::Route::Settings);
-                            cx.notify();
+                            shell.navigate(router::Route::Settings, window, cx);
                         });
                         window.refresh();
                         window.on_next_frame(move |window, _| {

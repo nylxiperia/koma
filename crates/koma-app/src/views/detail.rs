@@ -6,24 +6,75 @@ use super::{AppShell, pages, reader::ReaderView};
 use crate::{
     router::Route,
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
-    ui::button,
+    ui::{ContextMenu, ContextMenuExt, button},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenTarget {
+    Browse,
+    Detail,
+    FirstChapter,
+    History,
+}
+
+fn chapter_route(comic: &ComicId, chapter: &ChapterId) -> Route {
+    Route::Reader {
+        comic_id: comic.clone(),
+        chapter_id: chapter.clone(),
+    }
+}
+
+// Local IDs come from fs::canonicalize. Explorer expects ordinary drive and UNC paths.
+fn explorer_path(path: &str) -> String {
+    if let Some(network) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{network}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+    }
+}
+
+impl ContextMenu {
+    pub(super) fn reveal_comic(self, comic: ComicId) -> Self {
+        if comic.source_id != koma_core::SourceId::local() {
+            return self;
+        }
+        self.item("在资源管理器中显示", move |_, _, cx| {
+            let path = explorer_path(&comic.raw_id);
+            cx.background_spawn(async move {
+                if let Err(error) = std::process::Command::new("explorer.exe")
+                    .arg("/select,")
+                    .arg(&path)
+                    .status()
+                {
+                    eprintln!("Could not show {path} in Explorer: {error}");
+                }
+            })
+            .detach();
+        })
+    }
+}
 
 impl AppShell {
     pub(super) fn open_comic(
         &mut self,
         comic: ComicId,
+        target: OpenTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle(), cx);
         self.open_error = None;
-        self.load_detail(comic, true, cx);
+        self.load_detail(comic, target, cx);
     }
 
     // The shell owns a single navigation task. Replacing or dropping it
     // cancels delivery of results from a previous click or history entry.
-    pub(super) fn load_detail(&mut self, comic: ComicId, from_card: bool, cx: &mut Context<Self>) {
+    pub(super) fn load_detail(
+        &mut self,
+        comic: ComicId,
+        target: OpenTarget,
+        cx: &mut Context<Self>,
+    ) {
         self.opening = Some(cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_spawn(async move { load_comic_detail(&comic) })
@@ -31,15 +82,19 @@ impl AppShell {
             if let Err(error) = shell.update(cx, |shell, cx| {
                 match result {
                     Ok(detail) => {
-                        let comic_id = detail.summary.id.clone();
-                        if from_card {
+                        if target != OpenTarget::History {
+                            let id = &detail.summary.id;
                             let route = match detail.chapters.as_slice() {
-                                [only] => Route::Reader {
-                                    comic_id,
-                                    chapter_id: only.id.clone(),
-                                },
-                                _ => Route::ComicDetail(comic_id),
+                                _ if target == OpenTarget::Detail => {
+                                    Route::ComicDetail(id.clone())
+                                }
+                                [only] => chapter_route(id, &only.id),
+                                [first, ..] if target == OpenTarget::FirstChapter => {
+                                    chapter_route(id, &first.id)
+                                }
+                                _ => Route::ComicDetail(id.clone()),
                             };
+                            shell.dismiss_overlays();
                             shell.history.navigate(route);
                         }
                         shell.detail = Some(detail);
@@ -124,26 +179,25 @@ impl AppShell {
                     .unwrap_or_else(|| "正在加载…".into()),
             );
         };
-        let chapter_button = |index: usize, label: String, primary: bool| {
-            let route = Route::Reader {
-                comic_id: detail.summary.id.clone(),
-                chapter_id: detail.chapters[index].id.clone(),
-            };
-            button(
-                (if primary { "start" } else { "chapter" }, index),
-                label,
-                if primary {
-                    ThemePalette {
-                        hover: palette.muted,
-                        ..palette
-                    }
-                } else {
-                    palette
-                },
-                true,
-                cx.listener(move |shell, _, window, cx| shell.navigate(route.clone(), window, cx)),
-            )
-        };
+        let viewport = viewport.context_menu(cx, |shell, position| {
+            let mut menu = ContextMenu::new(position);
+            if let Some(detail) = &shell.detail {
+                let id = &detail.summary.id;
+                if let Some(first) = detail.chapters.first() {
+                    let route = chapter_route(id, &first.id);
+                    menu = menu.item("开始阅读", move |shell, window, cx| {
+                        shell.navigate(route.clone(), window, cx);
+                    });
+                }
+                menu = menu
+                    .item("返回书架", |shell, window, cx| {
+                        shell.navigate(Route::Library, window, cx);
+                    })
+                    .separator()
+                    .reveal_comic(id.clone());
+            }
+            menu
+        });
         let summary = div()
             .flex()
             .items_center()
@@ -163,19 +217,7 @@ impl AppShell {
                             .text_color(palette.muted)
                             .text_size(rems(TEXT_CONTROL))
                             .child(format!("{} 话", detail.chapters.len())),
-                    )
-                    .when(!detail.chapters.is_empty(), |el| {
-                        el.child(
-                            chapter_button(0, "开始阅读".into(), true)
-                                .mt(px(12.))
-                                .h(px(26.))
-                                .px(px(14.))
-                                .bg(palette.ink)
-                                .text_color(palette.paper)
-                                .text_size(rems(TEXT_CONTROL))
-                                .child("开始阅读"),
-                        )
-                    }),
+                    ),
             );
         let contents = div()
             .flex()
@@ -185,29 +227,45 @@ impl AppShell {
             .border_color(palette.rule)
             .py(px(6.))
             .children(detail.chapters.iter().enumerate().map(|(i, chapter)| {
-                chapter_button(i, chapter.title.clone(), false)
-                    .rounded(px(6.))
-                    .h(px(42.))
-                    .px(px(8.))
-                    .gap(px(20.))
-                    .child(
-                        pages::mono(&self.settings)
-                            .text_color(palette.muted)
-                            .child(format!("{:03}", i + 1)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(rems(TEXT_BODY))
-                            .child(chapter.title.clone()),
-                    )
-                    .child(
-                        pages::mono(&self.settings)
-                            .text_color(palette.muted)
-                            .children(chapter.page_count.map(|n| format!("{n}p"))),
-                    )
+                let route = chapter_route(&detail.summary.id, &chapter.id);
+                let target = route.clone();
+                button(
+                    ("chapter", i),
+                    chapter.title.clone(),
+                    palette,
+                    true,
+                    cx.listener(move |shell, _, window, cx| {
+                        shell.navigate(route.clone(), window, cx);
+                    }),
+                )
+                .context_menu(cx, move |_, position| {
+                    let route = target.clone();
+                    ContextMenu::new(position).item("阅读此章节", move |shell, window, cx| {
+                        shell.navigate(route.clone(), window, cx);
+                    })
+                })
+                .rounded(px(6.))
+                .h(px(42.))
+                .px(px(8.))
+                .gap(px(20.))
+                .child(
+                    pages::mono(&self.settings)
+                        .text_color(palette.muted)
+                        .child(format!("{:03}", i + 1)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(rems(TEXT_BODY))
+                        .child(chapter.title.clone()),
+                )
+                .child(
+                    pages::mono(&self.settings)
+                        .text_color(palette.muted)
+                        .children(chapter.page_count.map(|n| format!("{n}p"))),
+                )
             }));
         viewport.child(
             div()
@@ -231,4 +289,19 @@ fn reader_title(detail: &ComicDetail, chapter: &ChapterId) -> String {
         return format!("{title} / {}", part.title);
     }
     title.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::explorer_path;
+
+    #[test]
+    fn explorer_accepts_canonical_drive_and_network_paths() {
+        assert_eq!(explorer_path(r"\\?\D:\漫画\A B.cbz"), r"D:\漫画\A B.cbz");
+        assert_eq!(
+            explorer_path(r"\\?\UNC\server\share\book"),
+            r"\\server\share\book"
+        );
+        assert_eq!(explorer_path(r"C:\Books"), r"C:\Books");
+    }
 }

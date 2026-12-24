@@ -141,6 +141,8 @@ pub struct AppConfig {
     pub font: FontConfig,
     pub default_reading_mode: ReadingMode,
     pub sidebar_collapsed: bool,
+    /// User-resizable expanded sidebar width in logical pixels (clamped to 136..=320).
+    pub sidebar_width_px: f32,
     /// Local folders watched/scanned for comics.
     pub library_roots: Vec<String>,
     /// Memory budget for decoded page bitmaps in MiB (clamped to 64..=4096).
@@ -154,6 +156,7 @@ impl Default for AppConfig {
             font: FontConfig::default(),
             default_reading_mode: ReadingMode::HorizontalPaged,
             sidebar_collapsed: false,
+            sidebar_width_px: Self::DEFAULT_SIDEBAR_WIDTH_PX,
             library_roots: Vec::new(),
             decode_cache_mib: 512,
         }
@@ -163,10 +166,19 @@ impl Default for AppConfig {
 impl AppConfig {
     pub const MIN_CACHE_MIB: u32 = 64;
     pub const MAX_CACHE_MIB: u32 = 4096;
+    pub const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 168.0;
+    pub const MIN_SIDEBAR_WIDTH_PX: f32 = 136.0;
+    pub const MAX_SIDEBAR_WIDTH_PX: f32 = 320.0;
 
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         self.font = self.font.sanitized();
+        if !self.sidebar_width_px.is_finite() {
+            self.sidebar_width_px = Self::DEFAULT_SIDEBAR_WIDTH_PX;
+        }
+        self.sidebar_width_px = self
+            .sidebar_width_px
+            .clamp(Self::MIN_SIDEBAR_WIDTH_PX, Self::MAX_SIDEBAR_WIDTH_PX);
         self.decode_cache_mib = self
             .decode_cache_mib
             .clamp(Self::MIN_CACHE_MIB, Self::MAX_CACHE_MIB);
@@ -210,6 +222,7 @@ mod tests {
             },
             default_reading_mode: ReadingMode::VerticalContinuous,
             sidebar_collapsed: true,
+            sidebar_width_px: 999.0,
             library_roots: vec!["  ".to_owned(), " D:\\Comics ".to_owned()],
             decode_cache_mib: 8,
         }
@@ -217,6 +230,7 @@ mod tests {
 
         assert_eq!(cfg.font.ui_family, None);
         assert!((cfg.font.base_size_px - FontConfig::MAX_SIZE_PX).abs() < f32::EPSILON);
+        assert!((cfg.sidebar_width_px - AppConfig::MAX_SIDEBAR_WIDTH_PX).abs() < f32::EPSILON);
         assert_eq!(cfg.decode_cache_mib, AppConfig::MIN_CACHE_MIB);
         assert_eq!(cfg.library_roots, vec!["D:\\Comics".to_owned()]);
     }
