@@ -19,17 +19,14 @@ koma-app  (GPUI 0.3 UI, theme, typography, router, reader viewport, input)
 3. **`koma-app` owns all GPUI entities, views, styling, and input handling**, and delegates all IO, decoding, persistence, and source execution to the lower crates via explicit async commands.
 4. **No silent error swallowing and no panics in production paths.** Workspace lints deny `unwrap_used`, `expect_used`, and `unsafe_code` (if an explicit low-level FFI or SIMD bridge ever needs `unsafe`, it must be isolated to a single audited function with `#[allow(unsafe_code)]` and a `// SAFETY:` comment).
 
-## 2. Design Philosophy
+## 2. Rounded Academic Paper (圆角论文风)
 
-Keep the Sonora-inspired shell strictly monochrome in pure light and pure dark. Avoid colored accents, floating bottom pills, and decorative animations.
+Keep the interface monochrome so artwork takes priority. The 36 px running head, contents rail (168 px or 48 px), and page share one sheet of white or matte black paper. Preserve native Windows dragging and caption controls.
 
-1. **Integrated titlebar** — The 44 px client titlebar shares one uninterrupted surface with the sidebar and preserves native Windows dragging, resizing, and caption controls.
-2. **Inset canvas** — Separate content through tonal depth, a 14 px top-left radius, and a fine top and left edge. Keep the rest of the frame free of dividers.
-3. **Desktop density** — Use a 204 px sidebar (56 px collapsed), 34 px navigation rows, and small, light-stroke icons.
-4. **Pill controls** — Keep segmented choices, steppers, and selectors inline. Use subtle tracks and elevated selections.
-5. **Editorial settings** — Align group labels, setting names, and right-aligned controls in three columns. Separate sections with headings and whitespace and leave rows unruled.
+- **Page layout** — Center a column up to 600 px wide within generous margins. Use numbered headings, whitespace, and Booktabs hairlines between sections. Leave individual rows unruled.
+- **Typography** — Persist the user's base size and UI family. With the default system UI, prefer an installed serif for headings. Set indices, numeric values, and paths in monospace.
+- **Controls** — Use 28 px navigation pills and right-aligned 26 px settings controls. Float the font list above the page without reflow. Dismiss it on outside press or Escape.
 
-- **Typography**: User-configurable UI font family and base font size persisted in app config; defaults to system sans-serif.
 - **Reading modes (2×2 orthogonal matrix)**:
   - Horizontal Paged (LTR)
   - Horizontal Continuous (LTR)

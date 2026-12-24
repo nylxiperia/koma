@@ -46,9 +46,13 @@ pub fn button(
 
 /// Inline strokes keep glyphs consistent even when the user changes fonts.
 pub fn icon(path: &str, color: Rgba, size: f32) -> Svg {
+    stroke_icon(path, color, size, 1.25)
+}
+
+pub fn stroke_icon(path: &str, color: Rgba, size: f32, stroke: f32) -> Svg {
     let data = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
-            stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+            stroke="black" stroke-width="{stroke}" stroke-linecap="round" stroke-linejoin="round">
             <path d="{path}"/></svg>"#
     );
     svg()

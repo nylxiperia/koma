@@ -1,4 +1,7 @@
-use gpui::{App, FocusHandle, ScrollHandle, Window, div, prelude::*, px, rems};
+use gpui::{
+    Anchor, AnchoredPositionMode, App, Bounds, BoxShadow, FocusHandle, ScrollHandle, Window,
+    anchored, deferred, div, point, prelude::*, px, rems, size,
+};
 
 use super::{AppShell, ThemePalette, button, icon};
 
@@ -13,7 +16,7 @@ const PREFERRED_FAMILIES: [&str; 8] = [
     "Segoe UI",
 ];
 
-fn installed(name: &str, fonts: &[String]) -> bool {
+pub(super) fn installed(name: &str, fonts: &[String]) -> bool {
     fonts.iter().any(|f| f.eq_ignore_ascii_case(name))
 }
 
@@ -33,8 +36,15 @@ fn choices<'a>(current: Option<&'a str>, fonts: &[String]) -> Vec<Option<&'a str
             .filter(|name| installed(name, fonts))
             .map(Some),
     );
-    if !families.contains(&current) {
-        families.push(current);
+    if let Some(name) = current {
+        if let Some(preset) = families
+            .iter_mut()
+            .find(|family| family.is_some_and(|preset| preset.eq_ignore_ascii_case(name)))
+        {
+            *preset = current;
+        } else {
+            families.push(current);
+        }
     }
     families
 }
@@ -55,30 +65,32 @@ pub(super) fn trigger(
         "M6 9l6 6 6-6"
     };
 
-    button(
+    let height = px(26.);
+    let button = button(
         "font-trigger",
         format!("界面字体，{current}"),
         palette,
         true,
-        cx.listener(|shell, _, _, cx| {
+        cx.listener(|shell, _, window, cx| {
             if shell.settings.picker.is_some() {
-                shell.settings.close_picker();
+                shell.settings.dismiss_picker(window, cx);
             } else {
                 shell.settings.picker = Some(FontPicker::new(shell, cx));
-                shell.settings.scroll.scroll_to_item(1);
+                window.focus(&shell.settings.font_trigger, cx);
+                cx.notify();
             }
-            cx.notify();
         }),
     )
     .track_focus(&shell.settings.font_trigger)
     .aria_expanded(open)
-    .min_h(px(34.))
+    .h(height)
     .min_w_0()
     .flex_shrink_1()
-    .px(px(14.))
-    .gap(px(10.))
-    .bg(palette.surface_subtle)
-    .text_size(rems(0.93))
+    .px(px(11.))
+    .gap(px(8.))
+    .bg(palette.surface)
+    .text_size(rems(0.84))
+    .line_height(px(22.))
     .child(
         div()
             .min_w_0()
@@ -86,7 +98,40 @@ pub(super) fn trigger(
             .text_ellipsis_middle()
             .child(current),
     )
-    .child(icon(chevron, palette.muted, 14.))
+    .child(icon(chevron, palette.muted, 11.));
+
+    let bounds = shell.settings.trigger_bounds.clone();
+    div()
+        .flex()
+        .min_w_0()
+        .on_children_prepainted(move |children, _, _| {
+            if let Some(trigger) = children.first() {
+                bounds.set(*trigger);
+            }
+        })
+        .child(button)
+        .when_some(shell.settings.picker.as_ref(), |el, picker| {
+            // This zero-size origin follows the trigger through scrolling and resizing.
+            // Only the button contributes to the row's layout.
+            let menu = anchored()
+                .position_mode(AnchoredPositionMode::Local)
+                .anchor(Anchor::TopRight)
+                .attach(
+                    Bounds::new(point(px(0.), px(0.)), size(px(0.), height)),
+                    Anchor::BottomRight,
+                )
+                .offset(point(px(0.), px(6.)))
+                .snap_to_window_with_margin(px(12.))
+                .child(picker.panel(palette, cx));
+            el.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .size_0()
+                    .child(deferred(menu)),
+            )
+        })
 }
 
 pub(super) struct FontPicker {
@@ -121,16 +166,20 @@ impl FontPicker {
         Self { scroll, options }
     }
 
-    pub(super) fn reveal_focus(&self, window: &Window) -> bool {
-        if let Some(index) = self
+    pub(super) fn move_focus(&self, reverse: bool, window: &mut Window, cx: &mut App) {
+        let current = self
             .options
             .iter()
-            .position(|option| option.focus.is_focused(window))
-        {
-            self.scroll.scroll_to_item(index);
-            return true;
-        }
-        false
+            .position(|option| option.focus.is_focused(window));
+        // The system default is always present. Keep Tab inside the deferred menu.
+        let count = self.options.len();
+        let index = if reverse {
+            (current.unwrap_or(0) + count - 1) % count
+        } else {
+            current.map_or(0, |i| (i + 1) % count)
+        };
+        window.focus(&self.options[index].focus, cx);
+        self.scroll.scroll_to_item(index);
     }
 
     pub(super) fn panel(&self, palette: ThemePalette, cx: &Context<AppShell>) -> impl IntoElement {
@@ -138,18 +187,29 @@ impl FontPicker {
             .id("font-picker")
             .flex()
             .flex_col()
-            .self_end()
-            .w(px(320.))
-            .max_h(px(180.))
-            .rounded(px(14.))
+            .w(px(264.))
+            .max_h(px(172.))
+            .rounded(px(12.))
             .border_1()
-            .border_color(palette.border)
-            .bg(palette.surface_elevated)
-            .text_size(rems(0.93))
+            .border_color(palette.rule_strong)
+            .bg(palette.elevated)
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(5.), palette.shadow.into()).blur_radius(px(18.)),
+            ])
+            .text_size(rems(0.84))
             .p(px(5.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .when(self.options.len() > 5, InteractiveElement::occlude)
+            .occlude()
+            .on_mouse_down_out(
+                cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
+                    // Let a second trigger click toggle once, on release.
+                    let trigger = shell.settings.trigger_bounds.get();
+                    if !trigger.contains(&event.position) {
+                        shell.settings.dismiss_picker(window, cx);
+                    }
+                }),
+            )
             .children(self.options.iter().enumerate().map(|(index, option)| {
                 let family = option.family.clone();
                 button(
@@ -158,15 +218,14 @@ impl FontPicker {
                     palette,
                     true,
                     cx.listener(move |shell, _, window, cx| {
-                        shell.settings.close_picker();
-                        window.focus(&shell.settings.font_trigger, cx);
+                        shell.settings.dismiss_picker(window, cx);
                         shell.change_config(cx, |config| config.font.ui_family.clone_from(&family));
                     }),
                 )
                 .track_focus(&option.focus)
                 .aria_selected(option.selected)
-                .min_h(px(32.))
-                .px(px(12.))
+                .h(px(28.))
+                .px(px(10.))
                 .gap(px(8.))
                 .child(
                     div()
@@ -178,7 +237,7 @@ impl FontPicker {
                 )
                 .when(option.selected, |el| {
                     el.bg(palette.hover)
-                        .child(icon("M4 12l5 5L20 6", palette.ink, 15.5))
+                        .child(icon("M4 12l5 5L20 6", palette.ink, 13.))
                 })
             }))
     }
@@ -194,6 +253,11 @@ mod tests {
         let presets = vec![None, Some("Noto Sans SC"), Some("Microsoft YaHei UI")];
         assert_eq!(choices(None, &fonts), presets);
         assert_eq!(choices(Some("Noto Sans SC"), &fonts), presets);
+        assert_eq!(
+            choices(Some("noto sans SC"), &fonts),
+            vec![None, Some("noto sans SC"), Some("Microsoft YaHei UI")]
+        );
+        assert_eq!(label(Some("CUSTOM"), &fonts), "CUSTOM");
         for current in ["Custom", "Missing", "Segoe UI"] {
             let mut expected = presets.clone();
             expected.push(Some(current));

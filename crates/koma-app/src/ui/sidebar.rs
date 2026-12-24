@@ -1,4 +1,4 @@
-use gpui::{FontWeight, div, prelude::*, px};
+use gpui::{FontWeight, div, prelude::*, px, rems};
 
 use super::{button, icon};
 use crate::{router::Route, theme::ThemePalette, views::AppShell};
@@ -23,15 +23,16 @@ pub fn sidebar(
             }),
         )
         .aria_selected(selected)
-        .h(px(34.))
-        .gap(px(10.))
+        .h(px(28.))
+        .gap(px(9.))
+        .text_size(rems(0.86))
         .text_color(color)
         .when(collapsed, Styled::justify_center)
         .when(!collapsed, |el| el.px(px(12.)))
         .when(selected, |el| {
             el.bg(palette.hover).font_weight(FontWeight::MEDIUM)
         })
-        .child(icon(route_icon(route), color, 15.5))
+        .child(icon(route_icon(route), color, 13.))
         .when(!collapsed, |el| el.child(route.label()))
     };
 
@@ -39,13 +40,24 @@ pub fn sidebar(
         .flex()
         .flex_col()
         .flex_none()
-        .w(px(if collapsed { 56. } else { 204. }))
-        .h_full()
-        .pt(px(8.))
-        .px(px(if collapsed { 11. } else { 8. }))
-        .pb(px(14.))
-        .bg(palette.chrome)
-        .gap(px(3.))
+        .w(px(if collapsed { 48. } else { 168. }))
+        .my(px(20.))
+        .border_r_1()
+        .border_color(palette.rule)
+        .px(px(if collapsed { 9. } else { 14. }))
+        .pt(px(16.))
+        .pb(px(4.))
+        .gap(px(4.))
+        .when(!collapsed, |rail| {
+            rail.child(
+                div()
+                    .pl(px(12.))
+                    .mb(px(8.))
+                    .text_size(rems(0.72))
+                    .text_color(palette.subtle)
+                    .child("目录"),
+            )
+        })
         .children(
             [
                 Route::Library,

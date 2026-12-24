@@ -1,4 +1,4 @@
-use gpui::{Window, WindowControlArea, div, prelude::*, px};
+use gpui::{Window, WindowControlArea, div, prelude::*, px, rems};
 use koma_core::{AppConfig, ThemeMode};
 
 use super::{button, icon};
@@ -41,19 +41,30 @@ pub fn topbar(
             })
             .window_control_area(area)
             .rounded(px(0.))
-            .w(px(46.))
+            .w(px(38.))
             .h_full()
             .justify_center()
-            .child(icon(path, palette.ink, 16.))
+            .child(icon(path, palette.ink, 13.))
         };
 
     div()
         .flex()
         .flex_none()
         .items_center()
-        .h(px(44.))
-        .pl(px(13.))
-        .bg(palette.chrome)
+        .h(px(36.))
+        .pl(px(11.))
+        .bg(palette.paper)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(rems(0.76))
+                .text_color(palette.subtle)
+                .child(format!("KOMA  ·  {}", history.current().label())),
+        )
         .child(
             button(
                 "sidebar",
@@ -64,13 +75,13 @@ pub fn topbar(
                     shell.change_config(cx, |c| c.sidebar_collapsed = !c.sidebar_collapsed);
                 }),
             )
-            .size(px(30.))
+            .size(px(26.))
             .justify_center()
             .mr(px(6.))
             .child(icon(
                 "M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1z M9 4v16",
                 palette.muted,
-                16.,
+                13.5,
             )),
         )
         .child(
@@ -84,9 +95,9 @@ pub fn topbar(
                     cx.notify();
                 }),
             )
-            .size(px(30.))
+            .size(px(26.))
             .justify_center()
-            .child(icon("M15 5l-7 7 7 7", palette.muted, 16.)),
+            .child(icon("M15 5l-7 7 7 7", palette.muted, 13.5)),
         )
         .child(
             button(
@@ -99,9 +110,9 @@ pub fn topbar(
                     cx.notify();
                 }),
             )
-            .size(px(30.))
+            .size(px(26.))
             .justify_center()
-            .child(icon("M9 5l7 7-7 7", palette.muted, 16.)),
+            .child(icon("M9 5l7 7-7 7", palette.muted, 13.5)),
         )
         .child(
             div()
@@ -119,10 +130,10 @@ pub fn topbar(
                     shell.change_config(cx, |c| c.theme = c.theme.toggled());
                 }),
             )
-            .size(px(30.))
+            .size(px(26.))
             .justify_center()
-            .mr(px(12.))
-            .child(icon(theme_icon, palette.muted, 16.)),
+            .mr(px(8.))
+            .child(icon(theme_icon, palette.muted, 13.5)),
         )
         .child(caption(
             "minimize",

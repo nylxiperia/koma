@@ -30,8 +30,8 @@ impl AppShell {
             store,
             history: NavigationHistory::default(),
             focus_handle: cx.focus_handle(),
+            settings: pages::SettingsState::new(cx, &installed_fonts),
             installed_fonts,
-            settings: pages::SettingsState::new(cx),
             pending_save: None,
             save_error: None,
         }
@@ -94,11 +94,6 @@ impl Render for AppShell {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(palette.canvas)
-            .rounded_tl(px(14.))
-            .border_t_1()
-            .border_l_1()
-            .border_color(palette.canvas_edge)
             .when_some(self.save_error.clone(), |el, message| {
                 el.child(
                     div()
@@ -108,33 +103,28 @@ impl Render for AppShell {
                         .overflow_y_scroll()
                         .px(px(28.))
                         .py(px(10.))
-                        .bg(palette.surface_subtle)
-                        .rounded_tl(px(13.))
+                        .bg(palette.surface)
                         .child(message),
                 )
             })
-            .child(pages::page(self, palette, cx));
+            .child(pages::page(self, palette, window, cx));
 
         div()
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
             .flex_col()
-            .bg(palette.chrome)
+            .bg(palette.paper)
             .text_color(palette.ink)
             .text_size(px(font.base_size_px))
             .when_some(font.ui_family.clone(), Styled::font_family)
             .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "tab" {
-                    if event.keystroke.modifiers.shift {
-                        window.focus_prev(cx);
-                    } else {
-                        window.focus_next(cx);
-                    }
-                    if shell.history.current() == Route::Settings {
-                        shell.settings.reveal_focus(window, cx);
-                    }
-                }
+                shell.settings.handle_key(
+                    &event.keystroke.key,
+                    event.keystroke.modifiers.shift,
+                    window,
+                    cx,
+                );
             }))
             .child(ui::topbar(&self.history, &self.config, palette, window, cx))
             .child(
