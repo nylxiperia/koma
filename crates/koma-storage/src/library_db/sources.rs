@@ -2,8 +2,9 @@ use koma_core::{
     ChapterId, ComicId, CoreError, CoreResult, DownloadStatus, DownloadTask, InstalledSourceRecord,
     SourceId, SourceStateStore,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+use std::collections::HashMap;
 
 use super::{LibraryDb, PageIndex, comic_id_from_row};
 use crate::StorageResult;
@@ -33,7 +34,31 @@ pub(super) const SCHEMA_V2: &str = "
 
 impl LibraryDb {
     pub fn upsert_installed_source(&self, record: &InstalledSourceRecord) -> StorageResult<()> {
-        self.connection()?.execute(
+        Self::write_record(&*self.connection()?, record)
+    }
+
+    /// Make the installed version and all of its initialization writes visible together.
+    pub fn commit_source_install(
+        &self,
+        record: &InstalledSourceRecord,
+        data: &HashMap<String, Option<Value>>,
+        settings: &HashMap<String, Value>,
+    ) -> StorageResult<()> {
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        Self::write_record(&tx, record)?;
+        for (key, value) in data {
+            write_data(&tx, &record.id.0, key, value.as_ref())?;
+        }
+        for (key, value) in settings {
+            write_setting(&tx, &record.id.0, key, value)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_record(db: &Connection, record: &InstalledSourceRecord) -> StorageResult<()> {
+        db.execute(
             "INSERT INTO installed_sources
                 (source_key,name,version,script_file,source_url,enabled,added_at_unix)
              VALUES (?,?,?,?,?,?,?)
@@ -169,22 +194,36 @@ impl LibraryDb {
             .optional()?;
         Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
     }
+}
 
-    fn write_state(
-        &self,
-        sql: &str,
-        source: &str,
-        key: &str,
-        value: Option<&Value>,
-    ) -> StorageResult<()> {
-        let db = self.connection()?;
-        if let Some(value) = value {
-            db.execute(sql, params![source, key, serde_json::to_string(value)?])?;
-        } else {
-            db.execute(sql, [source, key])?;
-        }
-        Ok(())
+fn write_data(
+    db: &Connection,
+    source: &str,
+    key: &str,
+    value: Option<&Value>,
+) -> StorageResult<()> {
+    if let Some(value) = value {
+        db.execute(
+            "INSERT INTO source_kv (source_key,data_key,value_json) VALUES (?,?,?)
+            ON CONFLICT(source_key,data_key) DO UPDATE SET value_json=excluded.value_json",
+            params![source, key, serde_json::to_string(value)?],
+        )?;
+    } else {
+        db.execute(
+            "DELETE FROM source_kv WHERE source_key=? AND data_key=?",
+            [source, key],
+        )?;
     }
+    Ok(())
+}
+
+fn write_setting(db: &Connection, source: &str, key: &str, value: &Value) -> StorageResult<()> {
+    db.execute(
+        "INSERT INTO source_settings (source_key,setting_key,value_json) VALUES (?,?,?)
+        ON CONFLICT(source_key,setting_key) DO UPDATE SET value_json=excluded.value_json",
+        params![source, key, serde_json::to_string(value)?],
+    )?;
+    Ok(())
 }
 
 impl SourceStateStore for LibraryDb {
@@ -197,23 +236,14 @@ impl SourceStateStore for LibraryDb {
         .map_err(|err| CoreError::Storage(err.to_string()))
     }
     fn save_data(&self, source: &str, key: &str, value: &Value) -> CoreResult<()> {
-        self.write_state(
-            "INSERT INTO source_kv (source_key,data_key,value_json) VALUES (?,?,?)
-            ON CONFLICT(source_key,data_key) DO UPDATE SET value_json=excluded.value_json",
-            source,
-            key,
-            Some(value),
-        )
-        .map_err(|err| CoreError::Storage(err.to_string()))
+        self.connection()
+            .and_then(|db| write_data(&db, source, key, Some(value)))
+            .map_err(|err| CoreError::Storage(err.to_string()))
     }
     fn delete_data(&self, source: &str, key: &str) -> CoreResult<()> {
-        self.write_state(
-            "DELETE FROM source_kv WHERE source_key=? AND data_key=?",
-            source,
-            key,
-            None,
-        )
-        .map_err(|err| CoreError::Storage(err.to_string()))
+        self.connection()
+            .and_then(|db| write_data(&db, source, key, None))
+            .map_err(|err| CoreError::Storage(err.to_string()))
     }
     fn load_setting(&self, source: &str, key: &str) -> CoreResult<Option<Value>> {
         self.read_state(
@@ -224,13 +254,50 @@ impl SourceStateStore for LibraryDb {
         .map_err(|err| CoreError::Storage(err.to_string()))
     }
     fn save_setting(&self, source: &str, key: &str, value: &Value) -> CoreResult<()> {
-        self.write_state(
-            "INSERT INTO source_settings (source_key,setting_key,value_json) VALUES (?,?,?)
-            ON CONFLICT(source_key,setting_key) DO UPDATE SET value_json=excluded.value_json",
-            source,
-            key,
-            Some(value),
-        )
-        .map_err(|err| CoreError::Storage(err.to_string()))
+        self.connection()
+            .and_then(|db| write_setting(&db, source, key, value))
+            .map_err(|err| CoreError::Storage(err.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_rolls_back_record_and_data_if_a_setting_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db = LibraryDb::open(dir.path().join("db"), dir.path().join("images"))?;
+        let old = InstalledSourceRecord {
+            id: SourceId("demo".into()),
+            name: "Demo".into(),
+            version: "1".into(),
+            script_file: "demo.js".into(),
+            source_url: None,
+            enabled: true,
+            added_at_unix: 1,
+        };
+        db.upsert_installed_source(&old)?;
+        db.save_data("demo", "account", &Value::from("original"))?;
+        db.connection()?.execute_batch(
+            "CREATE TEMP TRIGGER reject_setting BEFORE INSERT ON source_settings
+             BEGIN SELECT RAISE(ABORT, 'setting failure'); END;",
+        )?;
+        let new = InstalledSourceRecord {
+            script_file: "replacement.js".into(),
+            version: "2".into(),
+            ..old.clone()
+        };
+        let data = HashMap::from([("account".into(), None)]);
+        let settings = HashMap::from([("base".into(), Value::from("new"))]);
+        assert!(db.commit_source_install(&new, &data, &settings).is_err());
+        assert_eq!(db.list_installed_sources()?, [old]);
+        assert_eq!(
+            db.load_data("demo", "account")?,
+            Some(Value::from("original"))
+        );
+        assert_eq!(db.load_setting("demo", "base")?, None);
+        Ok(())
     }
 }

@@ -3054,9 +3054,12 @@ dependencies = [
  "image",
  "koma-core",
  "koma-imaging",
+ "koma-source-js",
  "koma-storage",
  "raw-window-handle",
+ "serde_json",
  "smallvec",
+ "tokio",
  "windows 0.62.2",
 ]
 

@@ -1,16 +1,16 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::sources::SourceManager;
 use gpui::{Context, Task, prelude::*};
 use koma_core::{
     ComicId, ComicSummary, FavoriteComic, FavoriteImage, FavoriteImageId, ReadingProgress,
     model::PageId,
 };
-use koma_storage::{LibraryDb, StorageResult};
+use koma_storage::{AppPaths, LibraryDb, StorageResult};
 
 use super::AppShell;
 
@@ -28,7 +28,8 @@ pub(super) struct Persistence {
 }
 
 struct LibrarySnapshot {
-    comics: StorageResult<Vec<ComicId>>,
+    comics: StorageResult<Vec<FavoriteComic>>,
+    sources: anyhow::Result<(SourceManager, Vec<koma_core::InstalledSourceRecord>)>,
     progress: StorageResult<Vec<ReadingProgress>>,
     images: StorageResult<Vec<FavoriteImage>>,
 }
@@ -119,12 +120,22 @@ impl Persistence {
 }
 
 impl AppShell {
-    pub(super) fn start_database(
-        &mut self,
-        db_path: PathBuf,
-        images_dir: PathBuf,
-        cx: &mut Context<Self>,
-    ) {
+    // The final Venera handle joins its JS worker. Release it and the SQLite
+    // connection on a background thread after the shutdown write barrier.
+    pub fn close_services(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let db = std::mem::take(&mut self.persistence.db);
+        let sources = self.sources.take();
+        self.media
+            .set_sources(None, self.config.decode_cache_mib, cx);
+        cx.background_spawn(async move {
+            drop((sources, db));
+        })
+    }
+
+    pub(super) fn start_database(&mut self, paths: &AppPaths, cx: &mut Context<Self>) {
+        let db_path = paths.library_db();
+        let images_dir = paths.favorite_images_dir();
+        let sources_dir = paths.sources_dir();
         let slot = self.persistence.db.clone();
         self.persistence.pending = Some(cx.spawn(async move |shell, cx| {
             let result = cx
@@ -134,7 +145,13 @@ impl AppShell {
                     });
                     db.as_ref()
                         .map(|db| LibrarySnapshot {
-                            comics: db.list_favorite_comic_ids(),
+                            comics: db.list_favorite_comics(),
+                            sources: SourceManager::new(db.clone(), &sources_dir).and_then(
+                                |manager| {
+                                    let records = manager.installed()?;
+                                    Ok((manager, records))
+                                },
+                            ),
                             progress: db.list_all_reading_progress(),
                             images: db.list_favorite_images(),
                         })
@@ -143,7 +160,7 @@ impl AppShell {
                 .await;
             if let Err(error) = shell.update(cx, |shell, cx| {
                 match result {
-                    Ok(snapshot) => shell.merge_library(snapshot),
+                    Ok(snapshot) => shell.merge_library(snapshot, cx),
                     Err(error) => shell
                         .persistence
                         .report(format!("书架数据库不可用，收藏和阅读进度无法保存。{error}")),
@@ -155,14 +172,20 @@ impl AppShell {
         }));
     }
 
-    fn merge_library(&mut self, snapshot: LibrarySnapshot) {
+    fn merge_library(&mut self, snapshot: LibrarySnapshot, cx: &mut Context<Self>) {
+        match snapshot.sources {
+            Ok((manager, records)) => self.restore_sources(manager, records, cx),
+            Err(e) => self.persistence.report(format!("漫画源初始化失败。{e}")),
+        }
         match snapshot.comics {
-            Ok(ids) => {
-                for id in ids {
+            Ok(comics) => {
+                for comic in comics {
+                    let id = comic.summary.id.clone();
                     if let Some(pending) = self.persistence.comics.get_mut(&id) {
                         pending.confirmed = true;
                     } else {
                         self.favorite_comic_ids.insert(id);
+                        self.favorite_comics.push(comic);
                     }
                 }
             }
@@ -200,7 +223,7 @@ impl AppShell {
                 .persistence
                 .report(format!("无法读取收藏图片。{error}")),
         }
-        self.library.refilter(&self.favorite_comic_ids);
+        self.sync_shelf();
     }
 
     // Await the previous operation before starting any I/O. The tail therefore
@@ -254,20 +277,22 @@ impl AppShell {
                 remaining: 0,
             })
             .remaining += 1;
-        self.set_favorite(&id, favorite);
+        let entry = FavoriteComic {
+            summary,
+            added_at_unix: timestamp(),
+            group_name: None,
+        };
+        self.set_favorite(&entry, favorite);
+        let saved_entry = entry.clone();
         cx.notify();
         self.write_db(
             cx,
             "更新漫画收藏",
             move |db| {
                 if favorite {
-                    db.add_favorite_comic(&FavoriteComic {
-                        summary,
-                        added_at_unix: timestamp(),
-                        group_name: None,
-                    })?;
+                    db.add_favorite_comic(&saved_entry)?;
                 } else {
-                    db.remove_favorite_comic(&summary.id)?;
+                    db.remove_favorite_comic(&saved_entry.summary.id)?;
                 }
                 Ok(favorite)
             },
@@ -276,20 +301,26 @@ impl AppShell {
                     && let Some(confirmed) = pending.complete(result)
                 {
                     shell.persistence.comics.remove(&id);
-                    shell.set_favorite(&id, confirmed);
+                    shell.set_favorite(&entry, confirmed);
                 }
             },
         );
     }
 
-    fn set_favorite(&mut self, id: &ComicId, favorite: bool) {
+    fn set_favorite(&mut self, entry: &FavoriteComic, favorite: bool) {
+        let id = &entry.summary.id;
         let changed = if favorite {
             self.favorite_comic_ids.insert(id.clone())
         } else {
             self.favorite_comic_ids.remove(id)
         };
         if changed {
-            self.library.refilter(&self.favorite_comic_ids);
+            if favorite {
+                self.favorite_comics.insert(0, entry.clone());
+            } else {
+                self.favorite_comics.retain(|comic| &comic.summary.id != id);
+            }
+            self.sync_shelf();
         }
     }
 

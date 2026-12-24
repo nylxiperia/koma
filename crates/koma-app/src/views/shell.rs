@@ -1,16 +1,17 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{FocusHandle, KeyDownEvent, Task, Window, div, prelude::*, px, rems};
-use koma_core::{AppConfig, ComicDetail, ComicId, FavoriteImage, ReadingProgress};
+use koma_core::{AppConfig, ComicDetail, ComicId, FavoriteComic, FavoriteImage, ReadingProgress};
 use koma_storage::{AppPaths, ConfigStore};
 
 use super::{
-    detail::OpenTarget, favorites::Gallery, library::Library, pages, persistence::Persistence,
-    reader::ReaderView,
+    detail::OpenTarget, explore::Explore, favorites::Gallery, library::Library, pages,
+    persistence::Persistence, reader::ReaderView,
 };
 use crate::{
     media::MediaWindow,
     router::{NavigationHistory, Route},
+    sources::SourceManager,
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
     ui,
 };
@@ -23,9 +24,14 @@ pub struct AppShell {
     pub(crate) sidebar_drag: Option<ui::SidebarDrag>,
     focus_handle: FocusHandle,
     pub(super) library: Library,
+    pub(super) sources: Option<SourceManager>,
+    pub(super) explore: Explore,
+    pub(super) chapter_group: usize,
+    pub(super) favorite_comics: Vec<FavoriteComic>,
     pub(super) detail: Option<ComicDetail>,
     pub(super) reader: Option<ReaderView>,
     pub(super) opening: Option<Task<()>>,
+    pub(super) waiting_for_source: Option<(ComicId, OpenTarget)>,
     pub(super) open_error: Option<String>,
     pub(crate) media: MediaWindow,
     pub(super) installed_fonts: Vec<String>,
@@ -48,11 +54,16 @@ impl AppShell {
     ) -> Self {
         let installed_fonts = cx.text_system().all_font_names();
         let mut shell = Self {
-            media: MediaWindow::new(config.decode_cache_mib),
+            media: MediaWindow::new(config.decode_cache_mib, None),
+            sources: None,
+            explore: Explore::default(),
+            chapter_group: 0,
+            favorite_comics: Vec::new(),
             library: Library::default(),
             detail: None,
             reader: None,
             opening: None,
+            waiting_for_source: None,
             open_error: None,
             config,
             store,
@@ -70,7 +81,7 @@ impl AppShell {
             pending_save: None,
             save_error: None,
         };
-        shell.start_database(paths.library_db(), paths.favorite_images_dir(), cx);
+        shell.start_database(paths, cx);
         if !shell.config.library_roots.is_empty() {
             shell.refresh(cx);
         }
@@ -81,9 +92,13 @@ impl AppShell {
         self.focus_handle.clone()
     }
 
-    pub fn take_pending_saves(&mut self, cx: &mut Context<Self>) -> [Option<Task<()>>; 2] {
+    pub fn take_pending_saves(&mut self, cx: &mut Context<Self>) -> [Option<Task<()>>; 3] {
         self.flush_progress(cx);
-        [self.pending_save.take(), self.persistence.pending.take()]
+        [
+            self.pending_save.take(),
+            self.persistence.pending.take(),
+            self.explore.mutation.take(),
+        ]
     }
 
     pub fn change_config(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut AppConfig)) {
@@ -140,6 +155,7 @@ impl AppShell {
         self.context_menu.dismiss();
         self.library.managing = false;
         self.settings.close_picker();
+        self.explore.close_panel();
         self.gallery.lightbox = None;
         self.sidebar_drag = None;
     }
@@ -148,6 +164,7 @@ impl AppShell {
         self.dismiss_overlays();
         window.focus(&self.focus_handle, cx);
         self.opening = None;
+        self.waiting_for_source = None;
         self.open_error = None;
         self.flush_progress(cx);
         self.reader = None;
@@ -163,6 +180,10 @@ impl AppShell {
                 chapter_id,
             } => self.load_pages(comic_id.clone(), chapter_id.clone(), None, cx),
             Route::ComicDetail(_) => {}
+            Route::Explore => {
+                self.detail = None;
+                self.start_exploring(cx);
+            }
             _ => self.detail = None,
         }
         cx.notify();
@@ -181,10 +202,11 @@ impl Render for AppShell {
             .map_or(self.config.sidebar_width_px, ui::SidebarDrag::width);
         let content = match self.history.current() {
             Route::FavoriteImages => self.favorites_view(palette, window, cx).into_any_element(),
+            Route::Explore => self.explore_view(palette, window, cx).into_any_element(),
             Route::Library => self.library_view(palette, window, cx).into_any_element(),
             Route::ComicDetail(_) => self.detail_view(palette, window, cx).into_any_element(),
             Route::Reader { .. } => self.reader_view(palette, window, cx).into_any_element(),
-            _ => {
+            Route::Settings | Route::Downloads => {
                 self.media.thumbnails(&[], window, cx);
                 pages::page(self, palette, window, cx).into_any_element()
             }
@@ -198,6 +220,35 @@ impl Render for AppShell {
             .min_h_0()
             .overflow_hidden()
             .child(content)
+            .when(
+                matches!(
+                    self.history.current(),
+                    Route::Library | Route::FavoriteImages
+                ),
+                |el| {
+                    el.when_some(self.open_status(), |el, text| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(20.))
+                                .left(px(32.))
+                                .right(px(32.))
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .rounded(px(12.))
+                                        .bg(palette.popover_bg)
+                                        .text_color(palette.muted)
+                                        .text_size(rems(TEXT_CONTROL))
+                                        .px(px(14.))
+                                        .py(px(6.))
+                                        .child(text),
+                                ),
+                        )
+                    })
+                },
+            )
             .when_some(
                 self.persistence
                     .error
@@ -244,6 +295,10 @@ impl Render for AppShell {
                         cx.stop_propagation();
                         cx.notify();
                     }
+                } else if matches!(shell.history.current(), Route::Explore)
+                    && event.keystroke.key == "escape"
+                {
+                    shell.escape_explore(window, cx);
                 } else if event.keystroke.key == "escape" && shell.library.managing {
                     shell.library.managing = false;
                     cx.stop_propagation();

@@ -24,12 +24,31 @@ pub(super) struct GridWindow {
 
 impl GridViewport {
     fn visible(self, count: usize, scroll: f32, card_height: f32) -> GridWindow {
+        self.window(count, scroll, card_height, false)
+    }
+
+    fn window(self, count: usize, scroll: f32, card_height: f32, shared: bool) -> GridWindow {
         let columns = ((self.width + COLUMN_GAP) / (CARD_WIDTH + COLUMN_GAP))
             .floor()
             .max(1.) as usize;
         let rows = count.div_ceil(columns);
         let stride = card_height + ROW_GAP;
         let start = scroll - self.top;
+        // Sections share a viewport. Don't prefetch the first or last two
+        // rows of every section when the whole grid is outside overscan.
+        let total = (rows as f32 * stride - ROW_GAP).max(0.);
+        if shared
+            && (self.height == 0.
+                || start + self.height < -2. * stride
+                || start > total + 2. * stride)
+        {
+            return GridWindow {
+                columns,
+                cards: 0..0,
+                before: total,
+                after: 0.,
+            };
+        }
         let first = ((start + ROW_GAP) / stride).floor() as usize;
         let end = ((start + self.height) / stride).ceil() as usize;
         let first = first.min(rows).saturating_sub(2);
@@ -50,9 +69,21 @@ pub(super) struct Grid {
 }
 
 impl Grid {
+    pub fn sharing(scroll: &ScrollHandle) -> Self {
+        Self {
+            scroll: scroll.clone(),
+            ..Self::default()
+        }
+    }
+
     pub fn visible(&self, count: usize, height: f32) -> GridWindow {
         self.viewport
             .visible(count, -f32::from(self.scroll.offset().y), height)
+    }
+
+    pub fn visible_section(&self, count: usize, height: f32) -> GridWindow {
+        self.viewport
+            .window(count, -f32::from(self.scroll.offset().y), height, true)
     }
 
     // The last child is the grid, below any filter, manager or status text.
@@ -61,6 +92,15 @@ impl Grid {
         column: Div,
         cx: &Context<AppShell>,
         select: fn(&mut AppShell) -> &mut Self,
+    ) -> Div {
+        self.measure_section(column, cx, move |shell| Some(select(shell)))
+    }
+
+    pub fn measure_section(
+        &self,
+        column: Div,
+        cx: &Context<AppShell>,
+        select: impl Fn(&mut AppShell) -> Option<&mut Self> + Copy + 'static,
     ) -> Div {
         let viewport = self.viewport;
         let scroll = self.scroll.clone();
@@ -81,8 +121,10 @@ impl Grid {
                 cx.defer(move |cx| {
                     if let Some(shell) = entity.upgrade() {
                         shell.update(cx, |shell, cx| {
-                            select(shell).viewport = measured;
-                            cx.notify();
+                            if let Some(grid) = select(shell) {
+                                grid.viewport = measured;
+                                cx.notify();
+                            }
                         });
                     }
                 });
@@ -123,6 +165,20 @@ impl GridWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distant_sections_keep_their_height_without_loading_covers() {
+        let view = GridViewport {
+            width: 504.,
+            height: 600.,
+            top: 2400.,
+        };
+        for scroll in [0., 6000.] {
+            let section = view.window(12, scroll, 272., true);
+            assert_eq!(section.cards, 0..0);
+            assert!((section.before + section.after - 1172.).abs() < f32::EPSILON);
+        }
+    }
 
     #[test]
     fn gallery_only_mounts_viewport_and_overscan_for_large_collections() {

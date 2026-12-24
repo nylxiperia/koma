@@ -50,6 +50,7 @@ smallvec = "1"
 koma-core = { path = "crates/koma-core" }
 koma-storage = { path = "crates/koma-storage" }
 koma-imaging = { path = "crates/koma-imaging" }
+koma-source-js = { path = "crates/koma-source-js" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

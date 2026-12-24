@@ -4,10 +4,16 @@ use moka::sync::Cache;
 
 use crate::{DecodedImage, ImagingResult};
 
+#[derive(Clone)]
+struct CachedImage {
+    pixels: Arc<DecodedImage>,
+    source: Option<Arc<[u8]>>,
+}
+
 /// Clones share one byte budget and coalesce concurrent loads of the same key.
 #[derive(Clone)]
 pub struct ImageCache {
-    images: Cache<String, Arc<DecodedImage>>,
+    images: Cache<String, CachedImage>,
     budget: u64,
 }
 
@@ -19,20 +25,49 @@ impl ImageCache {
     pub fn with_budget_bytes(budget: u64) -> Self {
         let images = Cache::builder()
             .max_capacity(budget)
-            .weigher(|_: &String, img: &Arc<DecodedImage>| {
-                img.byte_len().min(u32::MAX as usize) as u32
+            .weigher(|_: &String, img: &CachedImage| {
+                let encoded = img.source.as_ref().map_or(0, |bytes| bytes.len());
+                img.pixels
+                    .byte_len()
+                    .saturating_add(encoded)
+                    .min(u32::MAX as usize) as u32
             })
             .build();
         Self { images, budget }
     }
 
     pub fn get(&self, key: &str) -> Option<Arc<DecodedImage>> {
-        self.images.get(key)
+        self.images.get(key).map(|entry| entry.pixels)
     }
 
     pub fn insert(&self, key: String, image: Arc<DecodedImage>) {
-        self.images.insert(key, image);
+        self.images.insert(
+            key,
+            CachedImage {
+                pixels: image,
+                source: None,
+            },
+        );
         self.images.run_pending_tasks();
+    }
+
+    /// Keep speculative pixels and their exact input together under one eviction budget.
+    pub fn insert_with_source(&self, key: String, pixels: Arc<DecodedImage>, source: Arc<[u8]>) {
+        self.images.insert(
+            key,
+            CachedImage {
+                pixels,
+                source: Some(source),
+            },
+        );
+        self.images.run_pending_tasks();
+    }
+
+    /// Transfer ownership to the mounted page instead of pinning a second copy here.
+    pub fn take_with_source(&self, key: &str) -> Option<(Arc<DecodedImage>, Arc<[u8]>)> {
+        let entry = self.images.remove(key)?;
+        self.images.run_pending_tasks();
+        Some((entry.pixels, entry.source?))
     }
 
     pub fn get_or_try_insert_with(
@@ -42,7 +77,13 @@ impl ImageCache {
     ) -> ImagingResult<Arc<DecodedImage>> {
         let result = self
             .images
-            .try_get_with(key, || load().map(Arc::new))
+            .try_get_with(key, || {
+                load().map(|image| CachedImage {
+                    pixels: Arc::new(image),
+                    source: None,
+                })
+            })
+            .map(|entry| entry.pixels)
             .map_err(Arc::unwrap_or_clone);
         if result.is_ok() {
             self.images.run_pending_tasks();

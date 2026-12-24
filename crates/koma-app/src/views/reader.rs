@@ -8,11 +8,11 @@ use koma_core::{
     ChapterId, ComicId, FavoriteImage, FavoriteImageId, PageLocation, PageRef, ReaderState,
     ReadingAxis, ReadingMode, ReadingProgress, model::PageId,
 };
-use koma_storage::{FavoriteImageMeta, LibraryDb, LocalPageReader, content_hash_hex};
+use koma_storage::{FavoriteImageMeta, LibraryDb, content_hash_hex};
 
 use super::{AppShell, pages, persistence::timestamp};
 use crate::{
-    media::MediaWindow,
+    media::{MediaWindow, PageReader},
     theme::{TEXT_CONTROL, ThemePalette},
     ui::{ContextMenu, ContextMenuExt, button},
 };
@@ -376,7 +376,10 @@ impl ReaderView {
             .filter(|i| !self.mounted.contains(i))
             .map(location)
             .collect::<Vec<_>>();
-        media.pages(&mounted, &prefetch, window, cx);
+        let page = self.page_id();
+        let context = (page.comic_id.source_id.0 != koma_core::SourceId::LOCAL)
+            .then_some((page.comic_id, page.chapter_id));
+        media.pages(context, &mounted, &prefetch, window, cx);
     }
 
     fn page(
@@ -538,14 +541,27 @@ impl PageFavoriteAction {
     fn apply(
         self,
         db: &LibraryDb,
-        local: &LocalPageReader,
+        reader: &PageReader,
         location: &PageLocation,
         dimensions: Option<(u32, u32)>,
+        source_bytes: Option<&[u8]>,
         mut meta: FavoriteImageMeta,
     ) -> anyhow::Result<PageFavoriteOutcome> {
-        let bytes = local.read_page_bytes(location)?;
+        let context = meta
+            .source_comic_id
+            .as_ref()
+            .zip(meta.source_chapter_id.as_ref());
+        let fetched;
+        let bytes = if let Some(bytes) = source_bytes {
+            bytes
+        } else {
+            fetched = reader
+                .read_page_bytes_any(location, context)
+                .map_err(anyhow::Error::msg)?;
+            &fetched
+        };
         // A page index can point to different bytes after a chapter is edited.
-        let actual_id = || FavoriteImageId(content_hash_hex(&bytes));
+        let actual_id = || FavoriteImageId(content_hash_hex(bytes));
         let removal = match self {
             Self::Save => None,
             Self::Toggle(candidates) => {
@@ -566,10 +582,10 @@ impl PageFavoriteAction {
         (meta.width, meta.height) = if let Some(size) = dimensions {
             size
         } else {
-            let decoded = koma_imaging::decode_bgra8(&bytes)?;
+            let decoded = koma_imaging::decode_bgra8(bytes)?;
             (decoded.width, decoded.height)
         };
-        let image = db.save_favorite_image(&bytes, extension(location), meta)?;
+        let image = db.save_favorite_image(bytes, extension(location), meta)?;
         Ok(PageFavoriteOutcome::Saved(image))
     }
 }
@@ -651,15 +667,30 @@ impl AppShell {
         action: PageFavoriteAction,
         cx: &mut Context<Self>,
     ) {
+        let image = self
+            .media
+            .get(&location)
+            .and_then(|result| result.as_ref().ok());
+        let (dimensions, source_bytes) = if matches!(location, PageLocation::RemoteUrl { .. }) {
+            if self
+                .media
+                .mounted_remote(&location, &page.comic_id, &page.chapter_id)
+            {
+                let Some(image) = image else {
+                    self.page_hint(&page, "当前页尚未加载完成", cx);
+                    return;
+                };
+                (Some(image.original_size), image.source_bytes.clone())
+            } else {
+                (None, None)
+            }
+        } else {
+            (image.map(|image| image.original_size), None)
+        };
         if !self.persistence.saving.insert(page.clone()) {
             return;
         }
-        let dimensions = self
-            .media
-            .get(&location)
-            .and_then(|result| result.as_ref().ok())
-            .map(|image| image.original_size);
-        let local = self.media.page_reader();
+        let reader = self.media.page_reader();
         let meta = FavoriteImageMeta {
             source_comic_id: Some(page.comic_id.clone()),
             source_chapter_id: Some(page.chapter_id.clone()),
@@ -671,7 +702,16 @@ impl AppShell {
         self.write_db(
             cx,
             "更新画页收藏",
-            move |db| action.apply(db, &local, &location, dimensions, meta),
+            move |db| {
+                action.apply(
+                    db,
+                    &reader,
+                    &location,
+                    dimensions,
+                    source_bytes.as_deref(),
+                    meta,
+                )
+            },
             move |shell, outcome, cx| {
                 shell.persistence.saving.remove(&page);
                 let hint = match outcome {
@@ -809,7 +849,7 @@ impl AppShell {
     ) -> Div {
         let canvas = div().size_full().context_menu(cx, Self::reader_menu);
         let Some(reader) = &mut self.reader else {
-            self.media.pages(&[], &[], window, cx);
+            self.media.pages(None, &[], &[], window, cx);
             return canvas
                 .flex()
                 .items_center()
@@ -1081,13 +1121,14 @@ mod tests {
         let location = PageLocation::LocalFile {
             path: path.to_string_lossy().into_owned(),
         };
-        let local = LocalPageReader::new();
+        let local = PageReader::default();
         let page = reader(1, ReadingMode::HorizontalPaged).page_id();
         let apply = |action: PageFavoriteAction| {
             action.apply(
                 &db,
                 &local,
                 &location,
+                None,
                 None,
                 FavoriteImageMeta {
                     source_comic_id: Some(page.comic_id.clone()),
@@ -1129,6 +1170,53 @@ mod tests {
             std::fs::read(&remaining[0].local_file_path)?,
             original_bytes
         );
+        drop(db);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn remote_favorites_hash_and_save_the_displayed_bytes_offline() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("koma-remote-page-{}", std::process::id()));
+        let db = LibraryDb::open(root.join("db"), root.join("gallery"))?;
+        let location = PageLocation::RemoteUrl {
+            source_id: SourceId("demo".into()),
+            url: "https://demo/page".into(),
+        };
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(3, 2).write_to(&mut encoded, image::ImageFormat::Png)?;
+        let bytes = encoded.into_inner();
+        let id = FavoriteImageId(content_hash_hex(&bytes));
+        // No manager is installed. Any attempt to re-fetch the page fails.
+        let apply = |action: PageFavoriteAction| {
+            action.apply(
+                &db,
+                &PageReader::default(),
+                &location,
+                Some((3, 2)),
+                Some(&bytes),
+                FavoriteImageMeta {
+                    source_comic_id: Some(ComicId {
+                        source_id: SourceId("demo".into()),
+                        raw_id: "book".into(),
+                    }),
+                    source_chapter_id: Some(ChapterId("chapter".into())),
+                    ..FavoriteImageMeta::default()
+                },
+            )
+        };
+        apply(PageFavoriteAction::Save)?;
+        let saved = db.list_favorite_images()?.remove(0);
+        assert_eq!(saved.id, id);
+        assert_eq!(std::fs::read(saved.local_file_path)?, bytes);
+        assert!(
+            matches!(apply(PageFavoriteAction::Remove(id.clone()))?, PageFavoriteOutcome::Removed(removed) if removed == id)
+        );
+        apply(PageFavoriteAction::Toggle(vec![]))?;
+        assert!(
+            matches!(apply(PageFavoriteAction::Toggle(vec![id.clone()]))?, PageFavoriteOutcome::Removed(removed) if removed == id)
+        );
+        assert_eq!(db.list_favorite_images()?, []);
         drop(db);
         std::fs::remove_dir_all(root)?;
         Ok(())

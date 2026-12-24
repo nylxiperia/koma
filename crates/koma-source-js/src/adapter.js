@@ -64,12 +64,12 @@ function __metadata(s) {
     };
 }
 
-async function __initialize(s) {
+async function __initialize(s, strict) {
     const key = s.key;
     try {
         await s.init?.();
     } catch (e) {
-        if (e instanceof SourceStateError) throw e;
+        if (strict || e instanceof SourceStateError) throw e;
         console.warn("init", e);
     }
     if (s.key !== key) throw new Error("source key changed during init");
@@ -245,7 +245,7 @@ async function __koma_call(op, args) {
     const s = __koma_source;
     switch (op) {
         case "initialize":
-            await __initialize(s);
+            await __initialize(s, args[0]);
             return null;
         case "explore":
             return __explore(...args);

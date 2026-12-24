@@ -14,6 +14,9 @@ gpui_platform.workspace = true
 koma-core.workspace = true
 koma-storage.workspace = true
 koma-imaging.workspace = true
+koma-source-js.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
 image.workspace = true
 smallvec.workspace = true
 

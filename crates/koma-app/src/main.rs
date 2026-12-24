@@ -1,5 +1,6 @@
 mod media;
 mod router;
+mod sources;
 mod theme;
 mod ui;
 mod views;
@@ -97,10 +98,12 @@ fn quit_on_last_window(root: Entity<AppShell>, cx: &App) {
     cx.on_window_closed(move |cx, _| {
         if cx.windows().is_empty() {
             let pending = root.update(cx, AppShell::take_pending_saves);
+            let shell = root.clone();
             cx.spawn(async move |cx| {
                 for save in pending.into_iter().flatten() {
                     save.await;
                 }
+                shell.update(cx, AppShell::close_services).await;
                 cx.update(|cx| cx.quit());
             })
             .detach();

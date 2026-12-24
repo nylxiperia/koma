@@ -1,4 +1,5 @@
 mod detail;
+mod explore;
 mod favorites;
 mod grid;
 mod library;

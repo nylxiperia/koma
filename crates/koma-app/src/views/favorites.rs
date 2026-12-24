@@ -135,7 +135,7 @@ impl AppShell {
             .and_then(|i| self.favorite_images.get(i))
         {
             let key = location(image);
-            self.media.pages(&[&key], &[], window, cx);
+            self.media.pages(None, &[&key], &[], window, cx);
             return self.lightbox(image, &key, palette, window, cx);
         }
         if self.favorite_images.is_empty() {
@@ -209,7 +209,6 @@ impl AppShell {
             .w_full()
             .max_w(px(960.))
             .gap(px(20.))
-            .children(self.open_error.clone())
             .child(rows);
         div().size_full().flex().child(
             div()

@@ -49,6 +49,7 @@ enum LoadMode {
     Installed {
         state: InstalledState,
         http: Arc<HttpClient>,
+        strict_init: bool,
     },
 }
 
@@ -119,6 +120,31 @@ impl VeneraSource {
         .await
     }
 
+    /// A candidate must finish initialization successfully before replacing a working source.
+    /// Restoring an installed source still tolerates transient offline errors.
+    pub async fn load_candidate(
+        source_id: SourceId,
+        script: String,
+        store: Arc<dyn SourceStateStore>,
+        http: Arc<HttpClient>,
+    ) -> SourceJsResult<Self> {
+        validate_id(&source_id)?;
+        let state = InstalledState {
+            id: source_id,
+            store,
+        };
+        Self::start(
+            script,
+            LoadMode::Installed {
+                state,
+                http,
+                strict_init: true,
+            },
+            DEFAULT_OPERATION_TIMEOUT,
+        )
+        .await
+    }
+
     pub async fn load_from_script_with_timeout(
         source_id: SourceId,
         script: String,
@@ -133,7 +159,11 @@ impl VeneraSource {
         };
         Self::start(
             script,
-            LoadMode::Installed { state, http },
+            LoadMode::Installed {
+                state,
+                http,
+                strict_init: false,
+            },
             operation_timeout,
         )
         .await
@@ -145,7 +175,10 @@ impl VeneraSource {
         operation_timeout: Duration,
     ) -> SourceJsResult<Self> {
         let deadline = operation_deadline(operation_timeout)?;
-        let installed = matches!(mode, LoadMode::Installed { .. });
+        let strict_init = match &mode {
+            LoadMode::Inspect => None,
+            LoadMode::Installed { strict_init, .. } => Some(*strict_init),
+        };
         let (tx, rx) = mpsc::channel(32);
         let (ready, loaded) = oneshot::channel();
         let thread = thread::Builder::new()
@@ -157,7 +190,7 @@ impl VeneraSource {
                     let jobs = Rc::new(Jobs::default());
                     let mut ctx = jobs.context()?;
                     let (state, client) = match mode {
-                        LoadMode::Installed { state, http } => {
+                        LoadMode::Installed { state, http, .. } => {
                             (Some(state), http.with_isolated_cookies()?)
                         }
                         LoadMode::Inspect => (None, HttpClient::new()?),
@@ -168,7 +201,7 @@ impl VeneraSource {
                 };
                 match setup() {
                     Ok((rt, jobs, mut ctx, metadata)) => {
-                        if ready.send(Ok(metadata)).is_ok() && installed {
+                        if ready.send(Ok(metadata)).is_ok() && strict_init.is_some() {
                             LocalSet::new().block_on(&rt, serve(&mut ctx, jobs, rx));
                         }
                     }
@@ -183,8 +216,8 @@ impl VeneraSource {
             .await
             .map_err(|_| SourceJsError::Timeout("load_from_script"))?
             .map_err(|_| SourceJsError::Stopped)??;
-        if installed {
-            send_request(&tx, "initialize", json!([]), deadline).await?;
+        if let Some(strict) = strict_init {
+            send_request(&tx, "initialize", json!([strict]), deadline).await?;
         }
         let worker = Arc::new(Worker {
             operation_timeout,

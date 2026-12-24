@@ -1,5 +1,7 @@
 use gpui::{Window, div, prelude::*, px, rems};
-use koma_core::{ChapterId, ComicDetail, ComicId, ComicSummary, ReadingProgress};
+use koma_core::{
+    Chapter, ChapterId, ComicDetail, ComicId, ComicSummary, ReadingProgress, SourceId,
+};
 use koma_storage::{load_chapter_pages, load_comic_detail};
 
 use super::{AppShell, pages, reader::ReaderView};
@@ -105,7 +107,32 @@ impl ContextMenu {
     }
 }
 
+fn chapter_groups(chapters: &[Chapter]) -> Vec<Option<&str>> {
+    let mut groups = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for chapter in chapters {
+        let group = chapter.group.as_deref();
+        if seen.insert(group) {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
 impl AppShell {
+    pub(super) fn open_status(&self) -> Option<String> {
+        self.open_error.clone().or_else(|| {
+            (self.opening.is_some() || self.waiting_for_source.is_some())
+                .then(|| "正在加载…".to_owned())
+        })
+    }
+
+    fn refresh_detail(&mut self, cx: &mut Context<Self>) {
+        if let Route::ComicDetail(id) = self.history.current() {
+            self.load_detail(id.clone(), OpenTarget::History, cx);
+        }
+    }
+
     pub(super) fn open_comic(
         &mut self,
         comic: ComicId,
@@ -114,8 +141,11 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle(), cx);
-        self.open_error = None;
-        self.load_detail(comic, target, cx);
+        if comic.source_id.0 != SourceId::LOCAL && target == OpenTarget::Detail {
+            self.navigate(Route::ComicDetail(comic), window, cx);
+        } else {
+            self.load_detail(comic, target, cx);
+        }
     }
 
     // The shell owns a single navigation task. Replacing or dropping it
@@ -126,11 +156,29 @@ impl AppShell {
         target: OpenTarget,
         cx: &mut Context<Self>,
     ) {
+        let sources = self.sources.clone();
+        self.open_error = None;
+        cx.notify();
+        self.waiting_for_source = None;
+        if self.explore.restoring.contains(&comic.source_id) {
+            self.opening = None;
+            self.waiting_for_source = Some((comic, target));
+            return;
+        }
         self.opening = Some(cx.spawn(async move |shell, cx| {
             let result = cx
-                .background_spawn(async move { load_comic_detail(&comic) })
+                .background_spawn(async move {
+                    if comic.source_id.0 == SourceId::LOCAL {
+                        Ok(load_comic_detail(&comic)?)
+                    } else {
+                        sources
+                            .ok_or_else(|| anyhow::anyhow!("漫画源尚未加载。"))?
+                            .detail(&comic)
+                    }
+                })
                 .await;
             if let Err(error) = shell.update(cx, |shell, cx| {
+                shell.opening = None;
                 match result {
                     Ok(detail) => {
                         let mut start = None;
@@ -141,6 +189,13 @@ impl AppShell {
                             shell.dismiss_overlays();
                             shell.history.navigate(route);
                         }
+                        let groups = chapter_groups(&detail.chapters);
+                        shell.chapter_group = shell
+                            .reading_progress
+                            .get(&detail.summary.id)
+                            .and_then(|p| detail.chapters.iter().find(|c| c.id == p.chapter_id))
+                            .and_then(|c| groups.iter().position(|g| *g == c.group.as_deref()))
+                            .unwrap_or_default();
                         shell.detail = Some(detail);
                         if let Route::Reader {
                             comic_id,
@@ -166,13 +221,23 @@ impl AppShell {
         start: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        let sources = self.sources.clone();
+        self.open_error = None;
         self.opening = Some(cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_spawn(async move {
-                    load_chapter_pages(&comic, &chapter).map(|pages| (comic, chapter, pages))
+                    let pages = if comic.source_id.0 == SourceId::LOCAL {
+                        load_chapter_pages(&comic, &chapter)?
+                    } else {
+                        sources
+                            .ok_or_else(|| anyhow::anyhow!("漫画源尚未加载。"))?
+                            .pages(&comic, &chapter)?
+                    };
+                    Ok::<_, anyhow::Error>((comic, chapter, pages))
                 })
                 .await;
             if let Err(error) = shell.update(cx, |shell, cx| {
+                shell.opening = None;
                 match result {
                     Ok((comic, chapter, pages)) if !pages.is_empty() => {
                         let title = shell
@@ -233,14 +298,26 @@ impl AppShell {
             .px(px(36.))
             .py(px(40.));
         let Some(detail) = detail else {
-            return viewport.child(
-                self.open_error
-                    .clone()
-                    .unwrap_or_else(|| "正在加载…".into()),
-            );
+            return viewport
+                .context_menu(cx, |_, position| {
+                    ContextMenu::new(position)
+                        .item("刷新详情", |shell, _, cx| shell.refresh_detail(cx))
+                })
+                .child(
+                    self.open_error
+                        .clone()
+                        .unwrap_or_else(|| "正在加载…".into()),
+                );
         };
         let id = &detail.summary.id;
-        let progress = valid_progress(detail, self.reading_progress.get(id));
+        let groups = chapter_groups(&detail.chapters);
+        let selected = groups.get(self.chapter_group).copied().flatten();
+        let chapters = detail
+            .chapters
+            .iter()
+            .filter(|c| c.group.as_deref() == selected);
+        let progress = valid_progress(detail, self.reading_progress.get(id))
+            .filter(|p| chapters.clone().any(|c| c.id == p.chapter_id));
         let favorite = self.favorite_comic_ids.contains(id);
         let label = if progress.is_some() {
             "继续阅读"
@@ -249,7 +326,7 @@ impl AppShell {
         };
         let route = progress
             .map(|p| &p.chapter_id)
-            .or_else(|| detail.chapters.first().map(|c| &c.id))
+            .or_else(|| chapters.clone().next().map(|c| &c.id))
             .map(|chapter| chapter_route(id, chapter));
         let primary = route.clone();
         let viewport = viewport.context_menu(cx, move |shell, position| {
@@ -261,8 +338,11 @@ impl AppShell {
                         shell.navigate(route.clone(), window, cx);
                     });
                 }
+                menu = menu.favorite_comic(shell, detail.summary.clone());
+                if id.source_id.0 != SourceId::LOCAL {
+                    return menu.item("刷新详情", |shell, _, cx| shell.refresh_detail(cx));
+                }
                 menu = menu
-                    .favorite_comic(shell, detail.summary.clone())
                     .item("返回书架", |shell, window, cx| {
                         shell.navigate(Route::Library, window, cx);
                     })
@@ -326,6 +406,13 @@ impl AppShell {
                     .items_start()
                     .gap(px(10.))
                     .child(pages::heading(self, detail.summary.title.clone()).w_full())
+                    .when(!detail.authors.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(rems(TEXT_BODY))
+                                .child(detail.authors.join(" · ")),
+                        )
+                    })
                     .child(
                         div()
                             .text_color(palette.muted)
@@ -344,7 +431,7 @@ impl AppShell {
             .border_b_1()
             .border_color(palette.rule)
             .py(px(6.))
-            .children(detail.chapters.iter().enumerate().map(|(i, chapter)| {
+            .children(chapters.enumerate().map(|(i, chapter)| {
                 let route = chapter_route(&detail.summary.id, &chapter.id);
                 let target = route.clone();
                 button(
@@ -400,6 +487,37 @@ impl AppShell {
                 .max_w(px(680.))
                 .gap(px(32.))
                 .child(summary)
+                .children(self.open_status())
+                .when_some(
+                    detail
+                        .description
+                        .as_ref()
+                        .filter(|text| !text.trim().is_empty()),
+                    |el, text| {
+                        el.child(
+                            div()
+                                .text_color(palette.muted)
+                                .text_size(rems(TEXT_BODY))
+                                .child(text.clone()),
+                        )
+                    },
+                )
+                .when(groups.len() > 1, |el| {
+                    el.child(div().flex().flex_wrap().gap(px(6.)).children(
+                        groups.iter().enumerate().map(|(i, name)| {
+                            pages::pill(
+                                ("chapter-group", i),
+                                name.unwrap_or("其他").to_owned(),
+                                self.chapter_group == i,
+                                palette,
+                                cx.listener(move |shell, _, _, cx| {
+                                    shell.chapter_group = i;
+                                    cx.notify();
+                                }),
+                            )
+                        }),
+                    ))
+                })
                 .child(contents),
         )
     }
@@ -418,7 +536,30 @@ fn reader_title(detail: &ComicDetail, chapter: &ChapterId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use koma_core::{Chapter, SourceId};
+
+    #[test]
+    fn groups_preserve_first_appearance_and_ungrouped_chapters() {
+        let chapter = |name: Option<&str>| Chapter {
+            id: ChapterId("1".into()),
+            title: String::new(),
+            group: name.map(str::to_owned),
+            order: 0,
+            page_count: None,
+            is_downloaded: false,
+        };
+        let mut chapters = vec![chapter(None), chapter(None)];
+        assert_eq!(chapter_groups(&chapters), [None]);
+        chapters.extend([
+            chapter(Some("默认")),
+            chapter(Some("番外")),
+            chapter(Some("默认")),
+        ]);
+        assert_eq!(
+            chapter_groups(&chapters),
+            [None, Some("默认"), Some("番外")]
+        );
+        assert_eq!(chapter_groups(&chapters[2..3]), [Some("默认")]);
+    }
 
     #[test]
     fn explicit_destinations_override_progress_and_missing_chapters_fall_back() {

@@ -19,6 +19,24 @@ fn column() -> Div {
     div().flex().flex_col().flex_none().w_full().max_w(px(600.))
 }
 
+pub(super) fn pill(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    selected: bool,
+    palette: ThemePalette,
+    action: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<Div> {
+    let label = label.into();
+    button(id, label.clone(), palette, true, action)
+        .aria_selected(selected)
+        .px(px(11.))
+        .h(px(26.))
+        .text_size(rems(TEXT_CONTROL))
+        .text_color(if selected { palette.ink } else { palette.muted })
+        .when(selected, |el| el.bg(palette.hover))
+        .child(label)
+}
+
 pub(super) fn heading(shell: &AppShell, title: impl Into<gpui::SharedString>) -> Div {
     div()
         .text_size(rems(TEXT_HEADING))

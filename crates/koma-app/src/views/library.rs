@@ -57,7 +57,10 @@ fn card_meta(comic: &ComicSummary, progress: Option<&ReadingProgress>, favorite:
             .and_then(|s| s.strip_suffix(" 页"))
         {
             format!("{page}/{total} 页")
-        } else if matches!(chapter.as_str(), "." | "default") {
+        } else if matches!(
+            chapter.as_str(),
+            "." | "default" | koma_core::ChapterId::IMPLICIT_SINGLE
+        ) {
             format!("第 {page} 页")
         } else {
             format!("p. {page} · {chapter}")
@@ -70,6 +73,18 @@ fn card_meta(comic: &ComicSummary, progress: Option<&ReadingProgress>, favorite:
 }
 
 impl AppShell {
+    pub(super) fn sync_shelf(&mut self) {
+        let comics = &mut self.library.comics;
+        comics.retain(|c| c.id.source_id.0 == koma_core::SourceId::LOCAL);
+        let mut seen = HashSet::new();
+        comics.extend(self.favorite_comics.iter().filter_map(|f| {
+            let comic = &f.summary;
+            (comic.id.source_id.0 != koma_core::SourceId::LOCAL && seen.insert(&comic.id))
+                .then(|| comic.clone())
+        }));
+        self.library.refilter(&self.favorite_comic_ids);
+    }
+
     fn filter_library(&mut self, favorites_only: bool, cx: &mut Context<Self>) {
         self.library.favorites_only = favorites_only;
         self.library.refilter(&self.favorite_comic_ids);
@@ -84,7 +99,7 @@ impl AppShell {
             let comics = cx.background_spawn(async move { scan_roots(&roots) }).await;
             if let Err(error) = shell.update(cx, |shell, cx| {
                 shell.library.comics = comics;
-                shell.library.refilter(&shell.favorite_comic_ids);
+                shell.sync_shelf();
                 shell.library.scan = None;
                 shell.media.reset(shell.config.decode_cache_mib, cx);
                 cx.notify();
@@ -162,6 +177,7 @@ impl AppShell {
         let locations = grid
             .cards
             .clone()
+            .filter(|&i| !self.explore.restoring.contains(&comic_at(i).id.source_id))
             .filter_map(|i| comic_at(i).cover.as_ref())
             .collect::<Vec<_>>();
         self.media.thumbnails(&locations, window, cx);
@@ -200,9 +216,7 @@ impl AppShell {
         if library.managing && !roots.is_empty() {
             column = column.child(self.root_manager(palette, cx));
         }
-        column = column
-            .children(library.message.clone())
-            .children(self.open_error.clone());
+        column = column.children(library.message.clone());
 
         let content = if empty {
             div().flex_1()
