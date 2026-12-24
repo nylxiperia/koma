@@ -1,10 +1,10 @@
-mod input;
 mod panels;
 
 use super::{
     AppShell,
     detail::OpenTarget,
     grid::{CARD_WIDTH, Grid},
+    input::{self, Input},
     pages,
 };
 use crate::{
@@ -17,7 +17,6 @@ use gpui::{
     Anchor, AnchoredPositionMode, Bounds, Div, Entity, Pixels, ScrollHandle, Task, Window,
     anchored, deferred, div, point, prelude::*, px, rems, size,
 };
-use input::Input;
 use koma_core::{
     CategoryCatalog, CategoryItem, CategoryOptionGroup, ComicSummary, ExploreContent,
     InstalledSourceRecord, OptionChoice, SourceId, SourcePageResult,
@@ -110,6 +109,10 @@ fn default_option(choices: &[OptionChoice]) -> String {
 }
 
 impl Explore {
+    pub(super) fn can_refresh(&self) -> bool {
+        self.active.is_some() || self.browser.pending.is_some()
+    }
+
     fn info(&self) -> Option<&SourceInfo> {
         self.loaded.get(self.active.as_ref()?)
     }
@@ -341,6 +344,13 @@ impl AppShell {
         }
     }
 
+    pub(super) fn refresh_explore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.explore.picker_open = false;
+        window.focus(&self.focus_handle(), cx);
+        self.media.reset(self.config.decode_cache_mib, cx);
+        self.fetch_feed(false, cx);
+    }
+
     fn fetch_feed(&mut self, append: bool, cx: &mut Context<Self>) {
         let Some(id) = self.explore.active.clone() else {
             return;
@@ -471,9 +481,9 @@ impl AppShell {
                                     query,
                                     "搜索漫画…",
                                     palette,
-                                    window,
+                                    Some(window),
                                     cx,
-                                    Self::submit_search,
+                                    |s, _, cx| s.submit_search(cx),
                                 ))
                                 .child(pages::pill(
                                     "submit-search",
@@ -736,17 +746,7 @@ impl AppShell {
                     palette,
                     cx.listener(move |shell, _, _, cx| shell.select_mode(mode, cx)),
                 )
-            }))
-            .child(pages::pill(
-                "refresh-explore",
-                "刷新",
-                false,
-                palette,
-                cx.listener(|shell, _, _, cx| {
-                    shell.media.reset(shell.config.decode_cache_mib, cx);
-                    shell.fetch_feed(false, cx);
-                }),
-            ));
+            }));
         div().flex().flex_col().gap(px(10.)).child(head).when(
             browser.mode == Some(Mode::Discover) && info.pages.len() > 1,
             |el| {
@@ -944,6 +944,7 @@ mod tests {
                     assert_eq!(s.explore.broken.len(), 1);
                     assert!(s.explore.broken.contains_key(&SourceId("broken".into())));
                     assert_eq!(s.explore.active.as_ref(), Some(&id.source_id));
+                    assert_eq!(s.refresh_generation(), Some(0));
                     assert!(s.favorite_comic_ids.contains(&id));
                     assert_eq!(s.favorite_comics[0].summary.id, id);
                     s.fetch_feed(true, cx);

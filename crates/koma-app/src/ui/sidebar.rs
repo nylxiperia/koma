@@ -1,6 +1,6 @@
 use gpui::{
-    CursorStyle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    canvas, div, prelude::*, px, rems,
+    CursorStyle, Div, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Rgba, canvas, div, linear_color_stop, linear_gradient, prelude::*, px, rems,
 };
 use koma_core::AppConfig;
 
@@ -34,6 +34,30 @@ impl SidebarDrag {
             AppConfig::MAX_SIDEBAR_WIDTH_PX,
         )
     }
+}
+
+const MAIN_ROUTES: [Route; 4] = [
+    Route::Explore,
+    Route::Favorites,
+    Route::Downloads,
+    Route::Library,
+];
+
+pub fn sidebar_rule(color: Rgba) -> Div {
+    let edge = |angle| {
+        div().h(px(16.)).bg(linear_gradient(
+            angle,
+            linear_color_stop(Rgba { a: 0., ..color }, 0.),
+            linear_color_stop(color, 1.),
+        ))
+    };
+    div()
+        .w(px(1.))
+        .flex()
+        .flex_col()
+        .child(edge(180.))
+        .child(div().flex_1().bg(color))
+        .child(edge(0.))
 }
 
 pub fn divider(
@@ -76,14 +100,12 @@ pub fn divider(
             }),
         )
         .child(
-            div()
-                .w(px(1.))
-                .bg(if dragging {
-                    palette.rule_strong
-                } else {
-                    palette.rule
-                })
-                .group_hover("sidebar-divider", |style| style.bg(palette.rule_strong)),
+            sidebar_rule(if dragging {
+                palette.rule_strong
+            } else {
+                palette.rule
+            })
+            .group_hover("sidebar-divider", |style| style.bg(palette.rule_strong)),
         )
         // Keep receiving moves and the final release outside the narrow hit zone.
         .child(
@@ -151,20 +173,20 @@ pub fn sidebar(
         .flex_none()
         .w(px(if collapsed { 52. } else { width }))
         .my(px(20.))
-        .when(collapsed, |el| el.border_r_1().border_color(palette.rule))
+        .when(collapsed, |el| {
+            el.child(
+                sidebar_rule(palette.rule)
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .bottom_0(),
+            )
+        })
         .px(px(if collapsed { 10. } else { 14. }))
         .pt(px(16.))
         .pb(px(4.))
         .gap(px(4.))
-        .children(
-            [
-                Route::Library,
-                Route::Favorites,
-                Route::Explore,
-                Route::Downloads,
-            ]
-            .map(item),
-        )
+        .children(MAIN_ROUTES.map(item))
         .child(div().flex_1())
         .child(item(Route::Settings))
 }
@@ -186,6 +208,14 @@ fn route_icon(route: &Route) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_navigation_ends_with_local_library() {
+        assert_eq!(
+            MAIN_ROUTES.map(|route| route.label()),
+            ["探索", "收藏", "下载", "本地"]
+        );
+    }
 
     #[test]
     fn drag_preserves_grab_offset_and_clamps_both_edges() {

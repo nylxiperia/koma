@@ -39,7 +39,7 @@ fn choices<'a>(current: Option<&'a str>, fonts: &'a [String]) -> Vec<Option<&'a 
 pub(super) fn trigger(
     shell: &AppShell,
     palette: ThemePalette,
-    window: &Window,
+    focused: bool,
     cx: &Context<AppShell>,
 ) -> impl IntoElement {
     let current = label(
@@ -116,7 +116,7 @@ pub(super) fn trigger(
                 )
                 .offset(point(px(0.), px(6.)))
                 .snap_to_window_with_margin(px(12.))
-                .child(picker.panel(palette, window, cx));
+                .child(picker.panel(palette, focused, cx));
             el.child(
                 div()
                     .absolute()
@@ -313,7 +313,7 @@ impl FontPicker {
     pub(super) fn panel(
         &self,
         palette: ThemePalette,
-        window: &Window,
+        focused: bool,
         cx: &Context<AppShell>,
     ) -> impl IntoElement {
         let options = self.options.clone();
@@ -362,7 +362,6 @@ impl FontPicker {
         .h(px(28. * self.filtered.len().min(10) as f32));
 
         let focus = self.focus.clone();
-        let focused = self.focus.is_focused(window);
         let show_caret = focused && self.caret_visible;
         let caret = || {
             div()
@@ -431,16 +430,14 @@ impl FontPicker {
                         .size_full(),
                     )
                     .when(self.is_empty(), |el| {
-                        el.gap(px(1.))
-                            .when(focused, |el| el.child(caret()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(palette.muted)
-                                    .child("搜索字体…"),
-                            )
+                        el.gap(px(1.)).when(focused, |el| el.child(caret())).child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(palette.muted)
+                                .child("搜索字体…"),
+                        )
                     })
                     .when(!self.is_empty(), |el| {
                         el.child(

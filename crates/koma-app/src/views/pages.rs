@@ -60,23 +60,23 @@ pub(super) fn page(
 ) -> impl IntoElement {
     // Increase the margin from 24 px at minimum width to 56 px at 936 px.
     let margin = (px(24.) + (window.viewport_size().width - px(680.)) / 8.).clamp(px(24.), px(56.));
-    let tabs = segmented(
-        [
-            ("常规", SettingsTab::General),
-            ("漫画源", SettingsTab::Sources),
-        ],
-        shell.settings.tab,
-        palette,
-        cx,
-        |shell, tab, cx| {
-            shell.settings.close_picker();
-            shell.settings.sources.reset();
-            shell.settings.tab = tab;
-            cx.notify();
-        },
-    );
-    let header = column().mb(px(24.)).items_start().child(tabs);
-    let content = if shell.settings.tab == SettingsTab::Sources {
+    let picker_focused = shell
+        .settings
+        .picker
+        .as_ref()
+        .is_some_and(|picker| picker.focus_handle().is_focused(window));
+    settings_page(shell, palette, margin, picker_focused, Some(window), cx)
+}
+
+fn settings_page(
+    shell: &AppShell,
+    palette: ThemePalette,
+    margin: Pixels,
+    picker_focused: bool,
+    window: Option<&Window>,
+    cx: &Context<AppShell>,
+) -> Div {
+    let content = if shell.settings.sources.has_panel() {
         shell
             .source_settings_page(palette, window, cx)
             .into_any_element()
@@ -98,7 +98,7 @@ pub(super) fn page(
                     shell.settings.dismiss_picker(window, cx);
                 }
             }))
-            .children(settings(shell, palette, window, cx))
+            .children(settings(shell, palette, picker_focused, window, cx))
             .into_any_element()
     };
     div()
@@ -109,25 +109,17 @@ pub(super) fn page(
         .items_center()
         .px(margin)
         .pt(px(36.))
-        .child(header)
         .child(content)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SettingsTab {
-    General,
-    Sources,
 }
 
 impl AppShell {
     pub(super) fn manage_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.tab = SettingsTab::Sources;
         self.navigate(crate::router::Route::Settings, window, cx);
+        self.settings.scroll.scroll_to_item(2);
     }
 }
 
 pub(super) struct SettingsState {
-    pub(super) tab: SettingsTab,
     pub(super) sources: SourceSettings,
     scroll: ScrollHandle,
     appearance: FocusHandle,
@@ -135,6 +127,8 @@ pub(super) struct SettingsState {
     trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     picker: Option<fonts::FontPicker>,
     reading: FocusHandle,
+    source_section: FocusHandle,
+    last_tab_section: Option<usize>,
     serif: Option<&'static str>,
     mono: Option<&'static str>,
 }
@@ -142,7 +136,6 @@ pub(super) struct SettingsState {
 impl SettingsState {
     pub fn new(cx: &App, fonts: &[String]) -> Self {
         Self {
-            tab: SettingsTab::General,
             sources: SourceSettings::default(),
             scroll: ScrollHandle::new(),
             appearance: cx.focus_handle(),
@@ -150,6 +143,8 @@ impl SettingsState {
             trigger_bounds: Rc::default(),
             picker: None,
             reading: cx.focus_handle(),
+            source_section: cx.focus_handle(),
+            last_tab_section: None,
             serif: ["LXGW Neo ZhiSong Plus", "Noto Serif SC", "Georgia"]
                 .into_iter()
                 .find(|name| fonts::installed(name, fonts)),
@@ -161,6 +156,10 @@ impl SettingsState {
 
     pub fn close_picker(&mut self) {
         self.picker = None;
+    }
+
+    pub fn clear_tab_section(&mut self) {
+        self.last_tab_section = None;
     }
 
     pub fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<AppShell>) {
@@ -207,12 +206,21 @@ impl SettingsState {
             } else {
                 window.focus_next(cx);
             }
-            // The two settings sections are direct children of the viewport.
-            if self.appearance.contains_focused(window, cx) {
-                self.scroll.scroll_to_item(0);
+            let section = if self.appearance.contains_focused(window, cx) {
+                Some(0)
             } else if self.reading.contains_focused(window, cx) {
-                self.scroll.scroll_to_item(1);
+                Some(1)
+            } else if self.source_section.contains_focused(window, cx) {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(index) = section
+                && self.last_tab_section != Some(index)
+            {
+                self.scroll.scroll_to_item(index);
             }
+            self.last_tab_section = section;
         }
         None
     }
@@ -237,9 +245,10 @@ fn row(label: &'static str, control: impl IntoElement) -> Div {
 fn settings(
     shell: &AppShell,
     palette: ThemePalette,
-    window: &Window,
+    picker_focused: bool,
+    window: Option<&Window>,
     cx: &Context<AppShell>,
-) -> [Div; 2] {
+) -> [Div; 3] {
     let state = &shell.settings;
     let config = &shell.config;
     let mode = config.default_reading_mode;
@@ -304,24 +313,19 @@ fn settings(
                 "界面字号",
                 font_size(config.font.base_size_px, state, palette, cx),
             ))
-            .child(row("界面字体", fonts::trigger(shell, palette, window, cx))),
-        section(false, "新漫画默认阅读")
+            .child(row(
+                "界面字体",
+                fonts::trigger(shell, palette, picker_focused, cx),
+            )),
+        section(false, "默认阅读模式")
             .track_focus(&state.reading)
-            .pb(px(20.))
-            .border_b_1()
-            .border_color(palette.rule)
             .child(row("页面排布", layout))
             .when(mode.is_continuous(), |el| {
                 el.child(row("翻页方向", direction))
-            })
-            .child(
-                div()
-                    .mt(px(4.))
-                    .text_right()
-                    .text_size(rems(TEXT_CONTROL))
-                    .text_color(palette.muted)
-                    .child(format!("新漫画默认：{}", mode.label())),
-            ),
+            }),
+        section(false, "漫画源")
+            .track_focus(&state.source_section)
+            .child(shell.source_settings_page(palette, window, cx)),
     ]
 }
 
@@ -429,4 +433,63 @@ fn font_size(
             1.,
             size < FontConfig::MAX_SIZE_PX,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use koma_core::{AppConfig, InstalledSourceRecord, ReadingMode, SourceId};
+    use koma_storage::{AppPaths, ConfigStore, LibraryDb};
+
+    #[test]
+    fn headless_single_page_renders_appearance_reading_and_installed_sources() -> anyhow::Result<()>
+    {
+        let root =
+            std::env::temp_dir().join(format!("koma-single-settings-{}", std::process::id()));
+        let paths = AppPaths::under_root(&root);
+        paths.ensure_all()?;
+        let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
+        db.upsert_installed_source(&InstalledSourceRecord {
+            id: SourceId("disabled".into()),
+            name: "测试源".into(),
+            version: "1".into(),
+            script_file: "disabled.js".into(),
+            source_url: None,
+            enabled: false,
+            added_at_unix: 0,
+        })?;
+        drop(db);
+        gpui_platform::headless().run(move |cx| {
+            let store = ConfigStore::new(paths.config_file());
+            let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
+            cx.spawn(async move |cx| {
+                if let Some(startup) = shell.update(cx, |s, _| s.persistence.pending.take()) {
+                    startup.await;
+                }
+                shell.update(cx, |s, cx| {
+                    s.history.navigate(crate::router::Route::Settings);
+                    assert!(!s.settings.sources.has_panel());
+                    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+                        s.config.theme = theme;
+                        for mode in ReadingMode::ALL {
+                            s.config.default_reading_mode = mode;
+                            let _ = settings_page(
+                                s,
+                                ThemePalette::from(theme),
+                                px(24.),
+                                false,
+                                None,
+                                cx,
+                            );
+                        }
+                    }
+                });
+                shell.update(cx, AppShell::close_services).await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

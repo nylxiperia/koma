@@ -23,7 +23,7 @@ impl Input {
         let input = cx.new(|cx| Self {
             text,
             edit_gen: 0,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             marked: None,
             selection: end..end,
             visible: true,
@@ -34,8 +34,17 @@ impl Input {
         input
     }
 
-    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus, cx);
+    pub(super) fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
+    pub(super) fn focus_and_select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection = 0..self.text.encode_utf16().count();
+        self.focus(window, cx);
+        window.notify_text_input_changed(&self.focus);
+    }
+
+    fn start_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = true;
         if self.blink.is_none() {
             self.blink = Some(cx.spawn(async move |input, cx| {
@@ -61,6 +70,11 @@ impl Input {
             }));
         }
         cx.notify();
+    }
+
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.start_blink(window, cx);
     }
 
     pub(super) fn replace(
@@ -94,7 +108,13 @@ impl Input {
     }
 
     pub(super) fn sync_saved(&mut self, submitted_gen: u64, text: String, cx: &mut Context<Self>) {
-        if self.edit_gen == submitted_gen && self.text != text {
+        if self.edit_gen == submitted_gen {
+            self.set_text(text, cx);
+        }
+    }
+
+    pub(super) fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.text != text {
             let end = text.encode_utf16().count();
             self.text = text;
             self.selection = end..end;
@@ -165,13 +185,14 @@ pub(super) fn field(
     input: &Entity<Input>,
     placeholder: &'static str,
     palette: ThemePalette,
-    window: &Window,
+    window: Option<&Window>,
     cx: &Context<AppShell>,
-    submit: impl Fn(&mut AppShell, &mut Context<AppShell>) + 'static,
+    submit: impl Fn(&mut AppShell, &mut Window, &mut Context<AppShell>) + 'static,
 ) -> Div {
     let value = input.read(cx);
     let focus = value.focus.clone();
-    let focused = focus.is_focused(window);
+    let focused = window.map_or_else(|| value.blink.is_some(), |w| focus.is_focused(w));
+    let needs_blink = focused && value.blink.is_none();
     let units: Vec<_> = value.text.encode_utf16().collect();
     let split = value.selection.end.min(units.len());
     let left = String::from_utf16_lossy(&units[..split]);
@@ -179,6 +200,7 @@ pub(super) fn field(
     let entity = input.clone();
     let key = input.clone();
     let click = input.clone();
+    let blink_entity = input.clone();
     div()
         .flex()
         .flex_1()
@@ -206,9 +228,12 @@ pub(super) fn field(
             };
             if name == "enter" {
                 if key.read(cx).marked.is_none() {
-                    submit(shell, cx);
+                    submit(shell, window, cx);
                     cx.stop_propagation();
                 }
+            } else if name == "escape" {
+                window.focus(&shell.focus_handle(), cx);
+                cx.stop_propagation();
             } else {
                 key.update(cx, |input, cx| input.key(event, window, cx));
             }
@@ -217,6 +242,9 @@ pub(super) fn field(
             canvas(
                 |_, _, _| (),
                 move |bounds, (), window, cx| {
+                    if needs_blink && focus.is_focused(window) {
+                        blink_entity.update(cx, |input, cx| input.start_blink(window, cx));
+                    }
                     window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
                 },
             )

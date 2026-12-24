@@ -25,7 +25,7 @@ impl Route {
 
     pub const fn label(&self) -> &'static str {
         match self {
-            Self::Library | Self::ComicDetail(_) | Self::Reader { .. } => "书架",
+            Self::Library | Self::ComicDetail(_) | Self::Reader { .. } => "本地",
             Self::Favorites => "收藏",
             Self::Explore => "探索",
             Self::Downloads => "下载",

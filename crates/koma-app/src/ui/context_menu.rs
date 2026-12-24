@@ -11,7 +11,7 @@ use crate::{theme::ThemePalette, views::AppShell};
 type Action = dyn Fn(&mut AppShell, &mut Window, &mut Context<AppShell>);
 
 enum Entry {
-    Item(&'static str, Rc<Action>),
+    Item(&'static str, Option<Rc<Action>>),
     Separator,
 }
 
@@ -34,13 +34,29 @@ impl ContextMenu {
         label: &'static str,
         action: impl Fn(&mut AppShell, &mut Window, &mut Context<AppShell>) + 'static,
     ) -> Self {
-        self.entries.push(Entry::Item(label, Rc::new(action)));
+        self.entries.push(Entry::Item(label, Some(Rc::new(action))));
+        self
+    }
+
+    pub fn disabled_item(mut self, label: &'static str) -> Self {
+        self.entries.push(Entry::Item(label, None));
         self
     }
 
     pub fn separator(mut self) -> Self {
         self.entries.push(Entry::Separator);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn labels(&self) -> Vec<&'static str> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Item(label, _) => Some(*label),
+                Entry::Separator => None,
+            })
+            .collect()
     }
 
     pub fn is_open(&self) -> bool {
@@ -88,16 +104,19 @@ impl ContextMenu {
                         .bg(palette.rule)
                         .into_any_element(),
                     Entry::Item(label, action) => {
+                        let enabled = action.is_some();
                         let action = action.clone();
                         button(
                             ("context-action", i),
                             *label,
                             palette,
-                            true,
+                            enabled,
                             cx.listener(move |shell, _, window, cx| {
                                 cx.stop_propagation();
                                 window.focus(&shell.focus_handle(), cx);
-                                action(shell, window, cx);
+                                if let Some(action) = &action {
+                                    action(shell, window, cx);
+                                }
                                 shell.context_menu.dismiss();
                                 cx.notify();
                             }),

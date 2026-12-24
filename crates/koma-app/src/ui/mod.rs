@@ -10,7 +10,9 @@ use gpui::{
 use crate::theme::{TEXT_CONTROL, ThemePalette};
 
 pub use context_menu::{ContextMenu, ContextMenuExt};
-pub use sidebar::{SidebarDrag, divider, sidebar};
+pub use sidebar::{SidebarDrag, divider, sidebar, sidebar_rule};
+#[cfg(test)]
+pub(crate) use topbar::refresh_button;
 pub use topbar::{MOON_ICON, SUN_ICON, topbar};
 
 /// Shared floating surface for selectors and contextual actions.

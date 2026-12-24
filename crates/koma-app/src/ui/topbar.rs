@@ -1,5 +1,9 @@
-use gpui::{Div, Window, WindowControlArea, div, prelude::*, px};
+use gpui::{
+    Animation, AnimationExt, Div, Transformation, Window, WindowControlArea, div, ease_in_out,
+    prelude::*, px, radians,
+};
 use koma_core::{AppConfig, ThemeMode};
+use std::{f32::consts::TAU, time::Duration};
 
 use super::{button, icon};
 use crate::{router::NavigationHistory, theme::ThemePalette, views::AppShell};
@@ -8,8 +12,42 @@ pub const SUN_ICON: &str = "M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0 M12 2v2m0 16v2M
 
 pub const MOON_ICON: &str = "M20.5 14a9 9 0 0 1-10.5-11A9 9 0 1 0 20.5 14z";
 
+fn refresh_icon(generation: u64, palette: ThemePalette) -> gpui::AnyElement {
+    let arrow = icon("M20 5v6h-6 M20 11a8 8 0 1 0-1.6 6", palette.muted, 15.5);
+    if generation == 0 {
+        return arrow.into_any_element();
+    }
+    arrow
+        .with_animation(
+            ("refresh-spin", generation),
+            Animation::new(Duration::from_millis(425)).with_easing(ease_in_out),
+            |svg, delta| svg.with_transformation(Transformation::rotate(radians(delta * TAU))),
+        )
+        .into_any_element()
+}
+
+pub(crate) fn refresh_button(
+    generation: u64,
+    palette: ThemePalette,
+    cx: &Context<AppShell>,
+) -> gpui::Stateful<Div> {
+    button(
+        "refresh",
+        "刷新",
+        palette,
+        true,
+        cx.listener(|shell, _, window, cx| {
+            shell.refresh_current(window, cx);
+        }),
+    )
+    .size(px(28.))
+    .justify_center()
+    .child(refresh_icon(generation, palette))
+}
+
 pub fn topbar(
     history: &NavigationHistory,
+    refresh: Option<u64>,
     reader_hud: Option<Div>,
     config: &AppConfig,
     palette: ThemePalette,
@@ -107,6 +145,9 @@ pub fn topbar(
                     .justify_center()
                     .child(icon("M9 5l7 7-7 7", palette.muted, 15.5)),
                 )
+                .when_some(refresh, |el, generation| {
+                    el.child(refresh_button(generation, palette, cx))
+                })
                 .child(
                     div()
                         .flex_1()

@@ -22,6 +22,7 @@ pub(super) struct Persistence {
     download_worker: Option<std::thread::JoinHandle<()>>,
     db: Arc<OnceLock<Result<LibraryDb, String>>>,
     pub(super) pending: Option<Task<()>>,
+    pub(super) export: Option<Task<()>>,
     debounce: Option<Task<()>>,
     next_progress_gen: u64,
     dirty_progress: HashMap<ComicId, u64>,
@@ -119,7 +120,7 @@ impl Persistence {
         }
     }
 
-    fn report(&mut self, message: String) {
+    pub(super) fn report(&mut self, message: String) {
         eprintln!("{message}");
         self.error = Some(message);
     }

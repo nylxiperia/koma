@@ -1,14 +1,18 @@
 use std::collections::{HashMap, HashSet};
 
-use gpui::{FocusHandle, KeyDownEvent, Task, Window, div, prelude::*, px, rems};
+use gpui::{
+    Entity, FocusHandle, KeyDownEvent, Task, UniformListScrollHandle, Window, div, prelude::*, px,
+    rems,
+};
 use koma_core::{
-    AppConfig, ComicDetail, ComicId, FavoriteComic, FavoriteImage, ReadingMode, ReadingProgress,
+    AppConfig, ChapterId, ComicDetail, ComicId, FavoriteComic, FavoriteImage, ReadingMode,
+    ReadingProgress,
 };
 use koma_storage::{AppPaths, ConfigStore};
 
 use super::{
-    detail::OpenTarget, explore::Explore, favorites::Gallery, library::Library, pages,
-    persistence::Persistence, reader::ReaderView,
+    detail::OpenTarget, explore::Explore, favorites::Gallery, input::Input, library::Library,
+    pages, persistence::Persistence, reader::ReaderView,
 };
 use crate::{
     downloads::DownloadManager,
@@ -26,11 +30,18 @@ pub struct AppShell {
     pub(crate) context_menu: ui::ContextMenu,
     pub(crate) sidebar_drag: Option<ui::SidebarDrag>,
     focus_handle: FocusHandle,
+    refresh_spin_gen: u64,
+    refresh_spinning: bool,
     pub(super) library: Library,
     pub(super) sources: Option<SourceManager>,
     pub(super) downloads: Option<DownloadManager>,
     pub(super) explore: Explore,
     pub(super) chapter_group: usize,
+    pub(super) chapter_scroll: UniformListScrollHandle,
+    pub(super) chapter_top: usize,
+    pub(super) highlighted_chapter: Option<ChapterId>,
+    pub(super) chapter_input: Entity<Input>,
+    pub(super) page_input: Entity<Input>,
     pub(super) favorite_comics: Vec<FavoriteComic>,
     pub(super) detail: Option<ComicDetail>,
     pub(super) reader: Option<ReaderView>,
@@ -64,7 +75,14 @@ impl AppShell {
             downloads: None,
             explore: Explore::default(),
             chapter_group: 0,
+            chapter_scroll: UniformListScrollHandle::new(),
+            chapter_top: 0,
+            highlighted_chapter: None,
+            chapter_input: Input::new(String::new(), cx),
+            page_input: Input::new(String::new(), cx),
             favorite_comics: Vec::new(),
+            refresh_spin_gen: 0,
+            refresh_spinning: false,
             library: Library::default(),
             detail: None,
             reader: None,
@@ -99,7 +117,7 @@ impl AppShell {
         self.focus_handle.clone()
     }
 
-    pub fn take_pending_saves(&mut self, cx: &mut Context<Self>) -> [Option<Task<()>>; 3] {
+    pub fn take_pending_saves(&mut self, cx: &mut Context<Self>) -> [Option<Task<()>>; 4] {
         if let Some(manager) = &self.downloads {
             manager.pause_all();
         }
@@ -107,6 +125,7 @@ impl AppShell {
         [
             self.pending_save.take(),
             self.persistence.pending.take(),
+            self.persistence.export.take(),
             self.explore.mutation.take(),
         ]
     }
@@ -142,6 +161,43 @@ impl AppShell {
         }));
     }
 
+    pub(super) fn refresh_generation(&self) -> Option<u64> {
+        let supported = match self.history.current() {
+            Route::Library | Route::ComicDetail(_) => true,
+            Route::Explore => self.explore.can_refresh(),
+            Route::Settings => self.settings.sources.is_catalog(),
+            _ => false,
+        };
+        supported.then_some(if self.refresh_spinning {
+            self.refresh_spin_gen
+        } else {
+            0
+        })
+    }
+
+    fn start_refresh(&mut self) -> bool {
+        if self.refresh_generation().is_none() {
+            return false;
+        }
+        self.refresh_spin_gen += 1;
+        self.refresh_spinning = true;
+        true
+    }
+
+    pub(crate) fn refresh_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.start_refresh() {
+            return;
+        }
+        match self.history.current() {
+            Route::Library => self.refresh(cx),
+            Route::Explore => self.refresh_explore(window, cx),
+            Route::ComicDetail(_) => self.refresh_detail(cx),
+            Route::Settings => self.show_catalog(cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
     pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         self.history.navigate(route);
         self.activate(window, cx);
@@ -158,9 +214,11 @@ impl AppShell {
     }
 
     pub(super) fn dismiss_overlays(&mut self) {
+        self.refresh_spinning = false;
         self.context_menu.dismiss();
         self.library.managing = false;
         self.settings.close_picker();
+        self.settings.clear_tab_section();
         self.explore.picker_open = false;
         self.settings.sources.reset();
         self.gallery.lightbox = None;
@@ -173,7 +231,7 @@ impl AppShell {
         self.load_route(cx);
     }
 
-    fn load_route(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_route(&mut self, cx: &mut Context<Self>) {
         self.opening = None;
         self.waiting_for_source = None;
         self.open_error = None;
@@ -207,7 +265,7 @@ impl AppShell {
                 comic_id,
                 chapter_id,
             } => self.load_pages(comic_id.clone(), chapter_id.clone(), None, cx),
-            Route::ComicDetail(_) => {}
+            Route::ComicDetail(_) => self.restore_chapter_scroll(cx),
             Route::Explore => {
                 self.detail = None;
                 self.start_exploring(cx);
@@ -231,6 +289,9 @@ impl Render for AppShell {
             .sidebar_drag
             .as_ref()
             .map_or(self.config.sidebar_width_px, ui::SidebarDrag::width);
+        if self.refresh_generation().is_none() {
+            self.refresh_spinning = false;
+        }
         let content = match self.history.current() {
             Route::Favorites => self.favorites_view(palette, window, cx).into_any_element(),
             Route::Explore => self.explore_view(palette, window, cx).into_any_element(),
@@ -320,6 +381,9 @@ impl Render for AppShell {
             .text_size(rems(TEXT_BODY))
             .when_some(self.config.font.ui_family.clone(), Styled::font_family)
             .capture_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                if shell.page_input.read(cx).is_focused(window) {
+                    return;
+                }
                 if shell.context_menu.is_open() {
                     if event.keystroke.key == "escape" {
                         shell.context_menu.dismiss();
@@ -331,7 +395,6 @@ impl Render for AppShell {
                 {
                     shell.escape_explore(window, cx);
                 } else if matches!(shell.history.current(), Route::Settings)
-                    && shell.settings.tab == pages::SettingsTab::Sources
                     && event.keystroke.key == "escape"
                 {
                     shell.escape_sources(window, cx);
@@ -359,6 +422,7 @@ impl Render for AppShell {
             }))
             .child(ui::topbar(
                 &self.history,
+                self.refresh_generation(),
                 reading.then(|| self.reader_hud(palette, cx)),
                 &self.config,
                 palette,
@@ -395,6 +459,66 @@ mod tests {
     use super::*;
     use koma_core::{ChapterId, DownloadStatus, DownloadTask, PageLocation, PageRef, SourceId};
     use koma_storage::{LibraryDb, downloads::DownloadStore};
+
+    #[test]
+    fn headless_refresh_appears_only_on_supported_routes_and_spins_on_click() -> anyhow::Result<()>
+    {
+        let root = std::env::temp_dir().join(format!("koma-refresh-{}", std::process::id()));
+        let paths = AppPaths::under_root(&root);
+        paths.ensure_all()?;
+        gpui_platform::headless().run(move |cx| {
+            let store = ConfigStore::new(paths.config_file());
+            let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
+            shell.update(cx, |s, cx| {
+                let palette = ThemePalette::from(s.config.theme);
+                assert_eq!(s.refresh_generation(), Some(0));
+                let _ = ui::refresh_button(0, palette, cx);
+                for generation in 1..=2 {
+                    assert!(s.start_refresh());
+                    assert_eq!(s.refresh_generation(), Some(generation));
+                    let _ = ui::refresh_button(generation, palette, cx);
+                }
+                let comic_id = ComicId {
+                    source_id: SourceId::local(),
+                    raw_id: "test".into(),
+                };
+                s.dismiss_overlays();
+                s.history.navigate(Route::ComicDetail(comic_id.clone()));
+                assert_eq!(s.refresh_generation(), Some(0));
+                for route in [
+                    Route::Reader {
+                        comic_id,
+                        chapter_id: ChapterId("1".into()),
+                    },
+                    Route::Favorites,
+                    Route::Downloads,
+                    Route::Explore,
+                    Route::Settings,
+                ] {
+                    s.history.navigate(route);
+                    assert_eq!(s.refresh_generation(), None);
+                    assert!(!s.start_refresh());
+                }
+                assert_eq!(s.refresh_spin_gen, 2);
+                // No manager has been installed yet, so this does not touch the network.
+                s.show_catalog(cx);
+                assert_eq!(s.refresh_generation(), Some(0));
+                let _ = s.source_settings_page(palette, None, cx);
+                s.settings.sources.reset();
+                assert_eq!(s.refresh_generation(), None);
+            });
+            cx.spawn(async move |cx| {
+                if let Some(task) = shell.update(cx, |s, _| s.persistence.pending.take()) {
+                    task.await;
+                }
+                shell.update(cx, AppShell::close_services).await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn partial_download_preserves_progress_and_opens_explicitly_after_source_init_failure()

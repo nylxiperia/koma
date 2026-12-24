@@ -21,6 +21,14 @@ pub(in crate::views) struct SourceSettings {
 }
 
 impl SourceSettings {
+    pub(in crate::views) fn is_catalog(&self) -> bool {
+        matches!(self.panel, Some(Panel::Catalog { .. }))
+    }
+
+    pub(in crate::views) fn has_panel(&self) -> bool {
+        self.panel.is_some()
+    }
+
     pub(in crate::views) fn reset(&mut self) {
         *self = Self::default();
     }
@@ -265,7 +273,7 @@ impl AppShell {
         cx.notify();
     }
 
-    fn show_catalog(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::views) fn show_catalog(&mut self, cx: &mut Context<Self>) {
         let filter = match self.settings.sources.panel.take() {
             Some(Panel::Catalog { filter, .. }) => filter,
             _ => Input::new(String::new(), cx),
@@ -386,7 +394,7 @@ impl AppShell {
     pub(in crate::views) fn source_settings_page(
         &self,
         palette: ThemePalette,
-        window: &Window,
+        window: Option<&Window>,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
         let state = &self.settings.sources;
@@ -432,13 +440,7 @@ impl AppShell {
                 "installed-sources"
             }
             Some(Panel::Catalog { .. }) => {
-                header = header.child(back).child(pages::pill(
-                    "catalog-refresh",
-                    "刷新",
-                    false,
-                    palette,
-                    cx.listener(|shell, _, _, cx| shell.show_catalog(cx)),
-                ));
+                header = header.child(back);
                 "source-catalog"
             }
             Some(Panel::Settings { id, .. }) => {
@@ -494,7 +496,7 @@ impl AppShell {
                     palette,
                     window,
                     cx,
-                    |_, _| {},
+                    |_, _, _| {},
                 )));
                 let q = filter.read(cx).text.trim().to_lowercase();
                 for (i, entry) in entries.iter().enumerate() {
@@ -526,6 +528,9 @@ impl AppShell {
                     }
                 }
             }
+        }
+        if state.panel.is_none() {
+            return column.id(viewport_id).child(rows);
         }
         div()
             .id(viewport_id)
@@ -571,26 +576,25 @@ impl AppShell {
         } else {
             "启用"
         };
-        let mut row = row().child(source_title(&r.name, &r.version, palette));
-        if self
+        let configurable = self
             .explore
             .loaded
             .get(&id)
-            .is_some_and(|info| !info.settings.is_empty())
-        {
-            row = row.child(
+            .is_some_and(|info| !info.settings.is_empty());
+        let row = row()
+            .child(source_title(&r.name, &r.version, palette))
+            .child(
                 button(
                     ("settings", i),
                     "设置",
                     palette,
-                    enabled,
+                    enabled && configurable,
                     cx.listener(move |shell, _, _, cx| shell.show_settings(id.clone(), cx)),
                 )
                 .h(px(26.))
                 .px(px(10.))
                 .child("设置"),
             );
-        }
         let row = row
             .child(
                 button(
@@ -682,7 +686,7 @@ impl AppShell {
         value: &Value,
         field: Option<&Entity<Input>>,
         palette: ThemePalette,
-        window: &Window,
+        window: Option<&Window>,
         cx: &Context<Self>,
     ) -> Div {
         let key = spec.key.clone();
@@ -716,7 +720,7 @@ impl AppShell {
                     palette,
                     window,
                     cx,
-                    move |s, cx| {
+                    move |s, _, cx| {
                         let text = input.read(cx).text.clone();
                         s.save_setting(submit.clone(), Some(Value::String(text)), cx);
                     },

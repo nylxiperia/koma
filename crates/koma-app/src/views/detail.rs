@@ -1,11 +1,15 @@
-use gpui::{Window, div, prelude::*, px, rems};
+use gpui::{
+    Bounds, Div, ScrollStrategy, Window, canvas, div, fill, point, prelude::*, px, rems, size,
+    uniform_list,
+};
 use koma_core::{
     Chapter, ChapterId, ComicDetail, ComicId, ComicSummary, DownloadStatus, ReadingProgress,
     SourceId,
 };
 use koma_storage::{load_chapter_pages, load_comic_detail};
+use std::ops::Range;
 
-use super::{AppShell, pages, reader::ReaderView};
+use super::{AppShell, input, pages, reader::ReaderView};
 use crate::{
     router::Route,
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
@@ -128,7 +132,122 @@ fn chapter_groups(chapters: &[Chapter]) -> Vec<Option<&str>> {
     groups
 }
 
+const CHAPTER_HEIGHT: f32 = 42.;
+const VISIBLE_CHAPTERS: usize = 10;
+
+fn find_chapter_jump_target(chapters: &[&Chapter], query: &str) -> Option<usize> {
+    let query = query.trim();
+    if chapters.is_empty() || query.is_empty() {
+        return None;
+    }
+    if let Ok(number) = query.parse::<usize>()
+        && number > 0
+    {
+        let exact = chapters.iter().position(|chapter| {
+            chapter
+                .title
+                .split(|c: char| !c.is_ascii_digit())
+                .any(|digits| digits.parse::<usize>() == Ok(number))
+        });
+        return Some(exact.unwrap_or_else(|| (number - 1).min(chapters.len() - 1)));
+    }
+    let query = query.to_lowercase();
+    chapters
+        .iter()
+        .position(|chapter| chapter.title.to_lowercase().contains(&query))
+}
+
+// GPUI clamps even strict Top requests to the end of the scroll range.
+// Give a long list just enough trailing space for the requested row to reach the top.
+fn chapter_scroll_rows(count: usize, target: usize) -> usize {
+    if count > VISIBLE_CHAPTERS {
+        count.max(target + VISIBLE_CHAPTERS)
+    } else {
+        count
+    }
+}
+
+fn group_indices(detail: &ComicDetail, selected: Option<&str>) -> Vec<usize> {
+    detail
+        .chapters
+        .iter()
+        .enumerate()
+        .filter_map(|(i, chapter)| (chapter.group.as_deref() == selected).then_some(i))
+        .collect()
+}
+
 impl AppShell {
+    fn last_chapter(&self) -> Option<&Chapter> {
+        let detail = self.detail.as_ref()?;
+        let progress = self.reading_progress.get(&detail.summary.id)?;
+        detail
+            .chapters
+            .iter()
+            .find(|chapter| chapter.id == progress.chapter_id)
+    }
+
+    pub(super) fn restore_chapter_scroll(&mut self, cx: &mut Context<Self>) {
+        self.highlighted_chapter = None;
+        self.chapter_input.update(cx, |input, cx| {
+            input.set_text(String::new(), cx);
+        });
+        let Some(detail) = &self.detail else { return };
+        let groups = chapter_groups(&detail.chapters);
+        let selected = groups.get(self.chapter_group).copied().flatten();
+        let saved = self.reading_progress.get(&detail.summary.id);
+        let index = detail
+            .chapters
+            .iter()
+            .filter(|c| c.group.as_deref() == selected)
+            .position(|chapter| saved.is_some_and(|p| p.chapter_id == chapter.id));
+        self.align_chapter(index.unwrap_or_default());
+    }
+
+    fn align_chapter(&mut self, index: usize) {
+        self.chapter_top = index;
+        self.chapter_scroll
+            .scroll_to_item_strict(index, ScrollStrategy::Top);
+    }
+
+    fn locate_last_chapter(&mut self, cx: &mut Context<Self>) {
+        let (Some(detail), Some(last)) = (&self.detail, self.last_chapter()) else {
+            return;
+        };
+        let id = last.id.clone();
+        self.chapter_group = chapter_groups(&detail.chapters)
+            .iter()
+            .position(|group| *group == last.group.as_deref())
+            .unwrap_or_default();
+        self.restore_chapter_scroll(cx);
+        self.highlighted_chapter = Some(id);
+        cx.notify();
+    }
+
+    fn jump_to_chapter(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else { return };
+        let groups = chapter_groups(&detail.chapters);
+        let selected = groups.get(self.chapter_group).copied().flatten();
+        let chapters: Vec<_> = detail
+            .chapters
+            .iter()
+            .filter(|c| c.group.as_deref() == selected)
+            .collect();
+        if let Some(index) = find_chapter_jump_target(&chapters, &self.chapter_input.read(cx).text)
+        {
+            let chapter_id = chapters[index].id.clone();
+            if self.highlighted_chapter.as_ref() == Some(&chapter_id)
+                && let Some(window) = window
+            {
+                let route = chapter_route(&detail.summary.id, &chapter_id);
+                self.navigate(route, window, cx);
+                return;
+            }
+            self.highlighted_chapter = Some(chapter_id);
+            self.align_chapter(index);
+            cx.notify();
+        }
+    }
+
     pub(super) fn open_status(&self) -> Option<String> {
         self.open_error.clone().or_else(|| {
             (self.opening.is_some() || self.waiting_for_source.is_some())
@@ -136,9 +255,12 @@ impl AppShell {
         })
     }
 
-    fn refresh_detail(&mut self, cx: &mut Context<Self>) {
-        if let Route::ComicDetail(id) = self.history.current() {
-            self.load_detail(id.clone(), OpenTarget::History, cx);
+    pub(super) fn refresh_detail(&mut self, cx: &mut Context<Self>) {
+        if let Route::ComicDetail(id) = self.history.current().clone() {
+            if id.source_id.0 == SourceId::LOCAL {
+                self.media.reset(self.config.decode_cache_mib, cx);
+            }
+            self.load_detail(id, OpenTarget::History, cx);
         }
     }
 
@@ -230,6 +352,7 @@ impl AppShell {
                             .and_then(|c| groups.iter().position(|g| *g == c.group.as_deref()))
                             .unwrap_or_default();
                         shell.detail = Some(detail);
+                        shell.restore_chapter_scroll(cx);
                         if let Route::Reader {
                             comic_id,
                             chapter_id,
@@ -337,10 +460,15 @@ impl AppShell {
         let cover = detail.and_then(|d| d.summary.cover.as_ref());
         self.media
             .thumbnails(&cover.into_iter().collect::<Vec<_>>(), window, cx);
-        self.detail_content(palette, cx)
+        self.detail_content(palette, Some(window), cx)
     }
 
-    fn detail_content(&self, palette: ThemePalette, cx: &Context<Self>) -> impl IntoElement {
+    fn detail_content(
+        &self,
+        palette: ThemePalette,
+        window: Option<&Window>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let detail = self.detail.as_ref();
         let cover = detail.and_then(|d| d.summary.cover.as_ref());
         let viewport = div()
@@ -374,12 +502,9 @@ impl AppShell {
         let id = &detail.summary.id;
         let groups = chapter_groups(&detail.chapters);
         let selected = groups.get(self.chapter_group).copied().flatten();
-        let chapters = detail
-            .chapters
-            .iter()
-            .filter(|c| c.group.as_deref() == selected);
-        let progress = valid_progress(detail, self.reading_progress.get(id))
-            .filter(|p| chapters.clone().any(|c| c.id == p.chapter_id));
+        let indices = group_indices(detail, selected);
+        let last = self.last_chapter();
+        let progress = last.filter(|chapter| chapter.group.as_deref() == selected);
         let favorite = self.favorite_comic_ids.contains(id);
         let label = if progress.is_some() {
             "继续阅读"
@@ -387,8 +512,8 @@ impl AppShell {
             "开始阅读"
         };
         let route = progress
-            .map(|p| &p.chapter_id)
-            .or_else(|| chapters.clone().next().map(|c| &c.id))
+            .map(|chapter| &chapter.id)
+            .or_else(|| indices.first().map(|&i| &detail.chapters[i].id))
             .map(|chapter| chapter_route(id, chapter));
         let online = id.source_id.0 != SourceId::LOCAL;
         let viewport = viewport.when(!online, |el| {
@@ -444,7 +569,7 @@ impl AppShell {
                         "download-all",
                         "下载全部",
                         palette,
-                        self.downloads.is_some() && chapters.clone().next().is_some(),
+                        self.downloads.is_some() && !indices.is_empty(),
                         cx.listener(|shell, _, _, _| {
                             if let (Some(manager), Some(detail)) = (&shell.downloads, &shell.detail)
                             {
@@ -464,13 +589,6 @@ impl AppShell {
                     .px(px(12.))
                     .child("下载全部"),
                 )
-                .child(pages::pill(
-                    "refresh-detail",
-                    "刷新",
-                    false,
-                    palette,
-                    cx.listener(|s, _, _, cx| s.refresh_detail(cx)),
-                ))
             });
         let summary = div()
             .flex()
@@ -497,92 +615,63 @@ impl AppShell {
                         div()
                             .text_color(palette.muted)
                             .text_size(rems(TEXT_CONTROL))
-                            .child(format!("{} 话", detail.chapters.len()))
-                            .children(progress.map(|p| {
-                                format!(" · 上次读到第 {} 页", p.page_index.saturating_add(1))
-                            })),
+                            .w_full()
+                            .truncate()
+                            .child(last.map_or_else(
+                                || format!("{} 话", detail.chapters.len()),
+                                |chapter| {
+                                    format!(
+                                        "{} 话 · 上次读到 {}",
+                                        detail.chapters.len(),
+                                        chapter.title
+                                    )
+                                },
+                            )),
                     )
                     .child(actions),
             );
         let contents = div()
             .flex()
             .flex_col()
-            .border_t_1()
-            .border_b_1()
-            .border_color(palette.rule)
-            .py(px(6.))
-            .children(chapters.enumerate().map(|(i, chapter)| {
-                let route = chapter_route(&detail.summary.id, &chapter.id);
-                let chapter_id = chapter.id.clone();
-                button(
-                    ("chapter", i),
-                    chapter.title.clone(),
-                    palette,
-                    true,
-                    cx.listener(move |shell, _, window, cx| {
-                        shell.navigate(route.clone(), window, cx);
-                    }),
-                )
-                .context_menu(cx, move |shell, position| {
-                    let Some(detail) = &shell.detail else {
-                        return ContextMenu::new(position);
-                    };
-                    let comic = &detail.summary.id;
-                    let menu = ContextMenu::new(position);
-                    if !online {
-                        return menu;
-                    }
-                    if let Some(task) = shell
-                        .downloads
-                        .as_ref()
-                        .and_then(|m| m.task(comic, &chapter_id))
-                    {
-                        return menu.download_actions(task, false);
-                    }
-                    let id = chapter_id.clone();
-                    menu.item("下载此话", move |shell, _, _| {
-                        if let (Some(manager), Some(detail)) = (&shell.downloads, &shell.detail)
-                            && let Some(chapter) = detail.chapters.iter().find(|c| c.id == id)
-                        {
-                            manager.enqueue_chapter(&detail.summary, chapter);
-                        }
-                    })
-                })
-                .rounded(px(6.))
-                .h(px(42.))
-                .px(px(8.))
-                .gap(px(20.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(rems(TEXT_BODY))
-                        .child(chapter.title.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(rems(TEXT_CONTROL))
-                        .text_color(palette.muted)
-                        .children(
-                            if let Some(p) = progress.filter(|p| p.chapter_id == chapter.id) {
-                                Some(format!("上次读到第 {} 页", p.page_index.saturating_add(1)))
-                            } else {
-                                chapter.page_count.map(|n| format!("{n}p"))
-                            },
-                        ),
-                )
-                .when(online && chapter.is_downloaded, |el| {
+            .gap(px(12.))
+            .when(
+                indices.len() > 1 || last.is_some_and(|c| c.group.as_deref() != selected),
+                |el| {
                     el.child(
                         div()
-                            .flex_none()
-                            .text_size(rems(TEXT_CONTROL))
-                            .text_color(palette.muted)
-                            .child("已下载"),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                input::field(
+                                    &self.chapter_input,
+                                    "跳转章节（序号或名称）…",
+                                    palette,
+                                    window,
+                                    cx,
+                                    |shell, window, cx| shell.jump_to_chapter(Some(window), cx),
+                                )
+                                .max_w(px(320.)),
+                            )
+                            .child(div().flex_1())
+                            .when(last.is_some(), |el| {
+                                el.child(pages::pill(
+                                    "locate-progress",
+                                    "定位上次读到",
+                                    false,
+                                    palette,
+                                    cx.listener(|shell, _, window, cx| {
+                                        window.focus(&shell.focus_handle(), cx);
+                                        shell.locate_last_chapter(cx);
+                                    }),
+                                ))
+                            }),
                     )
-                })
-            }));
+                },
+            )
+            .when(!indices.is_empty(), |el| {
+                el.child(self.chapter_list(indices, palette, cx))
+            });
         viewport.child(
             div()
                 .flex()
@@ -615,8 +704,10 @@ impl AppShell {
                                 name.unwrap_or("其他").to_owned(),
                                 self.chapter_group == i,
                                 palette,
-                                cx.listener(move |shell, _, _, cx| {
+                                cx.listener(move |shell, _, window, cx| {
+                                    window.focus(&shell.focus_handle(), cx);
                                     shell.chapter_group = i;
+                                    shell.restore_chapter_scroll(cx);
                                     cx.notify();
                                 }),
                             )
@@ -626,11 +717,207 @@ impl AppShell {
                 .child(contents),
         )
     }
+
+    fn chapter_list(&self, indices: Vec<usize>, palette: ThemePalette, cx: &Context<Self>) -> Div {
+        let height = CHAPTER_HEIGHT * indices.len().min(VISIBLE_CHAPTERS) as f32;
+        let count = chapter_scroll_rows(indices.len(), self.chapter_top);
+        let list = uniform_list(
+            "chapters",
+            count,
+            cx.processor(move |shell, range: Range<usize>, _, cx| {
+                let Some(detail) = &shell.detail else {
+                    return Vec::new();
+                };
+                range
+                    .map(|i| {
+                        if let Some(&index) = indices.get(i) {
+                            shell
+                                .chapter_row(i, detail, &detail.chapters[index], palette, cx)
+                                .into_any_element()
+                        } else {
+                            div().h(px(CHAPTER_HEIGHT)).into_any_element()
+                        }
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.chapter_scroll)
+        .w_full()
+        .h(px(height));
+        div()
+            .flex_none()
+            .w_full()
+            .overflow_hidden()
+            .border_t_1()
+            .border_b_1()
+            .border_color(palette.rule)
+            .child(list)
+            .when(count > VISIBLE_CHAPTERS, |el| {
+                let scroll = self.chapter_scroll.0.borrow().base_handle.clone();
+                el.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            // Read the final offset after the list applies any deferred jump.
+                            let range = CHAPTER_HEIGHT * count as f32 - height;
+                            let fraction = (-f32::from(scroll.offset().y) / range).clamp(0., 1.);
+                            let track = f32::from(bounds.size.height);
+                            let thumb = (track * height / (range + height)).max(20.);
+                            let origin =
+                                bounds.origin + point(px(0.), px((track - thumb) * fraction));
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(origin, size(bounds.size.width, px(thumb))),
+                                    palette.rule_strong,
+                                )
+                                .corner_radii(px(2.)),
+                            );
+                        },
+                    )
+                    .absolute()
+                    .right_0()
+                    .top(px(3.))
+                    .bottom(px(3.))
+                    .w(px(3.)),
+                )
+            })
+    }
+
+    fn chapter_row(
+        &self,
+        i: usize,
+        detail: &ComicDetail,
+        chapter: &Chapter,
+        palette: ThemePalette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let online = detail.summary.id.source_id.0 != SourceId::LOCAL;
+        let progress = self.reading_progress.get(&detail.summary.id);
+        let route = chapter_route(&detail.summary.id, &chapter.id);
+        let chapter_id = chapter.id.clone();
+        button(
+            ("chapter", i),
+            chapter.title.clone(),
+            palette,
+            true,
+            cx.listener(move |shell, _, window, cx| {
+                shell.navigate(route.clone(), window, cx);
+            }),
+        )
+        .context_menu(cx, move |shell, position| {
+            let Some(detail) = &shell.detail else {
+                return ContextMenu::new(position);
+            };
+            let comic = &detail.summary.id;
+            let menu = ContextMenu::new(position);
+            if !online {
+                return menu;
+            }
+            if let Some(task) = shell
+                .downloads
+                .as_ref()
+                .and_then(|m| m.task(comic, &chapter_id))
+            {
+                return menu.download_actions(task, false);
+            }
+            let id = chapter_id.clone();
+            menu.item("下载此话", move |shell, _, _| {
+                if let (Some(manager), Some(detail)) = (&shell.downloads, &shell.detail)
+                    && let Some(chapter) = detail.chapters.iter().find(|c| c.id == id)
+                {
+                    manager.enqueue_chapter(&detail.summary, chapter);
+                }
+            })
+        })
+        .rounded(px(6.))
+        .h(px(CHAPTER_HEIGHT))
+        .w_full()
+        .when(
+            self.highlighted_chapter.as_ref() == Some(&chapter.id),
+            |el| el.bg(palette.hover),
+        )
+        .px(px(8.))
+        .gap(px(20.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(rems(TEXT_BODY))
+                .child(chapter.title.clone()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(rems(TEXT_CONTROL))
+                .text_color(palette.muted)
+                .children(
+                    if let Some(p) = progress.filter(|p| p.chapter_id == chapter.id) {
+                        Some(format!("上次读到第 {} 页", p.page_index.saturating_add(1)))
+                    } else {
+                        chapter.page_count.map(|n| format!("{n}p"))
+                    },
+                ),
+        )
+        .when(online && chapter.is_downloaded, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .text_size(rems(TEXT_CONTROL))
+                    .text_color(palette.muted)
+                    .child("已下载"),
+            )
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_lists_allow_top_alignment_even_for_the_last_chapter() {
+        assert_eq!(chapter_scroll_rows(3, 2), 3);
+        assert_eq!(chapter_scroll_rows(24, 14), 24);
+        assert_eq!(chapter_scroll_rows(24, 15), 25);
+        assert_eq!(chapter_scroll_rows(24, 23), 33);
+    }
+
+    #[test]
+    fn jump_prefers_exact_numbers_then_position_or_case_insensitive_title() {
+        let chapters = [
+            "第 145 话",
+            "序章",
+            "第 045 话",
+            "An EXTRA",
+            "Extra II",
+            "12",
+        ]
+        .map(|title| Chapter {
+            id: ChapterId(title.into()),
+            title: title.into(),
+            group: None,
+            order: 0,
+            page_count: None,
+            is_downloaded: false,
+        });
+        let refs = chapters.each_ref();
+        for (query, target) in [
+            ("45", Some(2)),
+            (" 045 ", Some(2)),
+            ("12", Some(5)),
+            ("1", Some(0)),
+            ("2", Some(1)),
+            ("999", Some(5)),
+            ("eXtra", Some(3)),
+            ("序", Some(1)),
+            ("missing", None),
+            (" ", None),
+        ] {
+            assert_eq!(find_chapter_jump_target(&refs, query), target, "{query}");
+        }
+        assert_eq!(find_chapter_jump_target(&[], "1"), None);
+    }
 
     #[test]
     fn groups_preserve_first_appearance_and_ungrouped_chapters() {
@@ -736,8 +1023,18 @@ mod tests {
         assert_eq!(explorer_path(r"C:\Books"), r"C:\Books");
     }
 
+    fn assert_scroll(shell: &AppShell, expected: usize) {
+        let state = shell.chapter_scroll.0.borrow();
+        let Some(scroll) = state.deferred_scroll_to_item else {
+            panic!("missing chapter scroll")
+        };
+        assert_eq!(scroll.item_index, expected);
+        assert!(scroll.scroll_strict);
+        assert_eq!(scroll.strategy, ScrollStrategy::Top);
+    }
+
     #[test]
-    fn detail_view_renders_populated_comic_without_panicking() -> anyhow::Result<()> {
+    fn headless_detail_restores_progress_across_groups_and_history() -> anyhow::Result<()> {
         use koma_core::AppConfig;
         use koma_storage::{AppPaths, ConfigStore};
 
@@ -778,6 +1075,14 @@ mod tests {
                 },
             ],
         };
+        let mut detail = detail;
+        for i in 2..=25 {
+            detail.chapters.push(Chapter {
+                id: ChapterId(format!("main-{i}")),
+                title: format!("第 {i} 话"),
+                ..detail.chapters[0].clone()
+            });
+        }
         gpui_platform::headless().run(move |cx| {
             let store = ConfigStore::new(paths.config_file());
             let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
@@ -788,8 +1093,8 @@ mod tests {
                 s.reading_progress.insert(
                     id.clone(),
                     ReadingProgress {
-                        comic_id: id,
-                        chapter_id: ChapterId("ch1".into()),
+                        comic_id: id.clone(),
+                        chapter_id: ChapterId("main-12".into()),
                         page_index: 2,
                         scroll_fraction: 0.,
                         updated_at_unix: 1,
@@ -797,14 +1102,37 @@ mod tests {
                 );
                 let palette = ThemePalette::from(s.config.theme);
                 s.detail = Some(detail.clone());
-                let _ = s.detail_content(palette, cx);
+                s.restore_chapter_scroll(cx);
+                assert_scroll(s, 11);
+                let _ = s.detail_content(palette, None, cx);
+                let _ = s.chapter_row(11, &detail, &detail.chapters[12], palette, cx);
+                s.chapter_input
+                    .update(cx, |input, cx| input.set_text("5".into(), cx));
+                s.jump_to_chapter(None, cx);
+                assert_scroll(s, 4);
+                assert_eq!(s.highlighted_chapter, Some(ChapterId("main-5".into())));
+                s.chapter_group = 1;
+                s.restore_chapter_scroll(cx);
+                assert_scroll(s, 0);
+                assert!(s.highlighted_chapter.is_none());
+                assert_eq!(s.last_chapter().map(|c| c.title.as_str()), Some("第 12 话"));
+                let _ = s.detail_content(palette, None, cx);
+                s.locate_last_chapter(cx);
+                assert_eq!(s.chapter_group, 0);
+                assert_scroll(s, 11);
+                s.history
+                    .navigate(chapter_route(&id, &ChapterId("main-12".into())));
+                s.history.back();
+                s.chapter_scroll.scroll_to_item(0, ScrollStrategy::Nearest);
+                s.load_route(cx);
+                assert_scroll(s, 11);
                 let mut local = detail;
                 local.summary.id.source_id = SourceId::local();
                 s.detail = Some(local);
-                let _ = s.detail_content(palette, cx);
+                let _ = s.detail_content(palette, None, cx);
                 s.detail = None;
                 s.open_error = Some("加载失败".into());
-                let _ = s.detail_content(palette, cx);
+                let _ = s.detail_content(palette, None, cx);
             });
             cx.spawn(async move |cx| {
                 for task in shell

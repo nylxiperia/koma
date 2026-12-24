@@ -155,13 +155,6 @@ impl AppShell {
                     )
                 }),
             )
-            .child(pages::pill(
-                "refresh",
-                "刷新",
-                false,
-                palette,
-                cx.listener(|s, _, _, cx| s.refresh(cx)),
-            ))
             .when(has_roots, |el| {
                 el.child(pages::pill(
                     "roots",

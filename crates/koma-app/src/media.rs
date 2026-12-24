@@ -229,13 +229,11 @@ impl Pipeline {
             }
         };
         render.then(|| {
-            decoded
-                .map_err(|e| e.to_string())
-                .and_then(|image| {
-                    let mut page = RenderedPage::new(&image)?;
-                    page.content_id = content_id;
-                    Ok(page)
-                })
+            decoded.map_err(|e| e.to_string()).and_then(|image| {
+                let mut page = RenderedPage::new(&image)?;
+                page.content_id = content_id;
+                Ok(page)
+            })
         })
     }
 }
@@ -297,6 +295,13 @@ impl MediaWindow {
             retired_loads: 0,
             prefetched: HashSet::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mount_local_page(&mut self, location: PageLocation) {
+        self.kind = Kind::Page(None);
+        let result = self.pipeline.load(&self.kind, &location, true);
+        self.mounted.insert(location, result);
     }
 
     pub fn page_reader(&self) -> PageReader {
