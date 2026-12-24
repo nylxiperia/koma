@@ -9,7 +9,7 @@ This document defines hard architectural boundaries to keep the codebase clean, 
 koma-app  (GPUI 0.3 UI, theme, typography, router, reader viewport, input)
   ├──▶ koma-imaging  (image decoding, SIMD thumbnails, bounded memory cache, prefetch)
   ├──▶ koma-storage  (config persistence, SQLite WAL library/favorites/progress, local archive sources)
-  ├──▶ koma-source-js [M4] (Venera .js source runtime via QuickJS-ng, network, HTML parser, downloads)
+  ├──▶ koma-source-js [M4] (Venera .js source runtime via Boa, network, HTML parser, downloads)
   └──▶ koma-core     (pure domain models, ComicSource / PageProvider traits, reader state machine, config)
 ```
 

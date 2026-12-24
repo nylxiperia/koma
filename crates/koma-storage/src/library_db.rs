@@ -40,6 +40,8 @@ pub struct FavoriteImageMeta {
     pub added_at_unix: i64,
 }
 
+mod sources;
+
 fn migrate(connection: &mut Connection) -> StorageResult<()> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -84,8 +86,11 @@ fn migrate(connection: &mut Connection) -> StorageResult<()> {
                 ON favorite_images(source_id, comic_raw_id, chapter_id, page_index);
             PRAGMA user_version = 1;",
         )?,
-        1 => {}
+        1 | 2 => {}
         _ => return Err(StorageError::UnsupportedSchema(version)),
+    }
+    if version < 2 {
+        tx.execute_batch(sources::SCHEMA_V2)?;
     }
     tx.commit()?;
     Ok(())
@@ -109,7 +114,7 @@ impl LibraryDb {
         connection.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
         let current_version: i64 =
             connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if current_version > 1 {
+        if current_version > 2 {
             return Err(StorageError::UnsupportedSchema(current_version));
         }
 

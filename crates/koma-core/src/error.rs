@@ -17,6 +17,9 @@ pub enum CoreError {
 
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+
+    #[error("source storage: {0}")]
+    Storage(String),
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::model::SourceId;
+use crate::{CoreResult, model::SourceId};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,4 +29,13 @@ pub struct SourceDescriptor {
     pub version: String,
     pub kind: SourceKind,
     pub capabilities: SourceCapabilities,
+}
+
+/// Persistent, source-scoped data and user overrides. Missing overrides use script defaults.
+pub trait SourceStateStore: Send + Sync {
+    fn load_data(&self, source_key: &str, data_key: &str) -> CoreResult<Option<Value>>;
+    fn save_data(&self, source_key: &str, data_key: &str, value: &Value) -> CoreResult<()>;
+    fn delete_data(&self, source_key: &str, data_key: &str) -> CoreResult<()>;
+    fn load_setting(&self, source_key: &str, setting_key: &str) -> CoreResult<Option<Value>>;
+    fn save_setting(&self, source_key: &str, setting_key: &str, value: &Value) -> CoreResult<()>;
 }

@@ -442,6 +442,7 @@ mod tests {
                     title: order.to_string(),
                     order,
                     page_count: Some(30),
+                    group: None,
                     is_downloaded: true,
                 })
                 .collect(),

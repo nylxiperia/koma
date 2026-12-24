@@ -45,6 +45,10 @@ impl AppPaths {
         self.data_dir.join("favorite_images")
     }
 
+    pub fn sources_dir(&self) -> PathBuf {
+        self.data_dir.join("sources")
+    }
+
     pub fn downloads_dir(&self) -> PathBuf {
         self.data_dir.join("downloads")
     }
@@ -60,6 +64,7 @@ impl AppPaths {
             &self.cache_dir,
             &self.favorite_images_dir(),
             &self.downloads_dir(),
+            &self.sources_dir(),
             &self.thumbnail_cache_dir(),
         ] {
             std::fs::create_dir_all(dir).map_err(|source| StorageError::Io {

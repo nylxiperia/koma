@@ -23,6 +23,15 @@ pub struct ComicId {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChapterId(pub String);
 
+impl ChapterId {
+    /// Reserved for a single volume whose source expects a null episode ID.
+    pub const IMPLICIT_SINGLE: &'static str = "__koma_single__";
+
+    pub fn implicit_single() -> Self {
+        Self(Self::IMPLICIT_SINGLE.to_owned())
+    }
+}
+
 /// Stable identifier for a single page inside a chapter.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PageId {
@@ -59,6 +68,8 @@ pub struct ComicDetail {
 pub struct Chapter {
     pub id: ChapterId,
     pub title: String,
+    #[serde(default)]
+    pub group: Option<String>,
     pub order: usize,
     pub page_count: Option<usize>,
     pub is_downloaded: bool,
@@ -71,7 +82,10 @@ pub enum PageLocation {
     /// Direct image file on the local filesystem.
     LocalFile { path: String },
     /// Entry inside a local archive (ZIP / CBZ / 7z) read without extracting to disk.
-    ArchiveEntry { archive_path: String, entry_name: String },
+    ArchiveEntry {
+        archive_path: String,
+        entry_name: String,
+    },
     /// Remote HTTP(S) image managed by a comic source.
     RemoteUrl { source_id: SourceId, url: String },
 }
@@ -146,6 +160,118 @@ pub struct CategoryGroup {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CategoryItem {
     pub label: String,
+    /// Category name or search query, if different from the displayed label.
+    pub target: Option<String>,
+    /// Navigation attributes supplied by the source, including any extra filters.
+    pub attributes: Option<serde_json::Value>,
     pub param: Option<String>,
     pub triggers_search: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExplorePageKind {
+    SinglePageWithMultiPart,
+    MultiPartPage,
+    MultiPageComicList,
+    Mixed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplorePageSpec {
+    pub index: usize,
+    pub title: String,
+    pub kind: ExplorePageKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExploreContent {
+    Sections(Vec<ExploreSection>),
+    Paged(SourcePageResult<ComicSummary>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionChoice {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryOptionGroup {
+    pub options: Vec<OptionChoice>,
+    pub show_when: Option<Vec<String>>,
+    pub not_show_when: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryCatalog {
+    pub title: String,
+    pub groups: Vec<CategoryGroup>,
+    pub option_groups: Vec<CategoryOptionGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchOptionGroup {
+    pub label: String,
+    pub options: Vec<OptionChoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourceSettingKind {
+    Select { options: Vec<OptionChoice> },
+    Input { validator: Option<String> },
+    Switch,
+    Callback { button_text: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSettingSpec {
+    pub key: String,
+    pub title: String,
+    pub kind: SourceSettingKind,
+    pub default_value: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCatalogEntry {
+    pub key: String,
+    pub name: String,
+    pub file_name: String,
+    pub version: String,
+    pub description: Option<String>,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledSourceRecord {
+    pub id: SourceId,
+    pub name: String,
+    pub version: String,
+    pub script_file: String,
+    pub source_url: Option<String>,
+    pub enabled: bool,
+    pub added_at_unix: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownloadStatus {
+    Queued,
+    Downloading,
+    Paused,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadTask {
+    pub comic_id: ComicId,
+    pub chapter_id: ChapterId,
+    pub comic_title: String,
+    pub chapter_title: String,
+    pub total_pages: usize,
+    pub completed_pages: usize,
+    pub status: DownloadStatus,
+    pub local_dir: String,
+    pub error: Option<String>,
+    pub updated_at_unix: i64,
 }

@@ -7,7 +7,8 @@ use std::{
 };
 
 use koma_core::{
-    ChapterId, ComicId, ComicSummary, FavoriteComic, PageLocation, ReadingProgress, SourceId,
+    ChapterId, ComicId, ComicSummary, CoreError, DownloadStatus, DownloadTask, FavoriteComic,
+    InstalledSourceRecord, PageLocation, ReadingProgress, SourceId, SourceStateStore,
 };
 use koma_storage::{
     AppPaths, FavoriteImageMeta, LibraryDb, StorageError, StorageResult, content_hash_hex,
@@ -59,7 +60,7 @@ fn open_creates_wal_schema_once_and_preserves_rows() -> TestResult {
     let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     assert_eq!(mode, "wal");
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     for name in [
         "idx_favorite_comics_added",
         "idx_reading_progress_updated",
@@ -92,14 +93,14 @@ fn failed_migration_rolls_back_and_newer_schemas_are_preserved() -> TestResult {
         |r| r.get(0),
     )?;
     assert_eq!(tables, 1);
-    conn.execute_batch("PRAGMA user_version = 2;")?;
+    conn.execute_batch("PRAGMA user_version = 3;")?;
     assert!(matches!(
         open(&paths),
-        Err(StorageError::UnsupportedSchema(2))
+        Err(StorageError::UnsupportedSchema(3))
     ));
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        2
+        3
     );
     Ok(())
 }
@@ -383,5 +384,116 @@ fn overflowing_page_index_cannot_wrap_or_leave_an_image() -> TestResult {
     ));
     assert_eq!(fs::read_dir(paths.favorite_images_dir())?.count(), 0);
     assert_eq!(db.list_favorite_images()?, []);
+    Ok(())
+}
+
+#[test]
+fn migrate_v1_preserves_library_and_adds_source_state() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::under_root(tmp.path());
+    paths.ensure_all()?;
+    assert!(paths.sources_dir().is_dir());
+    let saved = comic("local", "Old", 2);
+    open(&paths)?.add_favorite_comic(&saved)?;
+    Connection::open(paths.library_db())?.execute_batch(
+        "DROP TABLE installed_sources; DROP TABLE source_settings; DROP TABLE source_kv;
+         DROP TABLE download_tasks; PRAGMA user_version=1;",
+    )?;
+    // A conflict late in the migration must roll back earlier v2 tables.
+    let connection = Connection::open(paths.library_db())?;
+    connection.execute_batch("CREATE TABLE download_tasks (dummy INTEGER);")?;
+    assert!(matches!(open(&paths), Err(StorageError::Database(_))));
+    assert_eq!(
+        connection.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    connection.execute_batch("DROP TABLE download_tasks;")?;
+    let db = open(&paths)?;
+    assert_eq!(db.list_favorite_comics()?, [saved]);
+    assert_eq!(db.list_installed_sources()?, []);
+    assert_eq!(db.list_download_tasks()?, []);
+    let data = serde_json::json!({"nested":["text",42,true]});
+    db.save_data("a", "k", &data)?;
+    db.save_setting("a", "k", &false.into())?;
+    db.save_data("b", "k", &serde_json::Value::Null)?;
+    drop(db);
+    let db = open(&paths)?;
+    assert_eq!(db.load_data("a", "k")?, Some(data));
+    db.delete_data("a", "k")?;
+    assert_eq!(db.load_data("a", "k")?, None);
+    assert_eq!(db.load_data("b", "k")?, Some(serde_json::Value::Null));
+    assert_eq!(db.load_setting("a", "k")?, Some(false.into()));
+    assert_eq!(db.load_setting("b", "k")?, None);
+    Ok(())
+}
+
+#[test]
+fn source_state_reports_invalid_json_and_database_errors() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::under_root(tmp.path());
+    let db = open(&paths)?;
+    let connection = Connection::open(paths.library_db())?;
+    connection.execute_batch(
+        "INSERT INTO source_kv VALUES ('a','bad','{'); DROP TABLE source_settings;",
+    )?;
+    assert!(matches!(
+        db.load_data("a", "bad"),
+        Err(CoreError::Storage(_))
+    ));
+    assert!(matches!(
+        db.load_setting("a", "key"),
+        Err(CoreError::Storage(_))
+    ));
+    assert!(matches!(
+        db.save_setting("a", "key", &true.into()),
+        Err(CoreError::Storage(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn installed_sources_and_download_tasks_round_trip() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::under_root(tmp.path());
+    let db = open(&paths)?;
+    let mut source = InstalledSourceRecord {
+        id: SourceId("a".into()),
+        name: "A".into(),
+        version: "1".into(),
+        script_file: "a.js".into(),
+        source_url: None,
+        enabled: true,
+        added_at_unix: 4,
+    };
+    db.upsert_installed_source(&source)?;
+    source.enabled = false;
+    source.source_url = Some("https://example.org/a.js".into());
+    db.upsert_installed_source(&source)?;
+    let mut task = DownloadTask {
+        comic_id: comic_id("a"),
+        chapter_id: ChapterId("x".into()),
+        comic_title: "A".into(),
+        chapter_title: "X".into(),
+        total_pages: 6,
+        completed_pages: 0,
+        status: DownloadStatus::Queued,
+        local_dir: "pages".into(),
+        error: None,
+        updated_at_unix: 7,
+    };
+    db.upsert_download_task(&task)?;
+    task.status = DownloadStatus::Failed;
+    task.completed_pages = 3;
+    task.error = Some("offline".into());
+    db.upsert_download_task(&task)?;
+    drop(db);
+    let db = open(&paths)?;
+    assert_eq!(db.list_installed_sources()?, [source]);
+    assert_eq!(db.list_download_tasks()?, std::slice::from_ref(&task));
+    assert!(db.remove_installed_source("a")?);
+    assert!(!db.remove_installed_source("a")?);
+    assert!(!db.remove_download_task(&comic_id("b"), &task.chapter_id)?);
+    assert!(db.remove_download_task(&task.comic_id, &task.chapter_id)?);
+    assert_eq!(db.list_download_tasks()?, []);
     Ok(())
 }

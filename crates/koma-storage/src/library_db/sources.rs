@@ -1,0 +1,236 @@
+use koma_core::{
+    ChapterId, ComicId, CoreError, CoreResult, DownloadStatus, DownloadTask, InstalledSourceRecord,
+    SourceId, SourceStateStore,
+};
+use rusqlite::{OptionalExtension, params};
+use serde_json::Value;
+
+use super::{LibraryDb, PageIndex, comic_id_from_row};
+use crate::StorageResult;
+
+pub(super) const SCHEMA_V2: &str = "
+    CREATE TABLE installed_sources (
+        source_key TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL,
+        script_file TEXT NOT NULL, source_url TEXT, enabled INTEGER NOT NULL DEFAULT 1,
+        added_at_unix INTEGER NOT NULL
+    );
+    CREATE TABLE source_kv (
+        source_key TEXT NOT NULL, data_key TEXT NOT NULL, value_json TEXT NOT NULL,
+        PRIMARY KEY (source_key, data_key)
+    );
+    CREATE TABLE source_settings (
+        source_key TEXT NOT NULL, setting_key TEXT NOT NULL, value_json TEXT NOT NULL,
+        PRIMARY KEY (source_key, setting_key)
+    );
+    CREATE TABLE download_tasks (
+        source_id TEXT NOT NULL, comic_raw_id TEXT NOT NULL, chapter_id TEXT NOT NULL,
+        comic_title TEXT NOT NULL, chapter_title TEXT NOT NULL, total_pages INTEGER NOT NULL,
+        completed_pages INTEGER NOT NULL, status TEXT NOT NULL, local_dir TEXT NOT NULL,
+        error TEXT, updated_at_unix INTEGER NOT NULL,
+        PRIMARY KEY (source_id, comic_raw_id, chapter_id)
+    );
+    PRAGMA user_version = 2;";
+
+impl LibraryDb {
+    pub fn upsert_installed_source(&self, record: &InstalledSourceRecord) -> StorageResult<()> {
+        self.connection()?.execute(
+            "INSERT INTO installed_sources
+                (source_key,name,version,script_file,source_url,enabled,added_at_unix)
+             VALUES (?,?,?,?,?,?,?)
+             ON CONFLICT(source_key) DO UPDATE SET name=excluded.name, version=excluded.version,
+                script_file=excluded.script_file, source_url=excluded.source_url,
+                enabled=excluded.enabled, added_at_unix=excluded.added_at_unix",
+            params![
+                record.id.0,
+                record.name,
+                record.version,
+                record.script_file,
+                record.source_url,
+                record.enabled,
+                record.added_at_unix
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_installed_source(&self, source_key: &str) -> StorageResult<bool> {
+        Ok(self.connection()?.execute(
+            "DELETE FROM installed_sources WHERE source_key=?",
+            [source_key],
+        )? != 0)
+    }
+
+    pub fn list_installed_sources(&self) -> StorageResult<Vec<InstalledSourceRecord>> {
+        let db = self.connection()?;
+        db.prepare("SELECT * FROM installed_sources ORDER BY added_at_unix DESC, source_key")?
+            .query_and_then([], |row| {
+                Ok(InstalledSourceRecord {
+                    id: SourceId(row.get("source_key")?),
+                    name: row.get("name")?,
+                    version: row.get("version")?,
+                    script_file: row.get("script_file")?,
+                    source_url: row.get("source_url")?,
+                    enabled: row.get("enabled")?,
+                    added_at_unix: row.get("added_at_unix")?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn upsert_download_task(&self, task: &DownloadTask) -> StorageResult<()> {
+        let status = match task.status {
+            DownloadStatus::Queued => "queued",
+            DownloadStatus::Downloading => "downloading",
+            DownloadStatus::Paused => "paused",
+            DownloadStatus::Completed => "completed",
+            DownloadStatus::Failed => "failed",
+        };
+        self.connection()?.execute(
+            "INSERT INTO download_tasks
+                (source_id,comic_raw_id,chapter_id,comic_title,chapter_title,total_pages,
+                 completed_pages,status,local_dir,error,updated_at_unix)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(source_id,comic_raw_id,chapter_id) DO UPDATE SET
+                comic_title=excluded.comic_title, chapter_title=excluded.chapter_title,
+                total_pages=excluded.total_pages, completed_pages=excluded.completed_pages,
+                status=excluded.status, local_dir=excluded.local_dir, error=excluded.error,
+                updated_at_unix=excluded.updated_at_unix",
+            params![
+                task.comic_id.source_id.0,
+                task.comic_id.raw_id,
+                task.chapter_id.0,
+                task.comic_title,
+                task.chapter_title,
+                PageIndex(task.total_pages),
+                PageIndex(task.completed_pages),
+                status,
+                task.local_dir,
+                task.error,
+                task.updated_at_unix
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_download_tasks(&self) -> StorageResult<Vec<DownloadTask>> {
+        let db = self.connection()?;
+        db.prepare(
+            "SELECT source_id,comic_raw_id,chapter_id,comic_title,chapter_title,
+            total_pages,completed_pages,status,local_dir,error,updated_at_unix FROM download_tasks
+            ORDER BY updated_at_unix DESC,source_id,comic_raw_id,chapter_id",
+        )?
+        .query_and_then([], |row| {
+            let status = match row.get::<_, String>(7)?.as_str() {
+                "queued" => DownloadStatus::Queued,
+                "downloading" => DownloadStatus::Downloading,
+                "paused" => DownloadStatus::Paused,
+                "completed" => DownloadStatus::Completed,
+                "failed" => DownloadStatus::Failed,
+                _ => {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        7,
+                        rusqlite::types::Type::Text,
+                        "unknown download status".into(),
+                    )
+                    .into());
+                }
+            };
+            Ok(DownloadTask {
+                comic_id: comic_id_from_row(row)?,
+                chapter_id: ChapterId(row.get(2)?),
+                comic_title: row.get(3)?,
+                chapter_title: row.get(4)?,
+                total_pages: row.get::<_, PageIndex>(5)?.0,
+                completed_pages: row.get::<_, PageIndex>(6)?.0,
+                status,
+                local_dir: row.get(8)?,
+                error: row.get(9)?,
+                updated_at_unix: row.get(10)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn remove_download_task(
+        &self,
+        comic_id: &ComicId,
+        chapter_id: &ChapterId,
+    ) -> StorageResult<bool> {
+        Ok(self.connection()?.execute(
+            "DELETE FROM download_tasks WHERE source_id=? AND comic_raw_id=? AND chapter_id=?",
+            [&comic_id.source_id.0, &comic_id.raw_id, &chapter_id.0],
+        )? != 0)
+    }
+
+    fn read_state(&self, sql: &str, source: &str, key: &str) -> StorageResult<Option<Value>> {
+        let raw: Option<String> = self
+            .connection()?
+            .query_row(sql, [source, key], |row| row.get(0))
+            .optional()?;
+        Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    fn write_state(
+        &self,
+        sql: &str,
+        source: &str,
+        key: &str,
+        value: Option<&Value>,
+    ) -> StorageResult<()> {
+        let db = self.connection()?;
+        if let Some(value) = value {
+            db.execute(sql, params![source, key, serde_json::to_string(value)?])?;
+        } else {
+            db.execute(sql, [source, key])?;
+        }
+        Ok(())
+    }
+}
+
+impl SourceStateStore for LibraryDb {
+    fn load_data(&self, source: &str, key: &str) -> CoreResult<Option<Value>> {
+        self.read_state(
+            "SELECT value_json FROM source_kv WHERE source_key=? AND data_key=?",
+            source,
+            key,
+        )
+        .map_err(|err| CoreError::Storage(err.to_string()))
+    }
+    fn save_data(&self, source: &str, key: &str, value: &Value) -> CoreResult<()> {
+        self.write_state(
+            "INSERT INTO source_kv (source_key,data_key,value_json) VALUES (?,?,?)
+            ON CONFLICT(source_key,data_key) DO UPDATE SET value_json=excluded.value_json",
+            source,
+            key,
+            Some(value),
+        )
+        .map_err(|err| CoreError::Storage(err.to_string()))
+    }
+    fn delete_data(&self, source: &str, key: &str) -> CoreResult<()> {
+        self.write_state(
+            "DELETE FROM source_kv WHERE source_key=? AND data_key=?",
+            source,
+            key,
+            None,
+        )
+        .map_err(|err| CoreError::Storage(err.to_string()))
+    }
+    fn load_setting(&self, source: &str, key: &str) -> CoreResult<Option<Value>> {
+        self.read_state(
+            "SELECT value_json FROM source_settings WHERE source_key=? AND setting_key=?",
+            source,
+            key,
+        )
+        .map_err(|err| CoreError::Storage(err.to_string()))
+    }
+    fn save_setting(&self, source: &str, key: &str, value: &Value) -> CoreResult<()> {
+        self.write_state(
+            "INSERT INTO source_settings (source_key,setting_key,value_json) VALUES (?,?,?)
+            ON CONFLICT(source_key,setting_key) DO UPDATE SET value_json=excluded.value_json",
+            source,
+            key,
+            Some(value),
+        )
+        .map_err(|err| CoreError::Storage(err.to_string()))
+    }
+}

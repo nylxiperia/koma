@@ -4,6 +4,7 @@ members = [
     "crates/koma-core",
     "crates/koma-storage",
     "crates/koma-imaging",
+    "crates/koma-source-js",
     "crates/koma-app",
 ]
 default-members = ["crates/koma-app"]
@@ -26,6 +27,22 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 fast_image_resize = { version = "6.2", features = ["only_u8x4"] }
 moka = { version = "0.12", default-features = false, features = ["sync"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
+boa_engine = { version = "0.22", default-features = false }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "charset", "http2", "system-proxy", "cookies", "gzip", "brotli", "deflate"] }
+scraper = "0.29"
+url = "2.5"
+encoding_rs = "0.8"
+base64 = "0.23"
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
+aes = "0.9"
+cbc = "0.2"
+ecb = "0.2"
+uuid = { version = "1.30", features = ["v4", "v7"] }
+rand = "0.10"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 smallvec = "1"
@@ -97,4 +114,13 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.boa_engine]
+opt-level = 3
+
+[profile.dev.package.boa_parser]
+opt-level = 3
+
+[profile.dev.package.boa_gc]
 opt-level = 3
