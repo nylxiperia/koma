@@ -1,38 +1,42 @@
 use gpui::{FontWeight, div, prelude::*, px, rems};
 
 use super::{button, icon};
-use crate::{router::Route, theme::ThemePalette, views::AppShell};
+use crate::{
+    router::Route,
+    theme::{TEXT_BODY, ThemePalette},
+    views::AppShell,
+};
 
 pub fn sidebar(
-    current: Route,
+    current: &Route,
     collapsed: bool,
     palette: ThemePalette,
     cx: &Context<AppShell>,
 ) -> impl IntoElement {
     let item = |route: Route| {
-        let selected = route == current;
+        let selected = &route == current.active_sidebar_route();
         let color = if selected { palette.ink } else { palette.muted };
+        let target = route.clone();
         button(
             route.label(),
             route.label(),
             palette,
             true,
-            cx.listener(move |shell, _, _, cx| {
-                shell.history.navigate(route);
-                cx.notify();
+            cx.listener(move |shell, _, window, cx| {
+                shell.navigate(target.clone(), window, cx);
             }),
         )
         .aria_selected(selected)
         .h(px(28.))
         .gap(px(9.))
-        .text_size(rems(0.86))
+        .text_size(rems(TEXT_BODY))
         .text_color(color)
         .when(collapsed, Styled::justify_center)
         .when(!collapsed, |el| el.px(px(12.)))
         .when(selected, |el| {
             el.bg(palette.hover).font_weight(FontWeight::MEDIUM)
         })
-        .child(icon(route_icon(route), color, 13.))
+        .child(icon(route_icon(&route), color, 13.))
         .when(!collapsed, |el| el.child(route.label()))
     };
 
@@ -61,9 +65,11 @@ pub fn sidebar(
         .child(item(Route::Settings))
 }
 
-fn route_icon(route: Route) -> &'static str {
+fn route_icon(route: &Route) -> &'static str {
     match route {
-        Route::Library => "M3 4h4v16H3z M10 4h3v16h-3z M16 5l4 15 M3 8h4 M10 16h3",
+        Route::Library | Route::ComicDetail(_) | Route::Reader { .. } => {
+            "M3 4h4v16H3z M10 4h3v16h-3z M16 5l4 15 M3 8h4 M10 16h3"
+        }
         Route::FavoriteImages => {
             "M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2z M3 17l5-5 4 4 4-5 5 6 M11 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0"
         }

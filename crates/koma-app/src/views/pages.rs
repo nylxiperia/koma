@@ -11,7 +11,7 @@ use koma_core::{AppConfig, FontConfig, ReadingAxis, ThemeMode};
 use super::AppShell;
 use crate::{
     router::Route,
-    theme::ThemePalette,
+    theme::{TEXT_BODY, TEXT_CONTROL, TEXT_HEADING, ThemePalette},
     ui::{button, icon, stroke_icon},
 };
 
@@ -19,19 +19,19 @@ fn column() -> Div {
     div().flex().flex_col().flex_none().w_full().max_w(px(600.))
 }
 
-fn heading(shell: &AppShell, title: &'static str) -> Div {
+pub(super) fn heading(shell: &AppShell, title: impl Into<gpui::SharedString>) -> Div {
     div()
-        .text_size(rems(1.35))
+        .text_size(rems(TEXT_HEADING))
         .font_weight(FontWeight::SEMIBOLD)
         .when(shell.config.font.ui_family.is_none(), |el| {
             el.when_some(shell.settings.serif, Styled::font_family)
         })
-        .child(title)
+        .child(title.into())
 }
 
-fn mono(state: &SettingsState) -> Div {
+pub(super) fn mono(state: &SettingsState) -> Div {
     div()
-        .text_size(rems(0.82))
+        .text_size(rems(TEXT_CONTROL))
         .when_some(state.mono, Styled::font_family)
 }
 
@@ -45,7 +45,7 @@ pub(super) fn page(
     // Increase the margin from 24 px at minimum width to 56 px at 936 px.
     let margin = (px(24.) + (window.viewport_size().width - px(680.)) / 8.).clamp(px(24.), px(56.));
     let viewport = div()
-        .id(if route == Route::Settings {
+        .id(if route == &Route::Settings {
             "settings"
         } else {
             "plate"
@@ -60,10 +60,7 @@ pub(super) fn page(
         .pt(px(36.))
         .pb(px(56.));
     let (note, art) = match route {
-        Route::Library => (
-            "添加的漫画会显示在这里。",
-            "M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5Q16 3 12 6v14 M16 5v6l1.5-1 1.5 1V4.5",
-        ),
+        Route::Library | Route::ComicDetail(_) | Route::Reader { .. } => return viewport,
         Route::FavoriteImages => (
             "阅读时收藏的画页会保存在这里。",
             "M12 21C9 18 2 13 2 8a5.5 5.5 0 0 1 10-3 5.5 5.5 0 0 1 10 3c0 5-7 10-10 13z",
@@ -106,7 +103,7 @@ pub(super) fn page(
             )
             .child(
                 div()
-                    .text_size(rems(0.92))
+                    .text_size(rems(TEXT_BODY))
                     .text_color(palette.muted)
                     .child(note),
             ),
@@ -188,7 +185,13 @@ fn row(label: &'static str, control: impl IntoElement) -> Div {
         .items_center()
         .min_h(px(40.))
         .gap(px(16.))
-        .child(div().flex_1().min_w(rems(4.)).child(label))
+        .child(
+            div()
+                .flex_1()
+                .min_w(rems(4. * TEXT_BODY))
+                .text_size(rems(TEXT_BODY))
+                .child(label),
+        )
         .child(control)
 }
 
@@ -254,27 +257,27 @@ fn settings(shell: &AppShell, palette: ThemePalette, cx: &Context<AppShell>) -> 
                 div()
                     .mt(px(4.))
                     .text_right()
-                    .text_size(rems(0.8))
+                    .text_size(rems(TEXT_CONTROL))
                     .text_color(palette.muted)
                     .child(format!("当前组合：{}", mode.label())),
             ),
     ]
 }
 
-fn track(palette: ThemePalette) -> Div {
+pub(super) fn track(palette: ThemePalette) -> Div {
     div()
         .flex()
         .flex_none()
         .items_center()
         .rounded_full()
         .bg(palette.surface)
-        .text_size(rems(0.84))
+        .text_size(rems(TEXT_CONTROL))
         .line_height(px(22.))
         .h(px(26.))
         .p(px(2.))
 }
 
-fn segmented<T: Copy + Eq + 'static>(
+pub(super) fn segmented<T: Copy + Eq + 'static>(
     options: [(&'static str, T); 2],
     current: T,
     palette: ThemePalette,

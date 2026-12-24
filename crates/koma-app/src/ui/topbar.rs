@@ -1,4 +1,4 @@
-use gpui::{Window, WindowControlArea, div, prelude::*, px};
+use gpui::{Div, Window, WindowControlArea, div, prelude::*, px};
 use koma_core::{AppConfig, ThemeMode};
 
 use super::{button, icon};
@@ -6,6 +6,7 @@ use crate::{router::NavigationHistory, theme::ThemePalette, views::AppShell};
 
 pub fn topbar(
     history: &NavigationHistory,
+    reader_hud: Option<Div>,
     config: &AppConfig,
     palette: ThemePalette,
     window: &Window,
@@ -54,61 +55,67 @@ pub fn topbar(
         .h(px(36.))
         .pl(px(11.))
         .bg(palette.paper)
-        .child(
-            button(
-                "sidebar",
-                sidebar_label,
-                palette,
-                true,
-                cx.listener(|shell, _, _, cx| {
-                    shell.change_config(cx, |c| c.sidebar_collapsed = !c.sidebar_collapsed);
-                }),
-            )
-            .size(px(26.))
-            .justify_center()
-            .mr(px(6.))
-            .child(icon(
-                "M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1z M9 4v16",
-                palette.muted,
-                13.5,
-            )),
-        )
-        .child(
-            button(
-                "back",
-                "后退",
-                palette,
-                history.can_go_back(),
-                cx.listener(|shell, _, _, cx| {
-                    shell.history.back();
-                    cx.notify();
-                }),
-            )
-            .size(px(26.))
-            .justify_center()
-            .child(icon("M15 5l-7 7 7 7", palette.muted, 13.5)),
-        )
-        .child(
-            button(
-                "forward",
-                "前进",
-                palette,
-                history.can_go_forward(),
-                cx.listener(|shell, _, _, cx| {
-                    shell.history.forward();
-                    cx.notify();
-                }),
-            )
-            .size(px(26.))
-            .justify_center()
-            .child(icon("M9 5l7 7-7 7", palette.muted, 13.5)),
-        )
-        .child(
+        .child(reader_hud.unwrap_or_else(|| {
             div()
+                .flex()
                 .flex_1()
+                .min_w_0()
                 .h_full()
-                .window_control_area(WindowControlArea::Drag),
-        )
+                .items_center()
+                .child(
+                    button(
+                        "sidebar",
+                        sidebar_label,
+                        palette,
+                        true,
+                        cx.listener(|shell, _, _, cx| {
+                            shell.change_config(cx, |c| c.sidebar_collapsed = !c.sidebar_collapsed);
+                        }),
+                    )
+                    .size(px(26.))
+                    .justify_center()
+                    .mr(px(6.))
+                    .child(icon(
+                        "M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1z M9 4v16",
+                        palette.muted,
+                        13.5,
+                    )),
+                )
+                .child(
+                    button(
+                        "back",
+                        "后退",
+                        palette,
+                        history.can_go_back(),
+                        cx.listener(|shell, _, window, cx| {
+                            shell.back(window, cx);
+                        }),
+                    )
+                    .size(px(26.))
+                    .justify_center()
+                    .child(icon("M15 5l-7 7 7 7", palette.muted, 13.5)),
+                )
+                .child(
+                    button(
+                        "forward",
+                        "前进",
+                        palette,
+                        history.can_go_forward(),
+                        cx.listener(|shell, _, window, cx| {
+                            shell.forward(window, cx);
+                        }),
+                    )
+                    .size(px(26.))
+                    .justify_center()
+                    .child(icon("M9 5l7 7-7 7", palette.muted, 13.5)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
+        }))
         .child(
             button(
                 "theme",

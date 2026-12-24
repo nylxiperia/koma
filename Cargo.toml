@@ -27,9 +27,11 @@ fast_image_resize = { version = "6.2", features = ["only_u8x4"] }
 moka = { version = "0.12", default-features = false, features = ["sync"] }
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
+smallvec = "1"
 
 koma-core = { path = "crates/koma-core" }
 koma-storage = { path = "crates/koma-storage" }
+koma-imaging = { path = "crates/koma-imaging" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

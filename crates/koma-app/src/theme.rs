@@ -1,6 +1,10 @@
 use gpui::{Rgba, rgb};
 use koma_core::ThemeMode;
 
+pub const TEXT_HEADING: f32 = 1.18;
+pub const TEXT_BODY: f32 = 0.92;
+pub const TEXT_CONTROL: f32 = 0.84;
+
 #[derive(Clone, Copy)]
 pub struct ThemePalette {
     pub paper: Rgba,

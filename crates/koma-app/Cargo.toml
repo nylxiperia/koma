@@ -13,6 +13,9 @@ gpui.workspace = true
 gpui_platform.workspace = true
 koma-core.workspace = true
 koma-storage.workspace = true
+koma-imaging.workspace = true
+image.workspace = true
+smallvec.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

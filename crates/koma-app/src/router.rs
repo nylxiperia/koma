@@ -1,4 +1,6 @@
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+use koma_core::{ChapterId, ComicId};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Route {
     #[default]
     Library,
@@ -6,12 +8,24 @@ pub enum Route {
     Explore,
     Downloads,
     Settings,
+    ComicDetail(ComicId),
+    Reader {
+        comic_id: ComicId,
+        chapter_id: ChapterId,
+    },
 }
 
 impl Route {
-    pub const fn label(self) -> &'static str {
+    pub const fn active_sidebar_route(&self) -> &Self {
         match self {
-            Self::Library => "书架",
+            Self::ComicDetail(_) | Self::Reader { .. } => &Self::Library,
+            other => other,
+        }
+    }
+
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Library | Self::ComicDetail(_) | Self::Reader { .. } => "书架",
             Self::FavoriteImages => "收藏图片",
             Self::Explore => "探索",
             Self::Downloads => "下载",
@@ -28,8 +42,8 @@ pub struct NavigationHistory {
 }
 
 impl NavigationHistory {
-    pub fn current(&self) -> Route {
-        self.current
+    pub fn current(&self) -> &Route {
+        &self.current
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -42,23 +56,21 @@ impl NavigationHistory {
 
     pub fn navigate(&mut self, route: Route) {
         if self.current != route {
-            self.past.push(self.current);
-            self.current = route;
+            self.past.push(std::mem::replace(&mut self.current, route));
             self.future.clear();
         }
     }
 
     pub fn back(&mut self) {
         if let Some(route) = self.past.pop() {
-            self.future.push(self.current);
-            self.current = route;
+            self.future
+                .push(std::mem::replace(&mut self.current, route));
         }
     }
 
     pub fn forward(&mut self) {
         if let Some(route) = self.future.pop() {
-            self.past.push(self.current);
-            self.current = route;
+            self.past.push(std::mem::replace(&mut self.current, route));
         }
     }
 }
@@ -72,7 +84,7 @@ mod tests {
         let mut history = NavigationHistory::default();
         history.back();
         history.forward();
-        assert_eq!(history.current(), Route::Library);
+        assert_eq!(history.current(), &Route::Library);
         assert!(!history.can_go_back());
         assert!(!history.can_go_forward());
     }
@@ -86,27 +98,27 @@ mod tests {
             Route::Downloads,
             Route::Settings,
         ];
-        for route in visits {
-            history.navigate(route);
+        for route in &visits {
+            history.navigate(route.clone());
             assert_eq!(history.current(), route);
             assert!(history.can_go_back());
             assert!(!history.can_go_forward());
         }
-        for route in visits.into_iter().rev() {
+        for route in visits.iter().rev() {
             assert_eq!(history.current(), route);
             history.back();
             assert!(history.can_go_forward());
         }
         history.back();
-        assert_eq!(history.current(), Route::Library);
+        assert_eq!(history.current(), &Route::Library);
         assert!(!history.can_go_back());
-        for route in visits {
+        for route in &visits {
             history.forward();
             assert_eq!(history.current(), route);
             assert!(history.can_go_back());
         }
         history.forward();
-        assert_eq!(history.current(), Route::Settings);
+        assert_eq!(history.current(), &Route::Settings);
         assert!(!history.can_go_forward());
     }
 
@@ -119,7 +131,7 @@ mod tests {
         assert!(!history.can_go_back());
         assert!(history.can_go_forward());
         history.forward();
-        assert_eq!(history.current(), Route::Downloads);
+        assert_eq!(history.current(), &Route::Downloads);
     }
 
     #[test]
@@ -134,11 +146,11 @@ mod tests {
         history.navigate(Route::FavoriteImages);
         assert!(!history.can_go_forward());
         history.forward();
-        assert_eq!(history.current(), Route::FavoriteImages);
+        assert_eq!(history.current(), &Route::FavoriteImages);
         history.back();
-        assert_eq!(history.current(), Route::Explore);
+        assert_eq!(history.current(), &Route::Explore);
         history.back();
-        assert_eq!(history.current(), Route::Library);
+        assert_eq!(history.current(), &Route::Library);
     }
 
     #[test]
@@ -147,9 +159,37 @@ mod tests {
         history.navigate(Route::Settings);
         history.navigate(Route::Library);
         history.back();
-        assert_eq!(history.current(), Route::Settings);
+        assert_eq!(history.current(), &Route::Settings);
         history.back();
-        assert_eq!(history.current(), Route::Library);
+        assert_eq!(history.current(), &Route::Library);
         assert!(!history.can_go_back());
+    }
+
+    #[test]
+    fn local_routes_preserve_chapter_and_library_selection() {
+        let comic_id = koma_core::ComicId {
+            source_id: koma_core::SourceId::local(),
+            raw_id: "book".into(),
+        };
+        let detail = Route::ComicDetail(comic_id.clone());
+        let reader = Route::Reader {
+            comic_id,
+            chapter_id: koma_core::ChapterId("02".into()),
+        };
+        let mut history = NavigationHistory::default();
+        for route in [&detail, &reader] {
+            history.navigate(route.clone());
+            assert_eq!(history.current().active_sidebar_route(), &Route::Library);
+        }
+        history.back();
+        assert_eq!(history.current(), &detail);
+        history.forward();
+        assert_eq!(history.current(), &reader);
+        history.back();
+        history.back();
+        assert_eq!(history.current(), &Route::Library);
+        history.navigate(reader);
+        history.back();
+        assert_eq!(history.current(), &Route::Library);
     }
 }

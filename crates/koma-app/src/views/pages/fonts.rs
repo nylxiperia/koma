@@ -1,3 +1,4 @@
+use crate::theme::TEXT_CONTROL;
 use gpui::{
     Anchor, AnchoredPositionMode, App, Bounds, BoxShadow, FocusHandle, ScrollHandle, Window,
     anchored, deferred, div, point, prelude::*, px, rems, size,
@@ -89,7 +90,7 @@ pub(super) fn trigger(
     .px(px(11.))
     .gap(px(8.))
     .bg(palette.surface)
-    .text_size(rems(0.84))
+    .text_size(rems(TEXT_CONTROL))
     .line_height(px(22.))
     .child(
         div()
@@ -196,7 +197,7 @@ impl FontPicker {
             .shadow(vec![
                 BoxShadow::new(px(0.), px(5.), palette.shadow.into()).blur_radius(px(18.)),
             ])
-            .text_size(rems(0.84))
+            .text_size(rems(TEXT_CONTROL))
             .p(px(5.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
