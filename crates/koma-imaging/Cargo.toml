@@ -8,4 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+fast_image_resize.workspace = true
+image.workspace = true
+moka.workspace = true
 thiserror.workspace = true
