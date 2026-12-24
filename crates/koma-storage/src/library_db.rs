@@ -1,0 +1,602 @@
+//! SQLite library and content-addressed gallery.
+
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use koma_core::{
+    ChapterId, ComicId, ComicSummary, FavoriteComic, FavoriteImage, FavoriteImageId,
+    ReadingProgress, SourceId,
+};
+use rusqlite::{
+    Connection, OptionalExtension, Row, ToSql, TransactionBehavior, params,
+    types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef},
+};
+
+use crate::{StorageError, StorageResult, content_hash_hex};
+
+#[derive(Debug, Clone)]
+pub struct LibraryDb {
+    connection: Arc<Mutex<Connection>>,
+    favorite_images_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FavoriteImageMeta {
+    pub source_comic_id: Option<ComicId>,
+    pub source_comic_title: Option<String>,
+    pub source_chapter_id: Option<ChapterId>,
+    pub source_page_index: Option<usize>,
+    pub width: u32,
+    pub height: u32,
+    pub added_at_unix: i64,
+}
+
+fn migrate(connection: &mut Connection) -> StorageResult<()> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    match version {
+        0 => tx.execute_batch(
+            "CREATE TABLE favorite_comics (
+                source_id TEXT NOT NULL,
+                raw_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                subtitle TEXT,
+                cover_json TEXT,
+                tags_json TEXT NOT NULL,
+                group_name TEXT,
+                added_at_unix INTEGER NOT NULL,
+                PRIMARY KEY (source_id, raw_id)
+            );
+            CREATE TABLE reading_progress (
+                source_id TEXT NOT NULL,
+                raw_id TEXT NOT NULL,
+                chapter_id TEXT NOT NULL,
+                page_index INTEGER NOT NULL,
+                scroll_fraction REAL NOT NULL,
+                updated_at_unix INTEGER NOT NULL,
+                PRIMARY KEY (source_id, raw_id)
+            );
+            CREATE TABLE favorite_images (
+                id TEXT PRIMARY KEY,
+                local_file_path TEXT NOT NULL,
+                source_id TEXT,
+                comic_raw_id TEXT,
+                comic_title TEXT,
+                chapter_id TEXT,
+                page_index INTEGER,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                added_at_unix INTEGER NOT NULL
+            );
+            CREATE INDEX idx_favorite_comics_added ON favorite_comics(added_at_unix DESC);
+            CREATE INDEX idx_reading_progress_updated ON reading_progress(updated_at_unix DESC);
+            CREATE INDEX idx_favorite_images_added ON favorite_images(added_at_unix DESC);
+            CREATE INDEX idx_favorite_images_source
+                ON favorite_images(source_id, comic_raw_id, chapter_id, page_index);
+            PRAGMA user_version = 1;",
+        )?,
+        1 => {}
+        _ => return Err(StorageError::UnsupportedSchema(version)),
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+impl LibraryDb {
+    pub fn open(
+        db_path: impl AsRef<Path>,
+        favorite_images_dir: impl AsRef<Path>,
+    ) -> StorageResult<Self> {
+        let db_path = db_path.as_ref();
+        let dir = favorite_images_dir.as_ref();
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| StorageError::io(parent, err))?;
+        }
+        fs::create_dir_all(dir).map_err(|err| StorageError::io(dir, err))?;
+        let favorite_images_dir =
+            fs::canonicalize(dir).map_err(|err| StorageError::io(dir, err))?;
+
+        let mut connection = Connection::open(db_path)?;
+        connection.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
+        let current_version: i64 =
+            connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current_version > 1 {
+            return Err(StorageError::UnsupportedSchema(current_version));
+        }
+
+        // Concurrent fresh opens can race on transitioning into WAL mode despite busy_timeout.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match connection
+                .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+            {
+                Ok(()) => break,
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if matches!(
+                        err.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        migrate(&mut connection)?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(connection)),
+            favorite_images_dir,
+        })
+    }
+
+    fn connection(&self) -> StorageResult<MutexGuard<'_, Connection>> {
+        self.connection
+            .lock()
+            .map_err(|_| StorageError::DatabaseLockPoisoned)
+    }
+
+    pub fn add_favorite_comic(&self, comic: &FavoriteComic) -> StorageResult<()> {
+        let summary = &comic.summary;
+        let cover = summary
+            .cover
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let tags = serde_json::to_string(&summary.tags)?;
+        self.connection()?.execute(
+            "INSERT INTO favorite_comics
+                (source_id, raw_id, title, subtitle, cover_json, tags_json, group_name, added_at_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(source_id, raw_id) DO UPDATE SET
+                title = excluded.title, subtitle = excluded.subtitle,
+                cover_json = excluded.cover_json, tags_json = excluded.tags_json,
+                group_name = excluded.group_name, added_at_unix = excluded.added_at_unix",
+            params![
+                summary.id.source_id.0, summary.id.raw_id, summary.title, summary.subtitle,
+                cover, tags, comic.group_name, comic.added_at_unix,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_favorite_comic(&self, comic_id: &ComicId) -> StorageResult<bool> {
+        Ok(self.connection()?.execute(
+            "DELETE FROM favorite_comics WHERE source_id = ?1 AND raw_id = ?2",
+            [&comic_id.source_id.0, &comic_id.raw_id],
+        )? != 0)
+    }
+
+    pub fn is_favorite_comic(&self, comic_id: &ComicId) -> StorageResult<bool> {
+        Ok(self.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM favorite_comics WHERE source_id = ?1 AND raw_id = ?2)",
+            [&comic_id.source_id.0, &comic_id.raw_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn list_favorite_comics(&self) -> StorageResult<Vec<FavoriteComic>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT source_id, raw_id, title, subtitle, cover_json, tags_json, group_name, added_at_unix
+             FROM favorite_comics ORDER BY added_at_unix DESC, title ASC",
+        )?;
+        statement
+            .query_and_then([], |row| {
+                let cover: Option<String> = row.get(4)?;
+                Ok(FavoriteComic {
+                    summary: ComicSummary {
+                        id: comic_id_from_row(row)?,
+                        title: row.get(2)?,
+                        subtitle: row.get(3)?,
+                        cover: cover.as_deref().map(serde_json::from_str).transpose()?,
+                        tags: serde_json::from_str(&row.get::<_, String>(5)?)?,
+                    },
+                    group_name: row.get(6)?,
+                    added_at_unix: row.get(7)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn list_favorite_comic_ids(&self) -> StorageResult<Vec<ComicId>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare("SELECT source_id, raw_id FROM favorite_comics")?;
+        Ok(statement
+            .query_map([], comic_id_from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn upsert_reading_progress(&self, progress: &ReadingProgress) -> StorageResult<()> {
+        let fraction = if progress.scroll_fraction.is_finite() {
+            progress.scroll_fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.connection()?.execute(
+            "INSERT INTO reading_progress
+                (source_id, raw_id, chapter_id, page_index, scroll_fraction, updated_at_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(source_id, raw_id) DO UPDATE SET
+                chapter_id = excluded.chapter_id, page_index = excluded.page_index,
+                scroll_fraction = excluded.scroll_fraction, updated_at_unix = excluded.updated_at_unix",
+            params![
+                progress.comic_id.source_id.0, progress.comic_id.raw_id, progress.chapter_id.0,
+                PageIndex(progress.page_index), fraction, progress.updated_at_unix,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_reading_progress(
+        &self,
+        comic_id: &ComicId,
+    ) -> StorageResult<Option<ReadingProgress>> {
+        Ok(self
+            .connection()?
+            .query_row(
+                "SELECT source_id, raw_id, chapter_id, page_index, scroll_fraction, updated_at_unix
+                 FROM reading_progress WHERE source_id = ?1 AND raw_id = ?2",
+                [&comic_id.source_id.0, &comic_id.raw_id],
+                progress_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_all_reading_progress(&self) -> StorageResult<Vec<ReadingProgress>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT source_id, raw_id, chapter_id, page_index, scroll_fraction, updated_at_unix
+             FROM reading_progress ORDER BY updated_at_unix DESC",
+        )?;
+        Ok(statement
+            .query_map([], progress_from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn delete_reading_progress(&self, comic_id: &ComicId) -> StorageResult<bool> {
+        Ok(self.connection()?.execute(
+            "DELETE FROM reading_progress WHERE source_id = ?1 AND raw_id = ?2",
+            [&comic_id.source_id.0, &comic_id.raw_id],
+        )? != 0)
+    }
+
+    /// The first save owns the metadata and extension, including on file repair.
+    pub fn save_favorite_image(
+        &self,
+        bytes: &[u8],
+        ext_hint: Option<&str>,
+        meta: FavoriteImageMeta,
+    ) -> StorageResult<FavoriteImage> {
+        if bytes.is_empty() {
+            return Err(StorageError::InvalidFavoriteImage("empty image".into()));
+        }
+        let id = FavoriteImageId(content_hash_hex(bytes));
+        let mut connection = self.connection()?;
+        // Reserve the writer before checking the digest, even across independent opens.
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT * FROM favorite_images WHERE id = ?1",
+                [&id.0],
+                |row| self.image_from_row(row),
+            )
+            .optional()?;
+
+        let dir = &self.favorite_images_dir;
+        if fs::canonicalize(dir).map_err(|err| StorageError::io(dir, err))? != *dir {
+            return Err(StorageError::InvalidFavoriteImage(
+                "gallery directory changed".into(),
+            ));
+        }
+        if let Some(image) = existing {
+            let path = Path::new(&image.local_file_path);
+            if !self.is_gallery_path(path, &id) {
+                return Err(StorageError::InvalidFavoriteImage(image.local_file_path));
+            }
+            match fs::symlink_metadata(path) {
+                Ok(info) if info.is_file() => {
+                    let current_bytes = fs::read(path).map_err(|err| StorageError::io(path, err))?;
+                    if content_hash_hex(&current_bytes) != id.0 {
+                        write_image(path, bytes)?;
+                    }
+                }
+                Ok(_) => return Err(StorageError::InvalidFavoriteImage(image.local_file_path)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => write_image(path, bytes)?,
+                Err(err) => return Err(StorageError::io(path, err)),
+            }
+            tx.commit()?;
+            return Ok(image);
+        }
+
+        let ext = image_extension(bytes, ext_hint);
+        let file_name = format!("{}.{ext}", id.0);
+        let path = dir.join(&file_name);
+        let (source_id, raw_id) = meta
+            .source_comic_id
+            .map(|comic| (comic.source_id.0, comic.raw_id))
+            .unzip();
+        let image = tx.query_row(
+            "INSERT INTO favorite_images
+                (id, local_file_path, source_id, comic_raw_id, comic_title, chapter_id,
+                 page_index, width, height, added_at_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING *",
+            params![
+                id.0,
+                file_name,
+                source_id,
+                raw_id,
+                meta.source_comic_title,
+                meta.source_chapter_id.map(|chapter| chapter.0),
+                meta.source_page_index.map(PageIndex),
+                meta.width,
+                meta.height,
+                meta.added_at_unix,
+            ],
+            |row| self.image_from_row(row),
+        )?;
+        // A failed write rolls back the insert. Only publish the row after the rename.
+        write_image(&path, bytes)?;
+        tx.commit()?;
+        Ok(image)
+    }
+
+    fn resolve_stored_path(&self, stored: &str) -> PathBuf {
+        let raw = Path::new(stored);
+        if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            self.favorite_images_dir.join(raw)
+        }
+    }
+
+    fn image_from_row(&self, row: &Row<'_>) -> rusqlite::Result<FavoriteImage> {
+        let mut image = image_from_row(row)?;
+        let resolved = self.resolve_stored_path(&image.local_file_path);
+        image.local_file_path = resolved.to_string_lossy().into_owned();
+        Ok(image)
+    }
+
+    fn is_gallery_path(&self, path: &Path, id: &FavoriteImageId) -> bool {
+        path.parent() == Some(self.favorite_images_dir.as_path())
+            && path.file_stem().and_then(|s| s.to_str()) == Some(&id.0)
+            && id.0.len() == 64
+            && id.0.bytes().all(|b| b.is_ascii_hexdigit())
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext == "img" || IMAGE_EXTENSIONS.contains(&ext))
+    }
+
+    /// Remove a favorite image and its managed file atomically. If the file cannot be
+    /// unlinked (e.g. locked on Windows), the transaction rolls back so removal stays retryable.
+    pub fn remove_favorite_image(&self, id: &FavoriteImageId) -> StorageResult<bool> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<String> = tx
+            .query_row(
+                "DELETE FROM favorite_images WHERE id = ?1 RETURNING local_file_path",
+                [&id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let path = self.resolve_stored_path(&stored);
+        if self.is_gallery_path(&path, id) {
+            match fs::canonicalize(&path) {
+                Ok(resolved) if resolved == path => remove_if_present(&path)?,
+                Ok(_) => {} // A symbolic link or a redirected parent.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StorageError::io(&path, err)),
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn list_favorite_images(&self) -> StorageResult<Vec<FavoriteImage>> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare("SELECT * FROM favorite_images ORDER BY added_at_unix DESC, id ASC")?;
+        Ok(statement
+            .query_map([], |row| self.image_from_row(row))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn find_favorite_image_by_source(
+        &self,
+        comic_id: &ComicId,
+        chapter_id: &ChapterId,
+        page_index: usize,
+    ) -> StorageResult<Option<FavoriteImage>> {
+        Ok(self
+            .connection()?
+            .query_row(
+                "SELECT * FROM favorite_images
+                 WHERE source_id = ?1 AND comic_raw_id = ?2 AND chapter_id = ?3 AND page_index = ?4
+                 ORDER BY added_at_unix DESC, id ASC LIMIT 1",
+                params![
+                    comic_id.source_id.0,
+                    comic_id.raw_id,
+                    chapter_id.0,
+                    PageIndex(page_index)
+                ],
+                |row| self.image_from_row(row),
+            )
+            .optional()?)
+    }
+}
+
+// SQLite integers are signed, while the domain uses platform-sized page indexes.
+struct PageIndex(usize);
+
+impl ToSql for PageIndex {
+    fn to_sql(&self, target: Assign<'_>) -> rusqlite::Result<()> {
+        i64::try_from(self.0)
+            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?
+            .to_sql(target)
+    }
+}
+
+impl FromSql for PageIndex {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        let index = value.as_i64()?;
+        usize::try_from(index)
+            .map(Self)
+            .map_err(|_| FromSqlError::OutOfRange(index))
+    }
+}
+
+fn comic_id_from_row(row: &Row<'_>) -> rusqlite::Result<ComicId> {
+    Ok(ComicId {
+        source_id: SourceId(row.get(0)?),
+        raw_id: row.get(1)?,
+    })
+}
+
+fn progress_from_row(row: &Row<'_>) -> rusqlite::Result<ReadingProgress> {
+    Ok(ReadingProgress {
+        comic_id: comic_id_from_row(row)?,
+        chapter_id: ChapterId(row.get(2)?),
+        page_index: row.get::<_, PageIndex>(3)?.0,
+        scroll_fraction: row.get(4)?,
+        updated_at_unix: row.get(5)?,
+    })
+}
+
+fn image_from_row(row: &Row<'_>) -> rusqlite::Result<FavoriteImage> {
+    let source: Option<String> = row.get("source_id")?;
+    let raw: Option<String> = row.get("comic_raw_id")?;
+    Ok(FavoriteImage {
+        id: FavoriteImageId(row.get("id")?),
+        local_file_path: row.get("local_file_path")?,
+        source_comic_id: source.zip(raw).map(|(source, raw_id)| ComicId {
+            source_id: SourceId(source),
+            raw_id,
+        }),
+        source_comic_title: row.get("comic_title")?,
+        source_chapter_id: row.get::<_, Option<String>>("chapter_id")?.map(ChapterId),
+        source_page_index: row
+            .get::<_, Option<PageIndex>>("page_index")?
+            .map(|index| index.0),
+        width: row.get("width")?,
+        height: row.get("height")?,
+        added_at_unix: row.get("added_at_unix")?,
+    })
+}
+
+const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
+
+fn image_extension(bytes: &[u8], hint: Option<&str>) -> &'static str {
+    if let Some(hint) = hint
+        && let Some(ext) = IMAGE_EXTENSIONS
+            .iter()
+            .find(|ext| ext.eq_ignore_ascii_case(hint))
+    {
+        return ext;
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        "jpg"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "gif"
+    } else if bytes.starts_with(b"BM") {
+        "bmp"
+    } else {
+        "img"
+    }
+}
+
+fn remove_if_present(path: &Path) -> StorageResult<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StorageError::io(path, err)),
+    }
+}
+
+fn write_image(path: &Path, bytes: &[u8]) -> StorageResult<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let (temp, mut file) = loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".koma-{}-{seq}.tmp", std::process::id()));
+        match File::create_new(&temp) {
+            Ok(file) => break (temp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(StorageError::io(&temp, err)),
+        }
+    };
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let replace = || -> io::Result<()> {
+        match fs::rename(&temp, path) {
+            Ok(()) => Ok(()),
+            Err(_) if path.exists() => {
+                fs::remove_file(path)?;
+                fs::rename(&temp, path)
+            }
+            Err(err) => Err(err),
+        }
+    };
+    if let Err(err) = result.and_then(|()| replace()) {
+        remove_if_present(&temp)?;
+        return Err(StorageError::io(path, err));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_settings() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db = LibraryDb::open(dir.path().join("db"), dir.path().join("images"))?;
+        let connection = db.connection()?;
+        for (pragma, expected) in [
+            ("PRAGMA synchronous", 1),
+            ("PRAGMA foreign_keys", 1),
+            ("PRAGMA busy_timeout", 5000),
+        ] {
+            let actual: i64 = connection.query_row(pragma, [], |row| row.get(0))?;
+            assert_eq!(actual, expected, "{pragma}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_known_extensions_or_signatures_determine_the_suffix() {
+        for ext in IMAGE_EXTENSIONS {
+            assert_eq!(image_extension(b"data", Some(&ext.to_uppercase())), *ext);
+        }
+        for (data, expected) in [
+            (&b"\xff\xd8\xff"[..], "jpg"),
+            (b"\x89PNG\r\n\x1a\n", "png"),
+            (b"RIFF1234WEBP", "webp"),
+            (b"GIF87a", "gif"),
+            (b"GIF89a", "gif"),
+            (b"BM", "bmp"),
+            (b"RIFF", "img"),
+        ] {
+            assert_eq!(image_extension(data, None), expected);
+            for hint in ["../../evil", r"..\x.jpg", "jpg.exe", "exe", "png:stream"] {
+                assert_eq!(image_extension(data, Some(hint)), expected);
+            }
+        }
+    }
+}

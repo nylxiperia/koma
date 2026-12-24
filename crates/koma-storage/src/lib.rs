@@ -7,12 +7,14 @@
 mod archive;
 pub mod config_store;
 pub mod error;
+pub mod library_db;
 pub mod local_source;
 pub mod natural;
 pub mod paths;
 
 pub use config_store::ConfigStore;
 pub use error::{StorageError, StorageResult};
+pub use library_db::{FavoriteImageMeta, LibraryDb};
 pub use local_source::{
     LocalPageReader, content_hash_hex, is_supported_archive, is_supported_image,
     load_chapter_pages, load_comic_detail, read_page_bytes, scan_roots,

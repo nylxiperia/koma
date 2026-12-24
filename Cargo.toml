@@ -25,6 +25,7 @@ sevenz-rust2 = { version = "0.30", default-features = false, features = ["util",
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "rayon"] }
 fast_image_resize = { version = "6.2", features = ["only_u8x4"] }
 moka = { version = "0.12", default-features = false, features = ["sync"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 smallvec = "1"
@@ -93,4 +94,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.libsqlite3-sys]
 opt-level = 3
