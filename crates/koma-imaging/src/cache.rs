@@ -95,6 +95,15 @@ impl ImageCache {
         self.images.invalidate_all();
     }
 
+    pub fn invalidate_where(&self, matches: impl Fn(&str) -> bool) {
+        for (key, _) in &self.images {
+            if matches(&key) {
+                self.images.invalidate(key.as_str());
+            }
+        }
+        self.images.run_pending_tasks();
+    }
+
     /// Flush deferred evictions before sampling the cache statistics.
     pub fn run_pending_tasks(&self) {
         self.images.run_pending_tasks();

@@ -255,6 +255,12 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 impl SourceManager {
+    #[cfg(test)]
+    pub fn use_loopback(&mut self, address: std::net::SocketAddr) -> Result<()> {
+        self.http = Arc::new(HttpClient::for_loopback(address)?);
+        Ok(())
+    }
+
     pub fn new(db: LibraryDb, sources_dir: &Path) -> Result<Self> {
         fs::create_dir_all(sources_dir)?;
         Ok(Self {
@@ -579,11 +585,15 @@ impl SourceManager {
         Ok(detail)
     }
 
-    pub fn pages(&self, id: &ComicId, chapter: &ChapterId) -> Result<Vec<PageRef>> {
-        let pages = self.runtime.block_on(
-            self.source(&id.source_id)?
-                .load_chapter_pages(&id.raw_id, &chapter.0),
-        )?;
+    pub async fn load_chapter_pages(
+        &self,
+        id: &ComicId,
+        chapter: &ChapterId,
+    ) -> Result<Vec<PageRef>> {
+        let pages = self
+            .source(&id.source_id)?
+            .load_chapter_pages(&id.raw_id, &chapter.0)
+            .await?;
         let valid=pages.iter().all(|page|{
             matches!(&page.location,koma_core::PageLocation::RemoteUrl {source_id,..} if source_id==&id.source_id)
         });
@@ -591,7 +601,7 @@ impl SourceManager {
         Ok(pages)
     }
 
-    pub fn fetch_image(
+    pub async fn fetch_image(
         &self,
         id: &SourceId,
         url: &str,
@@ -599,8 +609,9 @@ impl SourceManager {
         ep_id: Option<&str>,
     ) -> Result<Vec<u8>, String> {
         let source = self.source(id).map_err(|e| e.to_string())?;
-        self.runtime
-            .block_on(source.fetch_image(url, comic_id, ep_id))
+        source
+            .fetch_image(url, comic_id, ep_id)
+            .await
             .map_err(|e| e.to_string())
     }
 }
@@ -707,7 +718,9 @@ mod tests {
         let detail = manager.detail(&comic)?;
         assert_eq!(detail.summary.title, "edited");
         let chapter = &detail.chapters[0].id;
-        let pages = manager.pages(&comic, chapter)?;
+        let pages = manager
+            .runtime
+            .block_on(manager.load_chapter_pages(&comic, chapter))?;
         let reader = MediaWindow::new(16, Some(manager.clone())).page_reader();
         let url = &pages[0].location;
         assert_eq!(detail.summary.cover.as_ref(), Some(url));

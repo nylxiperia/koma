@@ -1,10 +1,11 @@
 mod detail;
+mod downloads;
 mod explore;
 mod favorites;
 mod grid;
 mod library;
 mod pages;
-mod persistence;
+pub(crate) mod persistence;
 mod reader;
 mod shell;
 

@@ -1,6 +1,7 @@
 //! Background I/O and decoding, plus a UI-owned window of GPUI textures.
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     sync::Arc,
 };
 
@@ -38,8 +39,13 @@ impl PageReader {
             let (comic, chapter) = context
                 .filter(|(comic, _)| &comic.source_id == source_id)
                 .ok_or("缺少匹配的章节信息。")?;
-            self.remote()?
-                .fetch_image(source_id, url, Some(&comic.raw_id), Some(&chapter.0))
+            let manager = self.remote()?;
+            manager.runtime.block_on(manager.fetch_image(
+                source_id,
+                url,
+                Some(&comic.raw_id),
+                Some(&chapter.0),
+            ))
         } else {
             self.local
                 .read_page_bytes(location)
@@ -49,7 +55,10 @@ impl PageReader {
 
     pub(crate) fn cover_bytes(&self, location: &PageLocation) -> Result<Vec<u8>, String> {
         if let PageLocation::RemoteUrl { source_id, url } = location {
-            self.remote()?.fetch_image(source_id, url, None, None)
+            let manager = self.remote()?;
+            manager
+                .runtime
+                .block_on(manager.fetch_image(source_id, url, None, None))
         } else {
             read_page_bytes(location).map_err(|e| e.to_string())
         }
@@ -134,7 +143,10 @@ impl Pipeline {
         location: &PageLocation,
         render: bool,
     ) -> Option<Result<RenderedPage, String>> {
-        let key = format!("{kind:?}/{location:?}");
+        let key = match location {
+            PageLocation::LocalFile { path } => format!("local/{path}"),
+            _ => format!("{kind:?}/{location:?}"),
+        };
         if let Kind::Page(context) = kind
             && matches!(location, PageLocation::RemoteUrl { .. })
         {
@@ -199,6 +211,7 @@ pub struct MediaWindow {
     kind: Kind,
     mounted: HashMap<PageLocation, Option<Result<RenderedPage, String>>>,
     loading: HashSet<(Kind, PageLocation)>,
+    stale: HashSet<(Kind, PageLocation)>,
     retired_loads: usize,
     // Attempt each speculative load once per window, even on failure or eviction.
     prefetched: HashSet<PageLocation>,
@@ -218,6 +231,7 @@ impl MediaWindow {
             kind: Kind::Cover,
             mounted: HashMap::new(),
             loading: HashSet::new(),
+            stale: HashSet::new(),
             retired_loads: 0,
             prefetched: HashSet::new(),
         }
@@ -225,6 +239,36 @@ impl MediaWindow {
 
     pub fn page_reader(&self) -> PageReader {
         self.pipeline.reader.clone()
+    }
+
+    /// Return any mounted atlas entries to the UI for release. Keep in-flight
+    /// loads counted, then evict their late cache writes before rescheduling.
+    pub fn invalidate_local_dir(&mut self, dir: &Path) -> Vec<Arc<RenderImage>> {
+        let matches = |location: &PageLocation| matches!(location, PageLocation::LocalFile { path } if Path::new(path).starts_with(dir));
+        let local_key = |key: &str| {
+            key.strip_prefix("local/")
+                .is_some_and(|path| Path::new(path).starts_with(dir))
+        };
+        self.pipeline.pages.invalidate_where(local_key);
+        self.pipeline.covers.invalidate_where(local_key);
+        self.stale.extend(
+            self.loading
+                .iter()
+                .filter(|(_, location)| matches(location))
+                .cloned(),
+        );
+        self.prefetched.retain(|location| !matches(location));
+        let mut tiles = Vec::new();
+        self.mounted.retain(|location, slot| {
+            if !matches(location) {
+                return true;
+            }
+            if let Some(Ok(page)) = slot.take() {
+                tiles.extend(page.tiles);
+            }
+            false
+        });
+        tiles
     }
 
     pub fn reset(&mut self, budget: u32, cx: &mut App) {
@@ -316,6 +360,19 @@ impl MediaWindow {
         location: PageLocation,
         result: Option<Result<RenderedPage, String>>,
     ) {
+        let job = (kind, location);
+        self.loading.remove(&job);
+        if self.stale.remove(&job) {
+            if let PageLocation::LocalFile { path } = &job.1 {
+                let cache = match job.0 {
+                    Kind::Cover => &self.pipeline.covers,
+                    Kind::Page(_) => &self.pipeline.pages,
+                };
+                cache.invalidate_where(|key| key.strip_prefix("local/") == Some(path.as_str()));
+            }
+            return;
+        }
+        let (kind, location) = job;
         if self.kind == kind
             && let Some(slot) = self.mounted.get_mut(&location)
             && let Some(result) = result
@@ -325,7 +382,6 @@ impl MediaWindow {
             }
             *slot = Some(result);
         }
-        self.loading.remove(&(kind, location));
     }
 
     fn schedule(
@@ -525,6 +581,58 @@ mod tests {
             ..decoded
         })?;
         assert_eq!((wide.width, wide.height), (16_384, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_invalidates_local_pixels_tiles_and_late_loads() -> anyhow::Result<()> {
+        let mut media = MediaWindow::new(16, None);
+        let dir = std::env::temp_dir().join(format!("koma-pixels-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("0001.png");
+        let location = PageLocation::LocalFile {
+            path: path.to_string_lossy().into_owned(),
+        };
+        let kind = Kind::Page(None);
+        let write = |rgba| RgbaImage::from_pixel(1, 1, image::Rgba(rgba)).save(&path);
+        write([255, 0, 0, 255])?;
+        media.mount(kind.clone(), &[&location], drop);
+        let first = media.pipeline.load(&kind, &location, true);
+        media.complete(kind.clone(), location.clone(), first);
+        assert!(matches!(media.get(&location), Some(Ok(_))));
+        media.pipeline.load(&Kind::Cover, &location, false);
+        let key = format!("local/{}", path.display());
+        let old = media
+            .pipeline
+            .pages
+            .get(&key)
+            .ok_or_else(|| anyhow::anyhow!("missing pixels"))?;
+        assert_eq!(old.bgra8, [0, 0, 255, 255]);
+        assert!(media.pipeline.covers.get(&key).is_some());
+        write([0, 0, 255, 255])?;
+        assert_eq!(media.invalidate_local_dir(&dir).len(), 1);
+        assert!(media.get(&location).is_none());
+        assert!(media.pipeline.covers.get(&key).is_none());
+        assert!(media.pipeline.pages.get(&key).is_none());
+        media.mount(kind.clone(), &[&location], drop);
+        assert_eq!(media.schedule(&[&location], &[]).len(), 1);
+        let late = media.pipeline.load(&kind, &location, true);
+        let new = media
+            .pipeline
+            .pages
+            .get(&key)
+            .ok_or_else(|| anyhow::anyhow!("missing updated pixels"))?;
+        assert_ne!(old, new);
+        assert_eq!(new.bgra8, [255, 0, 0, 255]);
+        std::fs::remove_file(path)?;
+        assert_eq!(media.invalidate_local_dir(&dir).len(), 0);
+        media.mount(kind.clone(), &[&location], drop);
+        media.pipeline.pages.insert(key.clone(), new);
+        media.complete(kind, location.clone(), late);
+        assert!(media.get(&location).is_none());
+        assert!(media.pipeline.pages.get(&key).is_none());
+        assert_eq!(media.schedule(&[&location], &[]).len(), 1);
+        std::fs::remove_dir(dir)?;
         Ok(())
     }
 

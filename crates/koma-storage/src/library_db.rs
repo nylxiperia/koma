@@ -503,7 +503,7 @@ fn image_from_row(row: &Row<'_>) -> rusqlite::Result<FavoriteImage> {
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 
-fn image_extension(bytes: &[u8], hint: Option<&str>) -> &'static str {
+pub(crate) fn image_extension(bytes: &[u8], hint: Option<&str>) -> &'static str {
     if let Some(hint) = hint
         && let Some(ext) = IMAGE_EXTENSIONS
             .iter()

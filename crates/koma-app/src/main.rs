@@ -1,3 +1,4 @@
+mod downloads;
 mod media;
 mod router;
 mod sources;
@@ -56,17 +57,23 @@ fn main() -> Result<()> {
                 quit_on_last_window(shell.clone(), cx);
 
                 if smoke {
-                    // Exercise both the initial empty state and the settings
-                    // controls without changing the user's configuration.
+                    // Exercise the library, downloads and settings without
+                    // changing the user's configuration.
                     let preview = shell.clone();
                     window.on_next_frame(move |window, cx| {
                         preview.update(cx, |shell, cx| {
-                            shell.navigate(router::Route::Settings, window, cx);
+                            shell.navigate(router::Route::Downloads, window, cx);
                         });
                         window.refresh();
-                        window.on_next_frame(move |window, _| {
-                            completed.set(Some(Ok(())));
-                            window.remove_window();
+                        window.on_next_frame(move |window, cx| {
+                            preview.update(cx, |shell, cx| {
+                                shell.navigate(router::Route::Settings, window, cx);
+                            });
+                            window.refresh();
+                            window.on_next_frame(move |window, _| {
+                                completed.set(Some(Ok(())));
+                                window.remove_window();
+                            });
                         });
                     });
                 } else {
@@ -88,7 +95,7 @@ fn main() -> Result<()> {
         .take()
         .ok_or_else(|| anyhow!("Koma closed before startup completed"))??;
     if smoke {
-        println!("SMOKE_OK: koma-app rendered 2 frames");
+        println!("SMOKE_OK: koma-app rendered 3 frames");
     }
     Ok(())
 }

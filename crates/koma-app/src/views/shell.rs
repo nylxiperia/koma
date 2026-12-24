@@ -9,6 +9,7 @@ use super::{
     persistence::Persistence, reader::ReaderView,
 };
 use crate::{
+    downloads::DownloadManager,
     media::MediaWindow,
     router::{NavigationHistory, Route},
     sources::SourceManager,
@@ -25,6 +26,7 @@ pub struct AppShell {
     focus_handle: FocusHandle,
     pub(super) library: Library,
     pub(super) sources: Option<SourceManager>,
+    pub(super) downloads: Option<DownloadManager>,
     pub(super) explore: Explore,
     pub(super) chapter_group: usize,
     pub(super) favorite_comics: Vec<FavoriteComic>,
@@ -56,6 +58,7 @@ impl AppShell {
         let mut shell = Self {
             media: MediaWindow::new(config.decode_cache_mib, None),
             sources: None,
+            downloads: None,
             explore: Explore::default(),
             chapter_group: 0,
             favorite_comics: Vec::new(),
@@ -93,6 +96,9 @@ impl AppShell {
     }
 
     pub fn take_pending_saves(&mut self, cx: &mut Context<Self>) -> [Option<Task<()>>; 3] {
+        if let Some(manager) = &self.downloads {
+            manager.pause_all();
+        }
         self.flush_progress(cx);
         [
             self.pending_save.take(),
@@ -163,11 +169,32 @@ impl AppShell {
     fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_overlays();
         window.focus(&self.focus_handle, cx);
+        self.load_route(cx);
+    }
+
+    fn load_route(&mut self, cx: &mut Context<Self>) {
         self.opening = None;
         self.waiting_for_source = None;
         self.open_error = None;
         self.flush_progress(cx);
         self.reader = None;
+        if let Route::Reader {
+            comic_id,
+            chapter_id,
+        } = self.history.current()
+            && self
+                .detail
+                .as_ref()
+                .is_none_or(|d| &d.summary.id != comic_id)
+            && self
+                .downloads
+                .as_ref()
+                .and_then(|m| m.task(comic_id, chapter_id))
+                .is_some_and(|t| t.status == koma_core::DownloadStatus::Completed)
+        {
+            self.detail = self.downloaded_detail(comic_id);
+            self.chapter_group = 0;
+        }
         match self.history.current() {
             Route::ComicDetail(id) | Route::Reader { comic_id: id, .. }
                 if self.detail.as_ref().is_none_or(|d| &d.summary.id != id) =>
@@ -206,7 +233,11 @@ impl Render for AppShell {
             Route::Library => self.library_view(palette, window, cx).into_any_element(),
             Route::ComicDetail(_) => self.detail_view(palette, window, cx).into_any_element(),
             Route::Reader { .. } => self.reader_view(palette, window, cx).into_any_element(),
-            Route::Settings | Route::Downloads => {
+            Route::Downloads => {
+                self.media.thumbnails(&[], window, cx);
+                self.downloads_view(palette, cx).into_any_element()
+            }
+            Route::Settings => {
                 self.media.thumbnails(&[], window, cx);
                 pages::page(self, palette, window, cx).into_any_element()
             }
@@ -353,5 +384,140 @@ impl Render for AppShell {
             .when(self.context_menu.is_open(), |el| {
                 el.child(self.context_menu.overlay(palette, cx))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use koma_core::{ChapterId, DownloadStatus, DownloadTask, PageLocation, PageRef, SourceId};
+    use koma_storage::{LibraryDb, downloads::DownloadStore};
+
+    #[test]
+    fn partial_download_preserves_progress_and_opens_explicitly_after_source_init_failure()
+    -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("koma-offline-reader-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let paths = AppPaths::under_root(&root);
+        let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
+        std::fs::write(paths.sources_dir(), b"not a directory")?;
+        let files = DownloadStore::open(&paths.downloads_dir())?;
+        let comic_id = ComicId {
+            source_id: SourceId("missing".into()),
+            raw_id: "book".into(),
+        };
+        let chapter_id = ChapterId("ep".into());
+        let mut task = DownloadTask {
+            local_dir: files
+                .chapter_dir(&comic_id, &chapter_id)
+                .to_string_lossy()
+                .into_owned(),
+            comic_id: comic_id.clone(),
+            chapter_id: chapter_id.clone(),
+            comic_title: "Book".into(),
+            chapter_title: "First chapter".into(),
+            total_pages: 1,
+            completed_pages: 0,
+            status: DownloadStatus::Downloading,
+            error: None,
+            updated_at_unix: 1,
+        };
+        let mut manifest = files.prepare(
+            &mut task,
+            &[PageRef {
+                index: 0,
+                location: PageLocation::RemoteUrl {
+                    source_id: comic_id.source_id.clone(),
+                    url: "https://demo/0".into(),
+                },
+                width: None,
+                height: None,
+            }],
+        )?;
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(2, 1).write_to(&mut encoded, image::ImageFormat::Png)?;
+        files.save_page(&task, &mut manifest, 0, encoded.get_ref())?;
+        task.status = DownloadStatus::Completed;
+        task.completed_pages = 1;
+        db.upsert_download_task(&task)?;
+        let saved = ReadingProgress {
+            comic_id: comic_id.clone(),
+            chapter_id: ChapterId("undownloaded".into()),
+            page_index: 8,
+            scroll_fraction: 0.4,
+            updated_at_unix: 1,
+        };
+        db.upsert_reading_progress(&saved)?;
+        let saved_id = comic_id.clone();
+        gpui_platform::headless().run(move |cx| {
+            let store = ConfigStore::new(paths.config_file());
+            let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
+            cx.spawn(async move |cx| {
+                if let Some(startup) = shell.update(cx, |s, _| s.persistence.pending.take()) {
+                    startup.await;
+                }
+                let fallback = shell.update(cx, |s, cx| {
+                    assert!(s.sources.is_none());
+                    assert!(s.downloads.as_ref().is_some_and(|m| m.tasks().len() == 1));
+                    s.explore.restoring.insert(comic_id.source_id.clone());
+                    for target in [
+                        OpenTarget::Page(saved.chapter_id.clone(), 8),
+                        OpenTarget::Browse,
+                    ] {
+                        s.load_detail(comic_id.clone(), target.clone(), cx);
+                        assert!(s.opening.is_none());
+                        assert!(
+                            s.waiting_for_source
+                                .as_ref()
+                                .is_some_and(|(_, t)| *t == target)
+                        );
+                    }
+                    s.explore.restoring.clear();
+                    s.load_detail(comic_id.clone(), OpenTarget::Browse, cx);
+                    s.opening.take()
+                });
+                if let Some(fallback) = fallback {
+                    fallback.await;
+                }
+                let opening = shell.update(cx, |s, cx| {
+                    assert_eq!(s.history.current(), &Route::ComicDetail(comic_id.clone()));
+                    assert!(s.reader.is_none() && s.opening.is_none());
+                    assert_eq!(s.reading_progress.get(&comic_id), Some(&saved));
+                    s.history.navigate(Route::Downloads);
+                    s.load_route(cx);
+                    s.history.navigate(Route::Reader {
+                        comic_id,
+                        chapter_id,
+                    });
+                    s.load_route(cx);
+                    s.opening.take()
+                });
+                if let Some(opening) = opening {
+                    opening.await;
+                }
+                let pending =
+                    shell.update(cx, |s, cx| {
+                        assert!(s.open_error.is_none(), "{:?}", s.open_error);
+                        assert!(s.reader.is_some());
+                        assert!(s.detail.as_ref().is_some_and(
+                            |d| d.summary.title == "Book" && d.chapters[0].is_downloaded
+                        ));
+                        s.take_pending_saves(cx)
+                    });
+                for save in pending.into_iter().flatten() {
+                    save.await;
+                }
+                shell.update(cx, AppShell::close_services).await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert!(
+            db.get_reading_progress(&saved_id)?
+                .is_some_and(|p| p.chapter_id == task.chapter_id)
+        );
+        drop(db);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

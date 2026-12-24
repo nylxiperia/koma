@@ -1,6 +1,7 @@
 use gpui::{Window, div, prelude::*, px, rems};
 use koma_core::{
-    Chapter, ChapterId, ComicDetail, ComicId, ComicSummary, ReadingProgress, SourceId,
+    Chapter, ChapterId, ComicDetail, ComicId, ComicSummary, DownloadStatus, ReadingProgress,
+    SourceId,
 };
 use koma_storage::{load_chapter_pages, load_comic_detail};
 
@@ -40,6 +41,7 @@ fn destination(
     detail: &ComicDetail,
     target: &OpenTarget,
     progress: Option<&ReadingProgress>,
+    partial: bool,
 ) -> (Route, Option<usize>) {
     let id = &detail.summary.id;
     match target {
@@ -53,7 +55,9 @@ fn destination(
             if let Some(saved) = valid_progress(detail, progress) {
                 return (chapter_route(id, &saved.chapter_id), None);
             }
-            if let [only] = detail.chapters.as_slice() {
+            if let [only] = detail.chapters.as_slice()
+                && !(partial && progress.is_some_and(|p| &p.comic_id == id))
+            {
                 return (chapter_route(id, &only.id), None);
             }
         }
@@ -68,6 +72,17 @@ fn explorer_path(path: &str) -> String {
         format!(r"\\{network}")
     } else {
         path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+    }
+}
+
+pub(super) fn reveal_path(raw: &str) {
+    let path = explorer_path(raw);
+    if let Err(error) = std::process::Command::new("explorer.exe")
+        .arg("/select,")
+        .arg(&path)
+        .status()
+    {
+        eprintln!("Could not show {path} in Explorer: {error}");
     }
 }
 
@@ -92,15 +107,9 @@ impl ContextMenu {
 
     pub(super) fn reveal_file(self, raw: String) -> Self {
         self.item("在资源管理器中显示", move |_, _, cx| {
-            let path = explorer_path(&raw);
+            let path = raw.clone();
             cx.background_spawn(async move {
-                if let Err(error) = std::process::Command::new("explorer.exe")
-                    .arg("/select,")
-                    .arg(&path)
-                    .status()
-                {
-                    eprintln!("Could not show {path} in Explorer: {error}");
-                }
+                reveal_path(&path);
             })
             .detach();
         })
@@ -157,10 +166,27 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let sources = self.sources.clone();
+        let fallback = self.downloaded_detail(&comic);
         self.open_error = None;
         cx.notify();
         self.waiting_for_source = None;
-        if self.explore.restoring.contains(&comic.source_id) {
+        let requested = match (&target, self.history.current()) {
+            (OpenTarget::Page(chapter, _), _)
+            | (
+                OpenTarget::History,
+                Route::Reader {
+                    chapter_id: chapter,
+                    ..
+                },
+            ) => Some(chapter),
+            (OpenTarget::Browse, _) => self.reading_progress.get(&comic).map(|p| &p.chapter_id),
+            _ => None,
+        };
+        if self.explore.restoring.contains(&comic.source_id)
+            && fallback.as_ref().is_none_or(|detail| {
+                requested.is_some_and(|id| !detail.chapters.iter().any(|c| &c.id == id))
+            })
+        {
             self.opening = None;
             self.waiting_for_source = Some((comic, target));
             return;
@@ -179,12 +205,19 @@ impl AppShell {
                 .await;
             if let Err(error) = shell.update(cx, |shell, cx| {
                 shell.opening = None;
+                let partial = result.is_err();
+                let result = result.or_else(|error| {
+                    if fallback.is_some() {
+                        eprintln!("Using downloaded chapters after detail failure: {error}");
+                    }
+                    fallback.ok_or(error)
+                });
                 match result {
                     Ok(detail) => {
                         let mut start = None;
                         if target != OpenTarget::History {
                             let progress = shell.reading_progress.get(&detail.summary.id);
-                            let (route, page) = destination(&detail, &target, progress);
+                            let (route, page) = destination(&detail, &target, progress, partial);
                             start = page;
                             shell.dismiss_overlays();
                             shell.history.navigate(route);
@@ -222,16 +255,23 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let sources = self.sources.clone();
+        let downloads = self.downloads.clone();
         self.open_error = None;
         self.opening = Some(cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_spawn(async move {
                     let pages = if comic.source_id.0 == SourceId::LOCAL {
                         load_chapter_pages(&comic, &chapter)?
+                    } else if let Some(pages) = downloads
+                        .as_ref()
+                        .and_then(|manager| manager.offline_chapter_pages(&comic, &chapter))
+                    {
+                        pages
                     } else {
-                        sources
-                            .ok_or_else(|| anyhow::anyhow!("漫画源尚未加载。"))?
-                            .pages(&comic, &chapter)?
+                        let manager = sources.ok_or_else(|| anyhow::anyhow!("漫画源尚未加载。"))?;
+                        manager
+                            .runtime
+                            .block_on(manager.load_chapter_pages(&comic, &chapter))?
                     };
                     Ok::<_, anyhow::Error>((comic, chapter, pages))
                 })
@@ -283,6 +323,22 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if let Some(detail) = &mut self.detail
+            && detail.summary.id.source_id.0 != SourceId::LOCAL
+        {
+            let completed = self
+                .downloads
+                .iter()
+                .flat_map(crate::downloads::DownloadManager::tasks)
+                .filter(|t| {
+                    t.comic_id == detail.summary.id && t.status == DownloadStatus::Completed
+                })
+                .map(|t| &t.chapter_id)
+                .collect::<std::collections::HashSet<_>>();
+            for chapter in &mut detail.chapters {
+                chapter.is_downloaded = completed.contains(&chapter.id);
+            }
+        }
         let detail = self.detail.as_ref();
         let cover = detail.and_then(|d| d.summary.cover.as_ref());
         self.media
@@ -340,7 +396,22 @@ impl AppShell {
                 }
                 menu = menu.favorite_comic(shell, detail.summary.clone());
                 if id.source_id.0 != SourceId::LOCAL {
-                    return menu.item("刷新详情", |shell, _, cx| shell.refresh_detail(cx));
+                    return menu
+                        .item("刷新详情", |shell, _, cx| shell.refresh_detail(cx))
+                        .item("下载全部章节", |shell, _, _| {
+                            if let (Some(manager), Some(detail)) = (&shell.downloads, &shell.detail)
+                            {
+                                let groups = chapter_groups(&detail.chapters);
+                                let selected = groups.get(shell.chapter_group).copied().flatten();
+                                manager.enqueue_chapters(
+                                    &detail.summary,
+                                    detail
+                                        .chapters
+                                        .iter()
+                                        .filter(|c| c.group.as_deref() == selected),
+                                );
+                            }
+                        });
                 }
                 menu = menu
                     .item("返回书架", |shell, window, cx| {
@@ -433,7 +504,7 @@ impl AppShell {
             .py(px(6.))
             .children(chapters.enumerate().map(|(i, chapter)| {
                 let route = chapter_route(&detail.summary.id, &chapter.id);
-                let target = route.clone();
+                let chapter_id = chapter.id.clone();
                 button(
                     ("chapter", i),
                     chapter.title.clone(),
@@ -443,10 +514,35 @@ impl AppShell {
                         shell.navigate(route.clone(), window, cx);
                     }),
                 )
-                .context_menu(cx, move |_, position| {
-                    let route = target.clone();
-                    ContextMenu::new(position).item("阅读此章节", move |shell, window, cx| {
-                        shell.navigate(route.clone(), window, cx);
+                .context_menu(cx, move |shell, position| {
+                    let Some(detail) = &shell.detail else {
+                        return ContextMenu::new(position);
+                    };
+                    let comic = &detail.summary.id;
+                    let route = chapter_route(comic, &chapter_id);
+                    let menu = ContextMenu::new(position).item(
+                        "阅读此话",
+                        move |shell, window, cx| {
+                            shell.navigate(route.clone(), window, cx);
+                        },
+                    );
+                    if comic.source_id.0 == SourceId::LOCAL {
+                        return menu;
+                    }
+                    if let Some(task) = shell
+                        .downloads
+                        .as_ref()
+                        .and_then(|m| m.task(comic, &chapter_id))
+                    {
+                        return menu.download_actions(task, false);
+                    }
+                    let id = chapter_id.clone();
+                    menu.item("下载此话", move |shell, _, _| {
+                        if let (Some(manager), Some(detail)) = (&shell.downloads, &shell.detail)
+                            && let Some(chapter) = detail.chapters.iter().find(|c| c.id == id)
+                        {
+                            manager.enqueue_chapter(&detail.summary, chapter);
+                        }
                     })
                 })
                 .rounded(px(6.))
@@ -476,6 +572,18 @@ impl AppShell {
                                 chapter.page_count.map(|n| format!("{n}p"))
                             },
                         ),
+                )
+                .when(
+                    id.source_id.0 != SourceId::LOCAL && chapter.is_downloaded,
+                    |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_size(rems(TEXT_CONTROL))
+                                .text_color(palette.muted)
+                                .child("已下载"),
+                        )
+                    },
                 )
             }));
         viewport.child(
@@ -599,25 +707,34 @@ mod tests {
         };
         let saved = Some(&progress);
         let contents = (Route::ComicDetail(id.clone()), None);
-        assert_eq!(destination(&detail, &OpenTarget::Browse, None), contents);
-        assert_eq!(destination(&detail, &OpenTarget::Detail, saved), contents);
         assert_eq!(
-            destination(&detail, &OpenTarget::Browse, saved),
+            destination(&detail, &OpenTarget::Browse, None, false),
+            contents
+        );
+        assert_eq!(
+            destination(&detail, &OpenTarget::Detail, saved, false),
+            contents
+        );
+        assert_eq!(
+            destination(&detail, &OpenTarget::Browse, saved, false),
             (chapter_route(&id, &second), None)
         );
         assert_eq!(
-            destination(&detail, &OpenTarget::FirstChapter, saved),
+            destination(&detail, &OpenTarget::FirstChapter, saved, false),
             (first.clone(), Some(0))
         );
         assert_eq!(
-            destination(&detail, &OpenTarget::Page(second.clone(), 8), saved),
+            destination(&detail, &OpenTarget::Page(second.clone(), 8), saved, false),
             (chapter_route(&id, &second), Some(8))
         );
         detail.chapters[1].id = ChapterId("replacement".into());
-        assert_eq!(destination(&detail, &OpenTarget::Browse, saved), contents);
+        assert_eq!(
+            destination(&detail, &OpenTarget::Browse, saved, false),
+            contents
+        );
         detail.chapters.truncate(1);
         assert_eq!(
-            destination(&detail, &OpenTarget::Browse, saved),
+            destination(&detail, &OpenTarget::Browse, saved, false),
             (first, None)
         );
     }

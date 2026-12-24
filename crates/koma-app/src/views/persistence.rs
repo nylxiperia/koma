@@ -4,7 +4,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::sources::SourceManager;
+use crate::{
+    downloads::{DownloadManager, Started},
+    sources::SourceManager,
+};
 use gpui::{Context, Task, prelude::*};
 use koma_core::{
     ComicId, ComicSummary, FavoriteComic, FavoriteImage, FavoriteImageId, ReadingProgress,
@@ -16,6 +19,7 @@ use super::AppShell;
 
 #[derive(Default)]
 pub(super) struct Persistence {
+    download_worker: Option<std::thread::JoinHandle<()>>,
     db: Arc<OnceLock<Result<LibraryDb, String>>>,
     pub(super) pending: Option<Task<()>>,
     debounce: Option<Task<()>>,
@@ -28,6 +32,7 @@ pub(super) struct Persistence {
 }
 
 struct LibrarySnapshot {
+    downloads: anyhow::Result<Started>,
     comics: StorageResult<Vec<FavoriteComic>>,
     sources: anyhow::Result<(SourceManager, Vec<koma_core::InstalledSourceRecord>)>,
     progress: StorageResult<Vec<ReadingProgress>>,
@@ -78,7 +83,7 @@ impl PendingFavorite {
     }
 }
 
-pub(super) fn timestamp() -> i64 {
+pub(crate) fn timestamp() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -123,11 +128,20 @@ impl AppShell {
     // The final Venera handle joins its JS worker. Release it and the SQLite
     // connection on a background thread after the shutdown write barrier.
     pub fn close_services(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        if let Some(manager) = self.downloads.take() {
+            manager.shutdown();
+        }
+        let worker = self.persistence.download_worker.take();
         let db = std::mem::take(&mut self.persistence.db);
         let sources = self.sources.take();
         self.media
             .set_sources(None, self.config.decode_cache_mib, cx);
         cx.background_spawn(async move {
+            if let Some(worker) = worker
+                && worker.join().is_err()
+            {
+                eprintln!("Download worker terminated unexpectedly");
+            }
             drop((sources, db));
         })
     }
@@ -136,6 +150,7 @@ impl AppShell {
         let db_path = paths.library_db();
         let images_dir = paths.favorite_images_dir();
         let sources_dir = paths.sources_dir();
+        let downloads_dir = paths.downloads_dir();
         let slot = self.persistence.db.clone();
         self.persistence.pending = Some(cx.spawn(async move |shell, cx| {
             let result = cx
@@ -144,16 +159,23 @@ impl AppShell {
                         LibraryDb::open(db_path, images_dir).map_err(|error| error.to_string())
                     });
                     db.as_ref()
-                        .map(|db| LibrarySnapshot {
-                            comics: db.list_favorite_comics(),
-                            sources: SourceManager::new(db.clone(), &sources_dir).and_then(
-                                |manager| {
+                        .map(|db| {
+                            let sources =
+                                SourceManager::new(db.clone(), &sources_dir).and_then(|manager| {
                                     let records = manager.installed()?;
                                     Ok((manager, records))
-                                },
-                            ),
-                            progress: db.list_all_reading_progress(),
-                            images: db.list_favorite_images(),
+                                });
+                            LibrarySnapshot {
+                                downloads: DownloadManager::start(
+                                    db.clone(),
+                                    &downloads_dir,
+                                    sources.as_ref().ok().map(|(manager, _)| manager.clone()),
+                                ),
+                                comics: db.list_favorite_comics(),
+                                sources,
+                                progress: db.list_all_reading_progress(),
+                                images: db.list_favorite_images(),
+                            }
                         })
                         .map_err(Clone::clone)
                 })
@@ -173,6 +195,42 @@ impl AppShell {
     }
 
     fn merge_library(&mut self, snapshot: LibrarySnapshot, cx: &mut Context<Self>) {
+        match snapshot.downloads {
+            Ok(Started {
+                manager,
+                mut updates,
+                worker,
+            }) => {
+                self.downloads = Some(manager);
+                self.persistence.download_worker = Some(worker);
+                cx.spawn(async move |shell, cx| {
+                    while let Some(update) = updates.recv().await {
+                        if shell
+                            .update(cx, |shell, cx| {
+                                let Some(manager) = &mut shell.downloads else {
+                                    return;
+                                };
+                                match manager.apply(update) {
+                                    Ok(Some(dir)) => {
+                                        for tile in shell.media.invalidate_local_dir(&dir) {
+                                            cx.drop_image(tile, None);
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => shell.persistence.report(e.to_string()),
+                                }
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(e) => self.persistence.report(format!("下载队列初始化失败。{e}")),
+        }
         match snapshot.sources {
             Ok((manager, records)) => self.restore_sources(manager, records, cx),
             Err(e) => self.persistence.report(format!("漫画源初始化失败。{e}")),

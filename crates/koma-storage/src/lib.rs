@@ -6,6 +6,7 @@
 
 mod archive;
 pub mod config_store;
+pub mod downloads;
 pub mod error;
 pub mod library_db;
 pub mod local_source;

@@ -10,7 +10,6 @@ use koma_core::{AppConfig, FontConfig, ReadingAxis, ThemeMode};
 
 use super::AppShell;
 use crate::{
-    router::Route,
     theme::{TEXT_BODY, TEXT_CONTROL, TEXT_HEADING, ThemePalette},
     ui::{button, icon},
 };
@@ -59,15 +58,10 @@ pub(super) fn page(
     window: &Window,
     cx: &Context<AppShell>,
 ) -> impl IntoElement {
-    let route = shell.history.current();
     // Increase the margin from 24 px at minimum width to 56 px at 936 px.
     let margin = (px(24.) + (window.viewport_size().width - px(680.)) / 8.).clamp(px(24.), px(56.));
     let viewport = div()
-        .id(if route == &Route::Settings {
-            "settings"
-        } else {
-            "plate"
-        })
+        .id("settings")
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
@@ -77,18 +71,14 @@ pub(super) fn page(
         .px(margin)
         .pt(px(36.))
         .pb(px(56.));
-    if route == &Route::Settings {
-        viewport
-            .track_scroll(&shell.settings.scroll)
-            .on_scroll(cx.listener(|shell, _, window, cx| {
-                if shell.settings.picker.is_some() {
-                    shell.settings.dismiss_picker(window, cx);
-                }
-            }))
-            .children(settings(shell, palette, window, cx))
-    } else {
-        viewport
-    }
+    viewport
+        .track_scroll(&shell.settings.scroll)
+        .on_scroll(cx.listener(|shell, _, window, cx| {
+            if shell.settings.picker.is_some() {
+                shell.settings.dismiss_picker(window, cx);
+            }
+        }))
+        .children(settings(shell, palette, window, cx))
 }
 
 pub(super) struct SettingsState {

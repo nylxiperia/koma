@@ -377,7 +377,7 @@ impl ReaderView {
             .map(location)
             .collect::<Vec<_>>();
         let page = self.page_id();
-        let context = (page.comic_id.source_id.0 != koma_core::SourceId::LOCAL)
+        let context = matches!(location(current), PageLocation::RemoteUrl { .. })
             .then_some((page.comic_id, page.chapter_id));
         media.pages(context, &mounted, &prefetch, window, cx);
     }
