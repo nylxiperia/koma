@@ -48,16 +48,6 @@ pub fn sidebar(
         .pt(px(16.))
         .pb(px(4.))
         .gap(px(4.))
-        .when(!collapsed, |rail| {
-            rail.child(
-                div()
-                    .pl(px(12.))
-                    .mb(px(8.))
-                    .text_size(rems(0.72))
-                    .text_color(palette.subtle)
-                    .child("目录"),
-            )
-        })
         .children(
             [
                 Route::Library,

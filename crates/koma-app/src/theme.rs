@@ -11,7 +11,6 @@ pub struct ThemePalette {
     pub rule_strong: Rgba,
     pub ink: Rgba,
     pub muted: Rgba,
-    pub subtle: Rgba,
     pub shadow: Rgba,
 }
 
@@ -27,7 +26,6 @@ impl From<ThemeMode> for ThemePalette {
                 rule_strong: rgb(0x00d4_d4dc),
                 ink: rgb(0x0017_171a),
                 muted: rgb(0x006f_6f78),
-                subtle: rgb(0x009d_9da6),
                 shadow: Rgba { a: 0.08, ..rgb(0) },
             },
             ThemeMode::Dark => Self {
@@ -39,7 +37,6 @@ impl From<ThemeMode> for ThemePalette {
                 rule_strong: rgb(0x002d_2d35),
                 ink: rgb(0x00f2_f2f5),
                 muted: rgb(0x0096_96a0),
-                subtle: rgb(0x0062_626c),
                 shadow: Rgba { a: 0.45, ..rgb(0) },
             },
         }

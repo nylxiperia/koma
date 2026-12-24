@@ -21,11 +21,11 @@ koma-app  (GPUI 0.3 UI, theme, typography, router, reader viewport, input)
 
 ## 2. Rounded Academic Paper (圆角论文风)
 
-Keep the interface monochrome so artwork takes priority. The 36 px running head, contents rail (168 px or 48 px), and page share one sheet of white or matte black paper. Preserve native Windows dragging and caption controls.
+Keep the interface strictly monochrome and free of redundant labels so artwork takes priority. The 36 px titlebar, navigation rail (168 px or 48 px, no header label so icons stay vertically aligned across collapse), and content area share one continuous sheet of white or matte black paper. Preserve native Windows dragging and caption controls.
 
-- **Page layout** — Center a column up to 600 px wide within generous margins. Use numbered headings, whitespace, and Booktabs hairlines between sections. Leave individual rows unruled.
-- **Typography** — Persist the user's base size and UI family. With the default system UI, prefer an installed serif for headings. Set indices, numeric values, and paths in monospace.
-- **Controls** — Use 28 px navigation pills and right-aligned 26 px settings controls. Float the font list above the page without reflow. Dismiss it on outside press or Escape.
+- **Page layout** — Center a column up to 600 px wide within generous margins. Separate sections with quiet typography, whitespace, and Booktabs hairlines; omit redundant page titles, section numbers, and English kickers. Leave individual rows unruled.
+- **Typography** — Persist the user's base size and UI family. With the default system UI, prefer an installed serif for headings and monospace for tabular numeric values.
+- **Controls** — Use 28 px navigation pills and right-aligned 26 px settings controls. Float the font list above the page without reflow, dismissing it on outside press, scroll, or Escape.
 
 - **Reading modes (2×2 orthogonal matrix)**:
   - Horizontal Paged (LTR)

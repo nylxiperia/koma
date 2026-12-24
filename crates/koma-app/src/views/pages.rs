@@ -59,38 +59,20 @@ pub(super) fn page(
         .px(margin)
         .pt(px(36.))
         .pb(px(56.));
-    let header = |kicker: &'static str| {
-        column()
-            .gap(px(6.))
-            .pb(px(18.))
-            .border_b_1()
-            .border_color(palette.rule)
-            .child(
-                mono(&shell.settings)
-                    .text_color(palette.subtle)
-                    .child(kicker),
-            )
-            .child(heading(shell, route.label()))
-    };
-
-    let (kicker, note, art) = match route {
+    let (note, art) = match route {
         Route::Library => (
-            "01 · LIBRARY",
             "添加的漫画会显示在这里。",
             "M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5Q16 3 12 6v14 M16 5v6l1.5-1 1.5 1V4.5",
         ),
         Route::FavoriteImages => (
-            "02 · FIGURES",
             "阅读时收藏的画页会保存在这里。",
             "M12 21C9 18 2 13 2 8a5.5 5.5 0 0 1 10-3 5.5 5.5 0 0 1 10 3c0 5-7 10-10 13z",
         ),
         Route::Explore => (
-            "03 · EXPLORE",
             "图源中的漫画会显示在这里。",
             "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M16 8l-2.5 5.5L8 16l2.5-5.5z",
         ),
         Route::Downloads => (
-            "04 · QUEUE",
             "暂无下载任务。",
             "M12 3v11 M8 10l4 4 4-4 M7 6H5L2 15v5h20v-5l-3-9h-2 M2 15h5l2 2h6l2-2h5",
         ),
@@ -102,17 +84,16 @@ pub(super) fn page(
                         shell.settings.dismiss_picker(window, cx);
                     }
                 }))
-                .child(header("SETTINGS · 配置"))
                 .children(settings(shell, palette, cx));
         }
     };
-    viewport.child(header(kicker)).child(
+    viewport.child(
         column()
             .flex_grow(1.)
             .items_center()
             .justify_center()
             .gap(px(14.))
-            .pb(px(56.))
+            .pb(px(36.))
             .child(
                 div()
                     .flex()
@@ -191,11 +172,11 @@ impl SettingsState {
             } else {
                 window.focus_next(cx);
             }
-            // The header and three sections are direct children of the viewport.
+            // The two settings sections are direct children of the viewport.
             if self.appearance.contains_focused(window, cx) {
-                self.scroll.scroll_to_item(1);
+                self.scroll.scroll_to_item(0);
             } else if self.reading.contains_focused(window, cx) {
-                self.scroll.scroll_to_item(2);
+                self.scroll.scroll_to_item(1);
             }
         }
     }
@@ -211,25 +192,19 @@ fn row(label: &'static str, control: impl IntoElement) -> Div {
         .child(control)
 }
 
-fn settings(shell: &AppShell, palette: ThemePalette, cx: &Context<AppShell>) -> [Div; 3] {
+fn settings(shell: &AppShell, palette: ThemePalette, cx: &Context<AppShell>) -> [Div; 2] {
     let state = &shell.settings;
     let config = &shell.config;
     let mode = config.default_reading_mode;
-    let section = |index: &'static str, title: &'static str| {
+    let section = |first: bool, title: &'static str| {
         column()
-            .when(index != "01", |el| {
-                el.mt(px(18.)).border_t_1().border_color(palette.rule)
+            .when(!first, |el| {
+                el.mt(px(28.))
+                    .pt(px(24.))
+                    .border_t_1()
+                    .border_color(palette.rule)
             })
-            .pt(px(18.))
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(12.))
-                    .mb(px(10.))
-                    .child(mono(state).text_color(palette.subtle).child(index))
-                    .child(heading(shell, title)),
-            )
+            .child(div().mb(px(12.)).child(heading(shell, title)))
     };
 
     let theme = segmented(
@@ -260,7 +235,7 @@ fn settings(shell: &AppShell, palette: ThemePalette, cx: &Context<AppShell>) -> 
     );
 
     [
-        section("01", "外观")
+        section(true, "外观")
             .track_focus(&state.appearance)
             .child(row("主题模式", theme))
             .child(row(
@@ -268,8 +243,11 @@ fn settings(shell: &AppShell, palette: ThemePalette, cx: &Context<AppShell>) -> 
                 font_size(config.font.base_size_px, state, palette, cx),
             ))
             .child(row("界面字体", fonts::trigger(shell, palette, cx))),
-        section("02", "阅读")
+        section(false, "阅读")
             .track_focus(&state.reading)
+            .pb(px(20.))
+            .border_b_1()
+            .border_color(palette.rule)
             .child(row("翻页方向", direction))
             .child(row("页面排布", layout))
             .child(
@@ -280,18 +258,6 @@ fn settings(shell: &AppShell, palette: ThemePalette, cx: &Context<AppShell>) -> 
                     .text_color(palette.muted)
                     .child(format!("当前组合：{}", mode.label())),
             ),
-        section("03", "数据")
-            .pb(px(18.))
-            .border_b_1()
-            .border_color(palette.rule)
-            .child(row(
-                "配置文件",
-                mono(state)
-                    .min_w_0()
-                    .text_right()
-                    .text_color(palette.muted)
-                    .child(shell.store.path().display().to_string()),
-            )),
     ]
 }
 

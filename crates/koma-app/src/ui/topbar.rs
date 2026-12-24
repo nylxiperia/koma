@@ -1,4 +1,4 @@
-use gpui::{Window, WindowControlArea, div, prelude::*, px, rems};
+use gpui::{Window, WindowControlArea, div, prelude::*, px};
 use koma_core::{AppConfig, ThemeMode};
 
 use super::{button, icon};
@@ -54,17 +54,6 @@ pub fn topbar(
         .h(px(36.))
         .pl(px(11.))
         .bg(palette.paper)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(rems(0.76))
-                .text_color(palette.subtle)
-                .child(format!("KOMA  ·  {}", history.current().label())),
-        )
         .child(
             button(
                 "sidebar",
