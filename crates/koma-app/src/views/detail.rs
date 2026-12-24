@@ -9,7 +9,7 @@ use super::{AppShell, pages, reader::ReaderView};
 use crate::{
     router::Route,
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
-    ui::{ContextMenu, ContextMenuExt, button},
+    ui::{ContextMenu, ContextMenuExt, button, primary_button},
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -429,7 +429,7 @@ impl AppShell {
             .gap(px(8.))
             .text_size(rems(TEXT_CONTROL))
             .child(
-                button(
+                primary_button(
                     "read",
                     label,
                     palette,
@@ -442,9 +442,6 @@ impl AppShell {
                 )
                 .h(px(28.))
                 .px(px(14.))
-                .bg(palette.ink)
-                .text_color(palette.paper)
-                .hover(|style| style.bg(palette.muted))
                 .child(label),
             )
             .child(
@@ -747,5 +744,92 @@ mod tests {
             r"\\server\share\book"
         );
         assert_eq!(explorer_path(r"C:\Books"), r"C:\Books");
+    }
+
+    #[test]
+    fn detail_view_renders_populated_comic_without_panicking() -> anyhow::Result<()> {
+        use gpui::{WindowOptions, prelude::*};
+        use koma_core::AppConfig;
+        use koma_storage::{AppPaths, ConfigStore};
+
+        let root = std::env::temp_dir().join(format!("koma-detail-render-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let paths = AppPaths::under_root(&root);
+        paths.ensure_all()?;
+        let id = ComicId {
+            source_id: SourceId("demo".into()),
+            raw_id: "book".into(),
+        };
+        let detail = ComicDetail {
+            summary: ComicSummary {
+                id: id.clone(),
+                title: "Book".into(),
+                subtitle: Some("Author".into()),
+                cover: None,
+                tags: vec!["tag".into()],
+            },
+            description: Some("Summary".into()),
+            authors: vec!["Author".into()],
+            chapters: vec![
+                Chapter {
+                    id: ChapterId("ch1".into()),
+                    title: "Chapter 1".into(),
+                    group: Some("默认".into()),
+                    order: 0,
+                    page_count: Some(12),
+                    is_downloaded: false,
+                },
+                Chapter {
+                    id: ChapterId("ch2".into()),
+                    title: "Extra 1".into(),
+                    group: Some("番外".into()),
+                    order: 1,
+                    page_count: None,
+                    is_downloaded: true,
+                },
+            ],
+        };
+        gpui_platform::headless().run(move |cx| {
+            let store = ConfigStore::new(paths.config_file());
+            let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
+                let shell = cx.new(|cx| {
+                    let mut shell = AppShell::new(AppConfig::default(), store, &paths, cx);
+                    shell.history.navigate(Route::ComicDetail(id));
+                    shell.detail = Some(detail);
+                    shell
+                });
+                let preview = shell.clone();
+                let handle = window.window_handle();
+                cx.spawn(async move |cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        preview.update(cx, |shell, cx| {
+                            let _ = shell.detail_view(
+                                ThemePalette::from(shell.config.theme),
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+                    let pending = preview.update(cx, AppShell::take_pending_saves);
+                    for task in pending.into_iter().flatten() {
+                        task.await;
+                    }
+                    let cleanup = preview.update(cx, AppShell::close_services);
+                    cleanup.await;
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+                shell
+            });
+            cx.spawn(async move |cx| {
+                if let Err(error) = opening.await {
+                    eprintln!("Opening headless detail window: {error}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+        });
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
     }
 }

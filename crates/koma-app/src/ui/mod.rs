@@ -40,6 +40,30 @@ pub fn button(
     enabled: bool,
     action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    styled_button(id, label, palette, palette.hover, enabled, action)
+}
+
+/// Filled monochrome primary action button with a single hover style.
+pub fn primary_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    palette: ThemePalette,
+    enabled: bool,
+    action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    styled_button(id, label, palette, palette.muted, enabled, action)
+        .bg(palette.ink)
+        .text_color(palette.paper)
+}
+
+fn styled_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    palette: ThemePalette,
+    hover_bg: Rgba,
+    enabled: bool,
+    action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     div()
         .id(id)
         .role(Role::Button)
@@ -52,7 +76,7 @@ pub fn button(
             el.focusable()
                 .tab_stop(true)
                 .cursor_pointer()
-                .hover(|s| s.bg(palette.hover))
+                .hover(move |s| s.bg(hover_bg))
                 .focus_visible(|s| {
                     s.shadow(vec![
                         BoxShadow::new(px(0.), px(0.), palette.muted.into())
