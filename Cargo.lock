@@ -2404,7 +2404,6 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "koma-core",
- "koma-imaging",
  "koma-storage",
 ]
 

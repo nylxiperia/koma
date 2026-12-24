@@ -12,5 +12,4 @@ anyhow.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 koma-core.workspace = true
-koma-imaging.workspace = true
 koma-storage.workspace = true

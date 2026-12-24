@@ -1,8 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use koma_core::AppConfig;
 
 use crate::error::{StorageError, StorageResult};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Atomic JSON persistence for [`AppConfig`].
 #[derive(Debug, Clone)]
@@ -59,24 +62,34 @@ impl ConfigStore {
                 source,
             })?;
 
-        let tmp_path = self.path.with_extension("json.tmp");
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let tmp_path = self.path.with_file_name(format!("{file_name}.{pid}.{seq}.tmp"));
         std::fs::write(&tmp_path, payload.as_bytes()).map_err(|source| StorageError::Io {
             path: tmp_path.clone(),
             source,
         })?;
 
-        // On Windows, `rename` fails if the destination exists; remove prior file only after
-        // the temporary file is safely written to disk.
-        if self.path.exists() {
-            std::fs::remove_file(&self.path).map_err(|source| StorageError::Io {
+        // Replace target after the unique temp file is completely written.
+        // If rename fails on Windows because target already exists, remove and retry once.
+        let rename_res = std::fs::rename(&tmp_path, &self.path).or_else(|_| {
+            if self.path.exists() {
+                std::fs::remove_file(&self.path)?;
+            }
+            std::fs::rename(&tmp_path, &self.path)
+        });
+        if let Err(source) = rename_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(StorageError::Io {
                 path: self.path.clone(),
                 source,
-            })?;
+            });
         }
-        std::fs::rename(&tmp_path, &self.path).map_err(|source| StorageError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
 
         Ok(())
     }

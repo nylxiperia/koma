@@ -8,7 +8,7 @@ check: shim
     cargo check --workspace --all-targets --message-format=short
 
 test:
-    cargo nextest run -p koma-core -p koma-storage -p koma-imaging
+    cargo nextest run --workspace
 
 clippy: shim
     cargo clippy --workspace --all-targets -- -D warnings

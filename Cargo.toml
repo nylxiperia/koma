@@ -24,7 +24,6 @@ gpui_platform = "0.3.0"
 
 koma-core = { path = "crates/koma-core" }
 koma-storage = { path = "crates/koma-storage" }
-koma-imaging = { path = "crates/koma-imaging" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
