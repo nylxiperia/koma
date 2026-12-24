@@ -13,3 +13,7 @@ gpui.workspace = true
 gpui_platform.workspace = true
 koma-core.workspace = true
 koma-storage.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging"] }

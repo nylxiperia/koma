@@ -3,32 +3,44 @@ use koma_core::ThemeMode;
 
 #[derive(Clone, Copy)]
 pub struct ThemePalette {
+    pub chrome: Rgba,
     pub canvas: Rgba,
-    pub sidebar: Rgba,
+    pub canvas_edge: Rgba,
+    pub surface_subtle: Rgba,
+    pub surface_elevated: Rgba,
+    pub hover: Rgba,
     pub border: Rgba,
     pub ink: Rgba,
     pub muted: Rgba,
-    pub active: Rgba,
+    pub subtle: Rgba,
 }
 
 impl From<ThemeMode> for ThemePalette {
     fn from(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Light => Self {
+                chrome: rgb(0x00f3_f3f5),
                 canvas: rgb(0x00ff_ffff),
-                sidebar: rgb(0x00f7_f7f8),
-                border: rgb(0x00e6_e6e8),
-                ink: rgb(0x0014_1416),
-                muted: rgb(0x006e_6e73),
-                active: rgb(0x00ec_ecef),
+                canvas_edge: rgb(0x00e9_e9ec),
+                surface_subtle: rgb(0x00f2_f2f5),
+                surface_elevated: rgb(0x00ff_ffff),
+                hover: rgb(0x00e8_e8ec),
+                border: rgb(0x00e5_e5e9),
+                ink: rgb(0x0018_181b),
+                muted: rgb(0x0071_717a),
+                subtle: rgb(0x009a_9aa2),
             },
             ThemeMode::Dark => Self {
-                canvas: rgb(0x000b_0b0c),
-                sidebar: rgb(0x0013_1315),
-                border: rgb(0x0024_2428),
-                ink: rgb(0x00f5_f5f7),
-                muted: rgb(0x0098_989f),
-                active: rgb(0x0022_2226),
+                chrome: rgb(0x000a_0a0c),
+                canvas: rgb(0x0013_1316),
+                canvas_edge: rgb(0x001f_1f24),
+                surface_subtle: rgb(0x001c_1c20),
+                surface_elevated: rgb(0x0027_272c),
+                hover: rgb(0x001f_1f24),
+                border: rgb(0x0023_2329),
+                ink: rgb(0x00f4_f4f6),
+                muted: rgb(0x009c_9ca6),
+                subtle: rgb(0x0068_6872),
             },
         }
     }

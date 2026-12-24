@@ -6,7 +6,10 @@ mod views;
 use std::{cell::Cell, rc::Rc};
 
 use anyhow::{Result, anyhow};
-use gpui::{App, Bounds, Entity, QuitMode, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, Entity, QuitMode, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
+    prelude::*, px, size,
+};
 use koma_storage::{AppPaths, ConfigStore};
 use views::AppShell;
 
@@ -24,11 +27,16 @@ fn main() -> Result<()> {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(680.), px(480.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Koma".into()),
+                    appears_transparent: true,
+                    ..TitlebarOptions::default()
+                }),
+                window_decorations: Some(WindowDecorations::Client),
                 ..WindowOptions::default()
             };
             let completed = outcome.clone();
             let opening = cx.open_window(options, move |window, cx| {
-                window.set_window_title("Koma");
                 let shell = cx.new(|cx| {
                     let shell = AppShell::new(config, store, cx);
                     window.focus(&shell.focus_handle(), cx);
@@ -37,9 +45,14 @@ fn main() -> Result<()> {
                 quit_on_last_window(shell.clone(), cx);
 
                 if smoke {
-                    // GPUI draws once during open. Request a second draw and
-                    // close on the following frame boundary, after presentation.
-                    window.on_next_frame(move |window, _| {
+                    // Exercise both the initial empty state and the settings
+                    // controls without changing the user's configuration.
+                    let preview = shell.clone();
+                    window.on_next_frame(move |window, cx| {
+                        preview.update(cx, |shell, cx| {
+                            shell.history.navigate(router::Route::Settings);
+                            cx.notify();
+                        });
                         window.refresh();
                         window.on_next_frame(move |window, _| {
                             completed.set(Some(Ok(())));

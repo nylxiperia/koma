@@ -21,7 +21,14 @@ koma-app  (GPUI 0.3 UI, theme, typography, router, reader viewport, input)
 
 ## 2. Design Philosophy
 
-- **Visual baseline**: Minimalist pure light / pure dark monochrome UI inspired by Sonora's clean structural hierarchy (quiet sidebar, crisp content canvas, generous breathing room). No forced accent tinting, floating pills, or decorative animations in the core baseline; visual polish layers cleanly onto `koma-app::ui::theme` later without touching business logic.
+Keep the Sonora-inspired shell strictly monochrome in pure light and pure dark. Avoid colored accents, floating bottom pills, and decorative animations.
+
+1. **Integrated titlebar** — The 44 px client titlebar shares one uninterrupted surface with the sidebar and preserves native Windows dragging, resizing, and caption controls.
+2. **Inset canvas** — Separate content through tonal depth, a 14 px top-left radius, and a fine top and left edge. Keep the rest of the frame free of dividers.
+3. **Desktop density** — Use a 204 px sidebar (56 px collapsed), 34 px navigation rows, and small, light-stroke icons.
+4. **Pill controls** — Keep segmented choices, steppers, and selectors inline. Use subtle tracks and elevated selections.
+5. **Editorial settings** — Align group labels, setting names, and right-aligned controls in three columns. Separate sections with headings and whitespace and leave rows unruled.
+
 - **Typography**: User-configurable UI font family and base font size persisted in app config; defaults to system sans-serif.
 - **Reading modes (2×2 orthogonal matrix)**:
   - Horizontal Paged (LTR)

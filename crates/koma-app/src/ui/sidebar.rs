@@ -1,4 +1,4 @@
-use gpui::{FontWeight, div, prelude::*, px, rems};
+use gpui::{FontWeight, div, prelude::*, px};
 
 use super::{button, icon};
 use crate::{router::Route, theme::ThemePalette, views::AppShell};
@@ -17,21 +17,21 @@ pub fn sidebar(
             route.label(),
             palette,
             true,
-            cx,
-            move |shell, cx| {
+            cx.listener(move |shell, _, _, cx| {
                 shell.history.navigate(route);
                 cx.notify();
-            },
+            }),
         )
         .aria_selected(selected)
-        .h(px(42.))
-        .gap(px(12.))
+        .h(px(34.))
+        .gap(px(10.))
+        .text_color(color)
         .when(collapsed, Styled::justify_center)
-        .when(!collapsed, |el| el.px(px(13.)))
+        .when(!collapsed, |el| el.px(px(12.)))
         .when(selected, |el| {
-            el.bg(palette.active).font_weight(FontWeight::SEMIBOLD)
+            el.bg(palette.hover).font_weight(FontWeight::MEDIUM)
         })
-        .child(icon(route_icon(route), color, 19.))
+        .child(icon(route_icon(route), color, 15.5))
         .when(!collapsed, |el| el.child(route.label()))
     };
 
@@ -39,43 +39,21 @@ pub fn sidebar(
         .flex()
         .flex_col()
         .flex_none()
-        .w(px(if collapsed { 66. } else { 218. }))
+        .w(px(if collapsed { 56. } else { 204. }))
         .h_full()
-        .px(px(11.))
+        .pt(px(8.))
+        .px(px(if collapsed { 11. } else { 8. }))
         .pb(px(14.))
-        .border_r_1()
-        .border_color(palette.border)
-        .bg(palette.sidebar)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .flex_none()
-                .h(px(64.))
-                .gap(px(10.))
-                .when(collapsed, Styled::justify_center)
-                .when(!collapsed, |el| el.px(px(12.)))
-                .child(icon(
-                    "M3 3h18v18H3z M3 14h10 M13 3v18 M13 10h8",
-                    palette.ink,
-                    21.,
-                ))
-                .when(!collapsed, |el| {
-                    el.text_size(rems(1.25))
-                        .font_weight(FontWeight::BOLD)
-                        .child("Koma")
-                }),
-        )
-        .child(
-            div().flex().flex_col().gap(px(3.)).mt(px(10.)).children(
-                [
-                    Route::Library,
-                    Route::FavoriteImages,
-                    Route::Explore,
-                    Route::Downloads,
-                ]
-                .map(item),
-            ),
+        .bg(palette.chrome)
+        .gap(px(3.))
+        .children(
+            [
+                Route::Library,
+                Route::FavoriteImages,
+                Route::Explore,
+                Route::Downloads,
+            ]
+            .map(item),
         )
         .child(div().flex_1())
         .child(item(Route::Settings))

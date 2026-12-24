@@ -1,16 +1,21 @@
-use gpui::{FocusHandle, Task, Window, div, prelude::*, px};
+use gpui::{FocusHandle, KeyDownEvent, Task, Window, div, prelude::*, px};
 use koma_core::AppConfig;
 use koma_storage::ConfigStore;
 
 use super::pages;
-use crate::{router::NavigationHistory, theme::ThemePalette, ui};
+use crate::{
+    router::{NavigationHistory, Route},
+    theme::ThemePalette,
+    ui,
+};
 
 pub struct AppShell {
-    config: AppConfig,
-    store: ConfigStore,
+    pub(super) config: AppConfig,
+    pub(super) store: ConfigStore,
     pub history: NavigationHistory,
     focus_handle: FocusHandle,
-    installed_fonts: Vec<String>,
+    pub(super) installed_fonts: Vec<String>,
+    pub(super) settings: pages::SettingsState,
     pending_save: Option<Task<()>>,
     save_error: Option<String>,
 }
@@ -26,6 +31,7 @@ impl AppShell {
             history: NavigationHistory::default(),
             focus_handle: cx.focus_handle(),
             installed_fonts,
+            settings: pages::SettingsState::new(cx),
             pending_save: None,
             save_error: None,
         }
@@ -74,6 +80,10 @@ impl AppShell {
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::from(self.config.theme);
+        let current = self.history.current();
+        if current != Route::Settings {
+            self.settings.close_picker();
+        }
         let font = &self.config.font;
         window.set_rem_size(px(font.base_size_px));
 
@@ -82,8 +92,13 @@ impl Render for AppShell {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .h_full()
-            .child(ui::topbar(&self.history, &self.config, palette, cx))
+            .min_h_0()
+            .overflow_hidden()
+            .bg(palette.canvas)
+            .rounded_tl(px(14.))
+            .border_t_1()
+            .border_l_1()
+            .border_color(palette.canvas_edge)
             .when_some(self.save_error.clone(), |el, message| {
                 el.child(
                     div()
@@ -93,44 +108,47 @@ impl Render for AppShell {
                         .overflow_y_scroll()
                         .px(px(28.))
                         .py(px(10.))
-                        .bg(palette.sidebar)
-                        .border_b_1()
-                        .border_color(palette.border)
+                        .bg(palette.surface_subtle)
+                        .rounded_tl(px(13.))
                         .child(message),
                 )
             })
-            .child(pages::page(
-                self.history.current(),
-                &self.config,
-                &self.installed_fonts,
-                self.store.path(),
-                palette,
-                cx,
-            ));
+            .child(pages::page(self, palette, cx));
 
         div()
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
-            .bg(palette.canvas)
+            .flex_col()
+            .bg(palette.chrome)
             .text_color(palette.ink)
             .text_size(px(font.base_size_px))
             .when_some(font.ui_family.clone(), Styled::font_family)
-            .on_key_down(|event, window, cx| {
+            .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "tab" {
                     if event.keystroke.modifiers.shift {
                         window.focus_prev(cx);
                     } else {
                         window.focus_next(cx);
                     }
+                    if shell.history.current() == Route::Settings {
+                        shell.settings.reveal_focus(window, cx);
+                    }
                 }
-            })
-            .child(ui::sidebar(
-                self.history.current(),
-                self.config.sidebar_collapsed,
-                palette,
-                cx,
-            ))
-            .child(main)
+            }))
+            .child(ui::topbar(&self.history, &self.config, palette, window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(ui::sidebar(
+                        current,
+                        self.config.sidebar_collapsed,
+                        palette,
+                        cx,
+                    ))
+                    .child(main),
+            )
     }
 }

@@ -1,4 +1,4 @@
-use gpui::{FontWeight, div, prelude::*, px, rems};
+use gpui::{Window, WindowControlArea, div, prelude::*, px};
 use koma_core::{AppConfig, ThemeMode};
 
 use super::{button, icon};
@@ -8,6 +8,7 @@ pub fn topbar(
     history: &NavigationHistory,
     config: &AppConfig,
     palette: ThemePalette,
+    window: &Window,
     cx: &Context<AppShell>,
 ) -> impl IntoElement {
     let sidebar_label = if config.sidebar_collapsed {
@@ -25,26 +26,51 @@ pub fn topbar(
             "M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0 M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
         ),
     };
+    let (zoom_label, zoom_icon) = if window.is_maximized() {
+        ("还原", "M5 8h11v11H5z M8 8V5h11v11h-3")
+    } else {
+        ("最大化", "M5 5h14v14H5z")
+    };
+    let caption =
+        |id: &'static str, label: &'static str, path: &str, area, action: fn(&mut Window)| {
+            button(id, label, palette, true, move |_, window, cx| {
+                // Windows also processes unconsumed caption releases after
+                // GPUI dispatch. A handled click must only toggle zoom once.
+                cx.stop_propagation();
+                action(window);
+            })
+            .window_control_area(area)
+            .rounded(px(0.))
+            .w(px(46.))
+            .h_full()
+            .justify_center()
+            .child(icon(path, palette.ink, 16.))
+        };
+
     div()
         .flex()
         .flex_none()
         .items_center()
-        .h(px(64.))
-        .px(px(20.))
-        .gap(px(2.))
-        .border_b_1()
-        .border_color(palette.border)
+        .h(px(44.))
+        .pl(px(13.))
+        .bg(palette.chrome)
         .child(
-            button("sidebar", sidebar_label, palette, true, cx, |shell, cx| {
-                shell.change_config(cx, |c| c.sidebar_collapsed = !c.sidebar_collapsed);
-            })
-            .size(px(34.))
+            button(
+                "sidebar",
+                sidebar_label,
+                palette,
+                true,
+                cx.listener(|shell, _, _, cx| {
+                    shell.change_config(cx, |c| c.sidebar_collapsed = !c.sidebar_collapsed);
+                }),
+            )
+            .size(px(30.))
             .justify_center()
-            .mr(px(8.))
+            .mr(px(6.))
             .child(icon(
                 "M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1z M9 4v16",
                 palette.muted,
-                19.,
+                16.,
             )),
         )
         .child(
@@ -53,15 +79,14 @@ pub fn topbar(
                 "后退",
                 palette,
                 history.can_go_back(),
-                cx,
-                |shell, cx| {
+                cx.listener(|shell, _, _, cx| {
                     shell.history.back();
                     cx.notify();
-                },
+                }),
             )
-            .size(px(34.))
+            .size(px(30.))
             .justify_center()
-            .child(icon("M15 5l-7 7 7 7", palette.ink, 18.)),
+            .child(icon("M15 5l-7 7 7 7", palette.muted, 16.)),
         )
         .child(
             button(
@@ -69,30 +94,86 @@ pub fn topbar(
                 "前进",
                 palette,
                 history.can_go_forward(),
-                cx,
-                |shell, cx| {
+                cx.listener(|shell, _, _, cx| {
                     shell.history.forward();
                     cx.notify();
-                },
+                }),
             )
-            .size(px(34.))
+            .size(px(30.))
             .justify_center()
-            .child(icon("M9 5l7 7-7 7", palette.ink, 18.)),
+            .child(icon("M9 5l7 7-7 7", palette.muted, 16.)),
         )
         .child(
             div()
-                .ml(px(12.))
                 .flex_1()
-                .text_size(rems(1.15))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(history.current().label()),
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
         )
         .child(
-            button("theme", theme_label, palette, true, cx, |shell, cx| {
-                shell.change_config(cx, |c| c.theme = c.theme.toggled());
-            })
-            .size(px(34.))
+            button(
+                "theme",
+                theme_label,
+                palette,
+                true,
+                cx.listener(|shell, _, _, cx| {
+                    shell.change_config(cx, |c| c.theme = c.theme.toggled());
+                }),
+            )
+            .size(px(30.))
             .justify_center()
-            .child(icon(theme_icon, palette.ink, 19.)),
+            .mr(px(12.))
+            .child(icon(theme_icon, palette.muted, 16.)),
         )
+        .child(caption(
+            "minimize",
+            "最小化",
+            "M5 12h14",
+            WindowControlArea::Min,
+            |window| window.minimize_window(),
+        ))
+        .child(caption(
+            "zoom",
+            zoom_label,
+            zoom_icon,
+            WindowControlArea::Max,
+            toggle_zoom,
+        ))
+        .child(caption(
+            "close",
+            "关闭",
+            "M5 5l14 14M19 5L5 19",
+            WindowControlArea::Close,
+            Window::remove_window,
+        ))
+}
+
+fn toggle_zoom(window: &mut Window) {
+    // GPUI 0.3's Windows zoom() only issues SW_MAXIMIZE.
+    #[cfg(windows)]
+    if window.is_maximized() {
+        if let Err(error) = restore_window(window) {
+            eprintln!("Could not restore window: {error}");
+        }
+        return;
+    }
+    window.zoom_window();
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn restore_window(window: &Window) -> anyhow::Result<()> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync},
+    };
+
+    let handle =
+        HasWindowHandle::window_handle(window).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        anyhow::bail!("Expected a Win32 window");
+    };
+    // SAFETY: The borrowed GPUI window owns this live HWND for the call.
+    unsafe { ShowWindowAsync(HWND(handle.hwnd.get() as *mut _), SW_RESTORE).ok()? };
+    Ok(())
 }

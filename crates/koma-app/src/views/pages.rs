@@ -1,7 +1,10 @@
-use std::path::Path;
+mod fonts;
 
-use gpui::{AnyElement, Div, FontWeight, div, prelude::*, px, rems};
-use koma_core::{AppConfig, FontConfig, ReadingMode, ThemeMode};
+use gpui::{
+    AnyElement, App, Div, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle, Window, div,
+    prelude::*, px, rems,
+};
+use koma_core::{AppConfig, FontConfig, ReadingAxis, ThemeMode};
 
 use super::AppShell;
 use crate::{
@@ -10,26 +13,8 @@ use crate::{
     ui::{button, icon},
 };
 
-const PREFERRED_FAMILIES: [&str; 8] = [
-    "LXGW Neo XiHei Plus",
-    "LXGW Neo ZhiSong Plus",
-    "Sarasa Gothic SC",
-    "Noto Sans SC",
-    "Noto Serif SC",
-    "MiSans VF",
-    "Microsoft YaHei UI",
-    "Segoe UI",
-];
-
-pub(super) fn page(
-    route: Route,
-    config: &AppConfig,
-    installed_fonts: &[String],
-    path: &Path,
-    palette: ThemePalette,
-    cx: &Context<AppShell>,
-) -> AnyElement {
-    let (title, detail, art) = match route {
+pub(super) fn page(shell: &AppShell, palette: ThemePalette, cx: &Context<AppShell>) -> AnyElement {
+    let (title, detail, art) = match shell.history.current() {
         Route::Library => (
             "书架还是空的",
             "添加的漫画会显示在这里。",
@@ -50,9 +35,7 @@ pub(super) fn page(
             "下载进度会显示在这里。",
             "M12 3v11 M8 10l4 4 4-4 M7 6H5L2 15v5h20v-5l-3-9h-2 M2 15h5l2 2h6l2-2h5",
         ),
-        Route::Settings => {
-            return settings(config, installed_fonts, path, palette, cx).into_any_element();
-        }
+        Route::Settings => return settings(shell, palette, cx).into_any_element(),
     };
     div()
         .flex_1()
@@ -60,11 +43,11 @@ pub(super) fn page(
         .flex_col()
         .items_center()
         .justify_center()
-        .pb(px(64.))
-        .child(icon(art, palette.muted, 36.))
+        .pb(px(44.))
+        .child(icon(art, palette.subtle, 32.))
         .child(
             div()
-                .mt(px(18.))
+                .mt(px(14.))
                 .text_size(rems(1.25))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
@@ -73,189 +56,259 @@ pub(super) fn page(
         .into_any_element()
 }
 
-fn settings(
-    config: &AppConfig,
-    installed_fonts: &[String],
-    path: &Path,
-    palette: ThemePalette,
-    cx: &Context<AppShell>,
-) -> impl IntoElement {
-    let themes = [ThemeMode::Light, ThemeMode::Dark].map(|theme| {
-        choice(
-            theme.label(),
-            theme == config.theme,
-            palette,
-            cx,
-            move |c| c.theme = theme,
-        )
-    });
-    let modes = ReadingMode::ALL.map(|mode| {
-        choice(
-            mode.label(),
-            mode == config.default_reading_mode,
-            palette,
-            cx,
-            move |c| {
-                c.default_reading_mode = mode;
-            },
-        )
-    });
+pub(super) struct SettingsState {
+    scroll: ScrollHandle,
+    appearance: FocusHandle,
+    font_trigger: FocusHandle,
+    picker: Option<fonts::FontPicker>,
+    reading: FocusHandle,
+}
 
-    let row = |label: &'static str, controls: Div| {
+impl SettingsState {
+    pub fn new(cx: &App) -> Self {
+        Self {
+            scroll: ScrollHandle::new(),
+            appearance: cx.focus_handle(),
+            font_trigger: cx.focus_handle().tab_stop(true),
+            picker: None,
+            reading: cx.focus_handle(),
+        }
+    }
+
+    pub fn close_picker(&mut self) {
+        self.picker = None;
+    }
+
+    // These are direct children of the scroll viewport. Only follow focus
+    // on keyboard navigation so manual scrolling can move away from it.
+    pub fn reveal_focus(&self, window: &Window, cx: &App) {
+        if self.appearance.contains_focused(window, cx) {
+            self.scroll.scroll_to_item(0);
+        } else if self.font_trigger.is_focused(window)
+            || self
+                .picker
+                .as_ref()
+                .is_some_and(|picker| picker.reveal_focus(window))
+        {
+            self.scroll.scroll_to_item(1);
+        } else if self.reading.contains_focused(window, cx) {
+            self.scroll.scroll_to_item(2);
+        }
+    }
+}
+
+fn settings(shell: &AppShell, palette: ThemePalette, cx: &Context<AppShell>) -> impl IntoElement {
+    let state = &shell.settings;
+    let config = &shell.config;
+    let mode = config.default_reading_mode;
+
+    let theme = segmented(
+        [ThemeMode::Light, ThemeMode::Dark].map(|theme| (theme.label(), theme)),
+        config.theme,
+        palette,
+        cx,
+        |config, theme| config.theme = theme,
+    );
+    let direction = segmented(
+        [
+            ("横向", ReadingAxis::Horizontal),
+            ("纵向", ReadingAxis::Vertical),
+        ],
+        mode.axis(),
+        palette,
+        cx,
+        |config, axis| config.default_reading_mode = config.default_reading_mode.with_axis(axis),
+    );
+    let layout = segmented(
+        [("分页", false), ("连续", true)],
+        mode.is_continuous(),
+        palette,
+        cx,
+        |config, continuous| {
+            config.default_reading_mode = config.default_reading_mode.with_continuous(continuous);
+        },
+    );
+
+    let column = || div().flex().flex_col().flex_none().w_full().max_w(px(680.));
+    let heading = |title: &'static str| {
+        div()
+            .text_size(rems(1.55))
+            .font_weight(FontWeight::SEMIBOLD)
+            .mb(px(12.))
+            .child(title)
+    };
+    let row = |group: &'static str, label: &'static str, control: AnyElement| {
         div()
             .flex()
-            .items_start()
-            .gap(px(16.))
-            .py(px(18.))
-            .border_b_1()
-            .border_color(palette.border)
+            .items_center()
+            .min_h(px(50.))
             .child(
                 div()
-                    .w(rems(7.))
                     .flex_none()
-                    .py(px(6.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(label),
+                    .w(px(110.))
+                    .text_size(rems(0.85))
+                    .text_color(palette.subtle)
+                    .child(group),
             )
-            .child(controls.flex_1().min_w_0())
+            .child(div().flex_1().min_w(rems(4.)).mr(px(12.)).child(label))
+            .child(control)
     };
-    let options = || div().flex().flex_wrap().gap(px(6.));
+
     div()
         .id("settings")
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .track_scroll(&state.scroll)
         .flex()
         .flex_col()
         .items_center()
-        .px(px(32.))
-        .py(px(18.))
+        .px(px(28.))
+        .pt(px(32.))
+        .pb(px(40.))
         .child(
-            div()
-                .flex_none()
-                .w_full()
-                .max_w(px(720.))
-                .child(row("主题", options().children(themes)))
-                .child(row("默认阅读模式", options().children(modes)))
+            column()
+                .track_focus(&state.appearance)
+                .child(heading("外观"))
+                .child(row("显示", "主题模式", theme.into_any_element()))
                 .child(row(
+                    "排版",
                     "界面字号",
-                    font_size(config.font.base_size_px, palette, cx),
-                ))
+                    font_size(config.font.base_size_px, palette, cx).into_any_element(),
+                )),
+        )
+        .child(
+            column()
+                .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && shell.settings.picker.is_some() {
+                        shell.settings.close_picker();
+                        window.focus(&shell.settings.font_trigger, cx);
+                        cx.notify();
+                    }
+                }))
                 .child(row(
+                    "",
                     "界面字体",
-                    font_list(
-                        config.font.ui_family.as_deref(),
-                        installed_fonts,
-                        palette,
-                        cx,
-                    ),
+                    fonts::trigger(shell, palette, cx).into_any_element(),
                 ))
+                .when_some(state.picker.as_ref(), |el, picker| {
+                    el.child(picker.panel(palette, cx))
+                }),
+        )
+        .child(
+            column()
+                .track_focus(&state.reading)
+                .mt(px(32.))
+                .child(heading("阅读"))
+                .child(row("翻页", "翻页方向", direction.into_any_element()))
+                .child(row("", "页面排布", layout.into_any_element()))
                 .child(
                     div()
-                        .mt(px(24.))
+                        .mt(px(4.))
+                        .text_right()
+                        .text_size(rems(0.85))
                         .text_color(palette.muted)
-                        .child("配置文件"),
-                )
-                .child(
-                    div()
-                        .mt(px(6.))
-                        .pb(px(24.))
-                        .child(path.display().to_string()),
+                        .child(format!("当前：{}", mode.label())),
                 ),
+        )
+        .child(
+            column().mt(px(32.)).child(heading("数据")).child(row(
+                "文件",
+                "配置文件",
+                div()
+                    .min_w_0()
+                    .text_right()
+                    .text_size(rems(0.85))
+                    .text_color(palette.muted)
+                    .child(shell.store.path().display().to_string())
+                    .into_any_element(),
+            )),
         )
 }
 
-fn choice(
-    label: &'static str,
-    selected: bool,
+fn track(palette: ThemePalette) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded_full()
+        .bg(palette.surface_subtle)
+        .text_size(rems(0.93))
+        .p(px(3.))
+}
+
+fn segmented<T: Copy + Eq + 'static>(
+    options: [(&'static str, T); 2],
+    current: T,
     palette: ThemePalette,
     cx: &Context<AppShell>,
-    change: impl Fn(&mut AppConfig) + 'static,
-) -> impl IntoElement {
-    button(label, label, palette, true, cx, move |shell, cx| {
-        shell.change_config(cx, &change);
-    })
-    .aria_selected(selected)
-    .px(px(13.))
-    .py(px(5.))
-    .border_1()
-    .border_color(palette.border)
-    .when(selected, |el| {
-        el.bg(palette.active).border_color(palette.muted)
-    })
-    .child(label)
+    set: fn(&mut AppConfig, T),
+) -> Div {
+    track(palette).children(options.map(|(label, value)| {
+        let selected = value == current;
+        button(
+            label,
+            label,
+            palette,
+            true,
+            cx.listener(move |shell, _, _, cx| {
+                if !selected {
+                    shell.change_config(cx, |config| set(config, value));
+                }
+            }),
+        )
+        .aria_selected(selected)
+        .min_w(px(58.))
+        .min_h(px(28.))
+        .px(px(12.))
+        .justify_center()
+        .text_color(palette.muted)
+        .when(selected, |el| {
+            el.bg(palette.surface_elevated)
+                .border_1()
+                .border_color(palette.border)
+                .text_color(palette.ink)
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .child(label)
+    }))
 }
 
 fn font_size(size: f32, palette: ThemePalette, cx: &Context<AppShell>) -> Div {
-    let step = |label: &'static str, glyph: &'static str, delta: f32, enabled: bool| {
-        button(label, label, palette, enabled, cx, move |shell, cx| {
-            shell.change_config(cx, |c| {
-                c.font.base_size_px = (c.font.base_size_px + delta)
-                    .clamp(FontConfig::MIN_SIZE_PX, FontConfig::MAX_SIZE_PX);
-            });
-        })
-        .size(px(34.))
+    let step = |label: &'static str, path: &str, delta: f32, enabled: bool| {
+        button(
+            label,
+            label,
+            palette,
+            enabled,
+            cx.listener(move |shell, _, _, cx| {
+                shell.change_config(cx, |config| {
+                    config.font.base_size_px = (config.font.base_size_px + delta)
+                        .clamp(FontConfig::MIN_SIZE_PX, FontConfig::MAX_SIZE_PX);
+                });
+            }),
+        )
+        .size(px(28.))
         .justify_center()
-        .border_1()
-        .border_color(palette.border)
-        .text_size(rems(1.2))
-        .child(glyph)
+        .child(icon(path, palette.ink, 15.5))
     };
-    div()
-        .flex()
-        .items_center()
-        .child(step("减小字号", "−", -1., size > FontConfig::MIN_SIZE_PX))
-        .child(div().w(rems(5.)).text_center().child(format!("{size} px")))
-        .child(step("增大字号", "+", 1., size < FontConfig::MAX_SIZE_PX))
-}
-
-fn font_list(
-    current: Option<&str>,
-    installed_fonts: &[String],
-    palette: ThemePalette,
-    cx: &Context<AppShell>,
-) -> Div {
-    let is_installed = |name: &str| installed_fonts.binary_search_by(|f| f.as_str().cmp(name)).is_ok();
-    let available_presets: Vec<&str> = PREFERRED_FAMILIES
-        .into_iter()
-        .filter(|name| is_installed(name))
-        .collect();
-    let custom = current.filter(|name| !available_presets.contains(name));
-    let families = std::iter::once(None)
-        .chain(available_presets.into_iter().map(Some))
-        .chain(custom.map(Some));
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .children(families.enumerate().map(|(index, family)| {
-            let selected = family == current;
-            let unavailable = family.is_some_and(|name| !is_installed(name));
-            let label = match family {
-                None => "系统默认".to_owned(),
-                Some(name) if unavailable => format!("{name}（未安装）"),
-                Some(name) => name.to_owned(),
-            };
-            let value = family.map(str::to_owned);
-            button(
-                ("font", index),
-                label.clone(),
-                palette,
-                true,
-                cx,
-                move |shell, cx| {
-                    shell.change_config(cx, |c| c.font.ui_family.clone_from(&value));
-                },
-            )
-            .aria_selected(selected)
-            .py(px(6.))
-            .px(px(12.))
-            .gap(px(10.))
-            .child(div().flex_1().min_w_0().child(label))
-            .when(selected, |el| {
-                el.bg(palette.active)
-                    .child(icon("M4 12l5 5L20 6", palette.ink, 16.))
-            })
-        }))
+    track(palette)
+        .child(step(
+            "减小字号",
+            "M5 12h14",
+            -1.,
+            size > FontConfig::MIN_SIZE_PX,
+        ))
+        .child(
+            div()
+                .min_w(px(60.))
+                .text_center()
+                .child(format!("{size} px")),
+        )
+        .child(step(
+            "增大字号",
+            "M5 12h14M12 5v14",
+            1.,
+            size < FontConfig::MAX_SIZE_PX,
+        ))
 }

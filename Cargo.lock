@@ -2405,6 +2405,8 @@ dependencies = [
  "gpui_platform",
  "koma-core",
  "koma-storage",
+ "raw-window-handle",
+ "windows 0.62.2",
 ]
 
 [[package]]

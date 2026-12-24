@@ -1,9 +1,12 @@
 mod sidebar;
 mod topbar;
 
-use gpui::{Div, ElementId, Rgba, Role, SharedString, Stateful, Svg, div, prelude::*, px, svg};
+use gpui::{
+    App, BoxShadow, ClickEvent, Div, ElementId, Rgba, Role, SharedString, Stateful, Svg, Window,
+    div, prelude::*, px, svg,
+};
 
-use crate::{theme::ThemePalette, views::AppShell};
+use crate::theme::ThemePalette;
 
 pub use sidebar::sidebar;
 pub use topbar::topbar;
@@ -14,8 +17,7 @@ pub fn button(
     label: impl Into<SharedString>,
     palette: ThemePalette,
     enabled: bool,
-    cx: &Context<AppShell>,
-    action: impl Fn(&mut AppShell, &mut Context<AppShell>) + 'static,
+    action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     div()
         .id(id)
@@ -24,14 +26,20 @@ pub fn button(
         .flex()
         .items_center()
         .flex_none()
-        .rounded(px(5.))
+        .rounded_full()
         .when(enabled, |el| {
             el.focusable()
                 .tab_stop(true)
                 .cursor_pointer()
-                .hover(|s| s.bg(palette.active))
-                .focus_visible(|s| s.bg(palette.active).underline())
-                .on_click(cx.listener(move |shell, _, _, cx| action(shell, cx)))
+                .hover(|s| s.bg(palette.hover))
+                .focus_visible(|s| {
+                    s.shadow(vec![
+                        BoxShadow::new(px(0.), px(0.), palette.muted.into())
+                            .spread_radius(px(1.))
+                            .inset(),
+                    ])
+                })
+                .on_click(action)
         })
         .when(!enabled, |el| el.opacity(0.35))
 }
@@ -40,7 +48,7 @@ pub fn button(
 pub fn icon(path: &str, color: Rgba, size: f32) -> Svg {
     let data = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
-            stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
             <path d="{path}"/></svg>"#
     );
     svg()
