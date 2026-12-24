@@ -140,30 +140,7 @@ impl AppShell {
         }
         if self.favorite_images.is_empty() {
             self.media.thumbnails(&[], window, cx);
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(16.))
-                .pb(px(40.))
-                .text_color(palette.muted)
-                .child(
-                    div()
-                        .flex()
-                        .justify_center()
-                        .items_center()
-                        .size(px(56.))
-                        .rounded(px(18.))
-                        .bg(palette.surface)
-                        .child(icon(
-                            "M4 3h16v18H4z M4 16l5-5 4 4 3-4 4 5 M14 7h2",
-                            palette.muted,
-                            24.,
-                        )),
-                )
-                .child("阅读时右键画面或按 F 收藏的画页会保存在这里");
+            return div().size_full();
         }
         let line = (self.config.font.base_size_px * 1.4).ceil();
         let height = (CARD_WIDTH * 1.4).ceil() + 10. + line;

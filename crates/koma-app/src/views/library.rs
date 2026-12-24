@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
-    ui::{ContextMenu, ContextMenuExt, button, stroke_icon},
+    ui::{ContextMenu, ContextMenuExt, button},
 };
 
 #[derive(Default)]
@@ -205,40 +205,7 @@ impl AppShell {
             .children(self.open_error.clone());
 
         let content = if empty {
-            let art = "M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5Q16 3 12 6v14 M16 5v6l1.5-1 1.5 1V4.5";
-            let hint = if library.scan.is_some() {
-                "正在扫描本地漫画…"
-            } else if library.favorites_only {
-                "当前书架暂无收藏漫画"
-            } else if roots.is_empty() {
-                "右键空白处添加本地漫画文件夹或压缩包"
-            } else {
-                "未发现可读漫画，右键空白处管理导入目录或重新添加"
-            };
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .flex_grow(1.)
-                .items_center()
-                .justify_center()
-                .gap(px(16.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(56.))
-                        .rounded(px(18.))
-                        .bg(palette.surface)
-                        .child(stroke_icon(art, palette.muted, 24., 1.2)),
-                )
-                .child(
-                    div()
-                        .text_size(rems(TEXT_BODY))
-                        .text_color(palette.muted)
-                        .child(hint),
-                )
+            div().flex_1()
         } else {
             column = library
                 .grid

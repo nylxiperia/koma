@@ -1,9 +1,10 @@
-use std::{ops::Range, rc::Rc};
+use std::{ops::Range, rc::Rc, time::Duration};
 
 use gpui::{
     Anchor, AnchoredPositionMode, App, Bounds, ElementInputHandler, EntityInputHandler,
-    FocusHandle, Pixels, Point, ScrollStrategy, UTF16Selection, UniformListScrollHandle, Window,
-    anchored, canvas, deferred, div, point, prelude::*, px, rems, size, uniform_list,
+    FocusHandle, MouseButton, Pixels, Point, ScrollStrategy, Task, UTF16Selection,
+    UniformListScrollHandle, Window, anchored, canvas, deferred, div, point, prelude::*, px, rems,
+    size, uniform_list,
 };
 
 use super::{AppShell, ThemePalette, button, icon};
@@ -38,6 +39,7 @@ fn choices<'a>(current: Option<&'a str>, fonts: &'a [String]) -> Vec<Option<&'a 
 pub(super) fn trigger(
     shell: &AppShell,
     palette: ThemePalette,
+    window: &Window,
     cx: &Context<AppShell>,
 ) -> impl IntoElement {
     let current = label(
@@ -61,12 +63,13 @@ pub(super) fn trigger(
             if shell.settings.picker.is_some() {
                 shell.settings.dismiss_picker(window, cx);
             } else {
-                let picker = FontPicker::new(
+                let mut picker = FontPicker::new(
                     shell.config.font.ui_family.as_deref(),
                     &shell.installed_fonts,
                     cx,
                 );
                 window.focus(&picker.focus_handle(), cx);
+                picker.reset_caret(cx);
                 shell.settings.picker = Some(picker);
                 cx.notify();
             }
@@ -113,7 +116,7 @@ pub(super) fn trigger(
                 )
                 .offset(point(px(0.), px(6.)))
                 .snap_to_window_with_margin(px(12.))
-                .child(picker.panel(palette, cx));
+                .child(picker.panel(palette, window, cx));
             el.child(
                 div()
                     .absolute()
@@ -147,6 +150,8 @@ pub(super) struct FontPicker {
     query: String,
     marked: Option<Range<usize>>,
     active: usize,
+    caret_visible: bool,
+    caret_blink: Option<Task<()>>,
 }
 
 struct FontOption {
@@ -205,7 +210,35 @@ impl FontPicker {
             marked: None,
             options,
             active,
+            caret_visible: true,
+            caret_blink: None,
         }
+    }
+
+    pub(super) fn reset_caret(&mut self, cx: &mut Context<AppShell>) {
+        self.caret_visible = true;
+        drop(self.caret_blink.take());
+        self.caret_blink = Some(cx.spawn(async move |shell, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let keep_running = shell
+                    .update(cx, |shell, cx| {
+                        if let Some(picker) = &mut shell.settings.picker {
+                            picker.caret_visible = !picker.caret_visible;
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        }));
     }
 
     pub(super) fn focus_handle(&self) -> FocusHandle {
@@ -277,7 +310,12 @@ impl FontPicker {
         })
     }
 
-    pub(super) fn panel(&self, palette: ThemePalette, cx: &Context<AppShell>) -> impl IntoElement {
+    pub(super) fn panel(
+        &self,
+        palette: ThemePalette,
+        window: &Window,
+        cx: &Context<AppShell>,
+    ) -> impl IntoElement {
         let options = self.options.clone();
         let active = self.active;
         let shell = cx.entity();
@@ -324,6 +362,17 @@ impl FontPicker {
         .h(px(28. * self.filtered.len().min(10) as f32));
 
         let focus = self.focus.clone();
+        let focused = self.focus.is_focused(window);
+        let show_caret = focused && self.caret_visible;
+        let caret = || {
+            div()
+                .flex_none()
+                .w(px(1.5))
+                .h(px(14.))
+                .rounded_full()
+                .bg(palette.ink)
+                .when(!show_caret, |el| el.opacity(0.))
+        };
         let entity = cx.entity();
         let search = div()
             .flex()
@@ -336,17 +385,37 @@ impl FontPicker {
             .pr(px(3.))
             .gap(px(7.))
             .rounded_full()
+            .border_1()
+            .border_color(if focused {
+                palette.rule_strong
+            } else {
+                palette.surface
+            })
             .bg(palette.surface)
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, window, cx| {
+                    if let Some(picker) = &mut shell.settings.picker {
+                        window.focus(&picker.focus_handle(), cx);
+                        picker.reset_caret(cx);
+                        cx.notify();
+                    }
+                }),
+            )
             .child(icon(
                 "M17 17l4 4 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0",
                 palette.muted,
-                14.,
+                14.5,
             ))
             .child(
                 div()
+                    .relative()
+                    .flex()
+                    .items_center()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .h_full()
                     .child(
                         canvas(
                             |_, _, _| (),
@@ -362,10 +431,26 @@ impl FontPicker {
                         .size_full(),
                     )
                     .when(self.is_empty(), |el| {
-                        el.text_color(palette.muted).child("搜索字体…")
+                        el.gap(px(1.))
+                            .when(focused, |el| el.child(caret()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(palette.muted)
+                                    .child("搜索字体…"),
+                            )
                     })
                     .when(!self.is_empty(), |el| {
-                        el.text_ellipsis_middle().child(self.query.clone())
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_ellipsis_middle()
+                                .child(self.query.clone()),
+                        )
+                        .when(focused, |el| el.child(caret()))
                     }),
             )
             .when(!self.is_empty(), |el| {
@@ -379,6 +464,7 @@ impl FontPicker {
                             if let Some(picker) = &mut shell.settings.picker {
                                 window.focus(&picker.focus, cx);
                                 picker.erase(true, window);
+                                picker.reset_caret(cx);
                                 cx.notify();
                             }
                         }),
@@ -470,6 +556,7 @@ impl EntityInputHandler for AppShell {
         // Windows can report Ctrl+Alt for printable AltGr input.
         if let Some(picker) = &mut self.settings.picker {
             picker.replace(range, text, false);
+            picker.reset_caret(cx);
             cx.notify();
         }
     }
@@ -484,6 +571,7 @@ impl EntityInputHandler for AppShell {
     ) {
         if let Some(picker) = &mut self.settings.picker {
             picker.replace(range, text, true);
+            picker.reset_caret(cx);
             cx.notify();
         }
     }

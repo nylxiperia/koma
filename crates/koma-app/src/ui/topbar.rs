@@ -45,7 +45,7 @@ pub fn topbar(
             .w(px(38.))
             .h_full()
             .justify_center()
-            .child(icon(path, palette.ink, 13.))
+            .child(icon(path, palette.ink, 14.))
         };
 
     div()
@@ -72,13 +72,13 @@ pub fn topbar(
                             shell.change_config(cx, |c| c.sidebar_collapsed = !c.sidebar_collapsed);
                         }),
                     )
-                    .size(px(26.))
+                    .size(px(28.))
                     .justify_center()
                     .mr(px(6.))
                     .child(icon(
                         "M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1z M9 4v16",
                         palette.muted,
-                        13.5,
+                        15.5,
                     )),
                 )
                 .child(
@@ -91,9 +91,9 @@ pub fn topbar(
                             shell.back(window, cx);
                         }),
                     )
-                    .size(px(26.))
+                    .size(px(28.))
                     .justify_center()
-                    .child(icon("M15 5l-7 7 7 7", palette.muted, 13.5)),
+                    .child(icon("M15 5l-7 7 7 7", palette.muted, 15.5)),
                 )
                 .child(
                     button(
@@ -105,9 +105,9 @@ pub fn topbar(
                             shell.forward(window, cx);
                         }),
                     )
-                    .size(px(26.))
+                    .size(px(28.))
                     .justify_center()
-                    .child(icon("M9 5l7 7-7 7", palette.muted, 13.5)),
+                    .child(icon("M9 5l7 7-7 7", palette.muted, 15.5)),
                 )
                 .child(
                     div()
@@ -126,10 +126,10 @@ pub fn topbar(
                     shell.change_config(cx, |c| c.theme = c.theme.toggled());
                 }),
             )
-            .size(px(26.))
+            .size(px(28.))
             .justify_center()
             .mr(px(8.))
-            .child(icon(theme_icon, palette.muted, 13.5)),
+            .child(icon(theme_icon, palette.muted, 15.5)),
         )
         .child(caption(
             "minimize",

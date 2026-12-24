@@ -12,7 +12,7 @@ use super::AppShell;
 use crate::{
     router::Route,
     theme::{TEXT_BODY, TEXT_CONTROL, TEXT_HEADING, ThemePalette},
-    ui::{button, icon, stroke_icon},
+    ui::{button, icon},
 };
 
 fn column() -> Div {
@@ -59,53 +59,18 @@ pub(super) fn page(
         .px(margin)
         .pt(px(36.))
         .pb(px(56.));
-    let (note, art) = match route {
-        Route::Library | Route::FavoriteImages | Route::ComicDetail(_) | Route::Reader { .. } => {
-            return viewport;
-        }
-        Route::Explore => (
-            "图源中的漫画会显示在这里。",
-            "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M16 8l-2.5 5.5L8 16l2.5-5.5z",
-        ),
-        Route::Downloads => (
-            "暂无下载任务。",
-            "M12 3v11 M8 10l4 4 4-4 M7 6H5L2 15v5h20v-5l-3-9h-2 M2 15h5l2 2h6l2-2h5",
-        ),
-        Route::Settings => {
-            return viewport
-                .track_scroll(&shell.settings.scroll)
-                .on_scroll(cx.listener(|shell, _, window, cx| {
-                    if shell.settings.picker.is_some() {
-                        shell.settings.dismiss_picker(window, cx);
-                    }
-                }))
-                .children(settings(shell, palette, cx));
-        }
-    };
-    viewport.child(
-        column()
-            .flex_grow(1.)
-            .items_center()
-            .justify_center()
-            .gap(px(14.))
-            .pb(px(36.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(56.))
-                    .rounded(px(18.))
-                    .bg(palette.surface)
-                    .child(stroke_icon(art, palette.muted, 24., 1.2)),
-            )
-            .child(
-                div()
-                    .text_size(rems(TEXT_BODY))
-                    .text_color(palette.muted)
-                    .child(note),
-            ),
-    )
+    if route == &Route::Settings {
+        viewport
+            .track_scroll(&shell.settings.scroll)
+            .on_scroll(cx.listener(|shell, _, window, cx| {
+                if shell.settings.picker.is_some() {
+                    shell.settings.dismiss_picker(window, cx);
+                }
+            }))
+            .children(settings(shell, palette, window, cx))
+    } else {
+        viewport
+    }
 }
 
 pub(super) struct SettingsState {
@@ -161,7 +126,10 @@ impl SettingsState {
             }
             match key {
                 "escape" if picker.is_empty() => self.dismiss_picker(window, cx),
-                "escape" | "backspace" => picker.erase(key == "escape", window),
+                "escape" | "backspace" => {
+                    picker.erase(key == "escape", window);
+                    picker.reset_caret(cx);
+                }
                 "tab" | "up" | "down" => {
                     picker.move_focus(key == "up" || (key == "tab" && shift), window, cx);
                 }
@@ -209,7 +177,12 @@ fn row(label: &'static str, control: impl IntoElement) -> Div {
         .child(control)
 }
 
-fn settings(shell: &AppShell, palette: ThemePalette, cx: &Context<AppShell>) -> [Div; 2] {
+fn settings(
+    shell: &AppShell,
+    palette: ThemePalette,
+    window: &Window,
+    cx: &Context<AppShell>,
+) -> [Div; 2] {
     let state = &shell.settings;
     let config = &shell.config;
     let mode = config.default_reading_mode;
@@ -259,7 +232,7 @@ fn settings(shell: &AppShell, palette: ThemePalette, cx: &Context<AppShell>) -> 
                 "界面字号",
                 font_size(config.font.base_size_px, state, palette, cx),
             ))
-            .child(row("界面字体", fonts::trigger(shell, palette, cx))),
+            .child(row("界面字体", fonts::trigger(shell, palette, window, cx))),
         section(false, "阅读")
             .track_focus(&state.reading)
             .pb(px(20.))
