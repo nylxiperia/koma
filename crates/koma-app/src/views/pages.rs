@@ -6,12 +6,12 @@ use gpui::{
     App, Bounds, BoxShadow, Div, FocusHandle, FontWeight, Pixels, ScrollHandle, Window, div,
     prelude::*, px, rems,
 };
-use koma_core::{AppConfig, FontConfig, ReadingAxis, ThemeMode};
+use koma_core::{FontConfig, ReadingAxis, ThemeMode};
 
-use super::AppShell;
+use super::{AppShell, explore::SourceSettings};
 use crate::{
     theme::{TEXT_BODY, TEXT_CONTROL, TEXT_HEADING, ThemePalette},
-    ui::{button, icon},
+    ui::{MOON_ICON, SUN_ICON, button, icon},
 };
 
 fn column() -> Div {
@@ -60,28 +60,75 @@ pub(super) fn page(
 ) -> impl IntoElement {
     // Increase the margin from 24 px at minimum width to 56 px at 936 px.
     let margin = (px(24.) + (window.viewport_size().width - px(680.)) / 8.).clamp(px(24.), px(56.));
-    let viewport = div()
-        .id("settings")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
+    let tabs = segmented(
+        [
+            ("常规", SettingsTab::General),
+            ("漫画源", SettingsTab::Sources),
+        ],
+        shell.settings.tab,
+        palette,
+        cx,
+        |shell, tab, cx| {
+            shell.settings.close_picker();
+            shell.settings.sources.reset();
+            shell.settings.tab = tab;
+            cx.notify();
+        },
+    );
+    let header = column().mb(px(24.)).items_start().child(tabs);
+    let content = if shell.settings.tab == SettingsTab::Sources {
+        shell
+            .source_settings_page(palette, window, cx)
+            .into_any_element()
+    } else {
+        let viewport = div()
+            .id("settings")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .w_full()
+            .pb(px(56.));
+        viewport
+            .track_scroll(&shell.settings.scroll)
+            .on_scroll(cx.listener(|shell, _, window, cx| {
+                if shell.settings.picker.is_some() {
+                    shell.settings.dismiss_picker(window, cx);
+                }
+            }))
+            .children(settings(shell, palette, window, cx))
+            .into_any_element()
+    };
+    div()
         .flex()
         .flex_col()
+        .flex_1()
+        .min_h_0()
         .items_center()
         .px(margin)
         .pt(px(36.))
-        .pb(px(56.));
-    viewport
-        .track_scroll(&shell.settings.scroll)
-        .on_scroll(cx.listener(|shell, _, window, cx| {
-            if shell.settings.picker.is_some() {
-                shell.settings.dismiss_picker(window, cx);
-            }
-        }))
-        .children(settings(shell, palette, window, cx))
+        .child(header)
+        .child(content)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingsTab {
+    General,
+    Sources,
+}
+
+impl AppShell {
+    pub(super) fn manage_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.tab = SettingsTab::Sources;
+        self.navigate(crate::router::Route::Settings, window, cx);
+    }
 }
 
 pub(super) struct SettingsState {
+    pub(super) tab: SettingsTab,
+    pub(super) sources: SourceSettings,
     scroll: ScrollHandle,
     appearance: FocusHandle,
     font_trigger: FocusHandle,
@@ -95,6 +142,8 @@ pub(super) struct SettingsState {
 impl SettingsState {
     pub fn new(cx: &App, fonts: &[String]) -> Self {
         Self {
+            tab: SettingsTab::General,
+            sources: SourceSettings::default(),
             scroll: ScrollHandle::new(),
             appearance: cx.focus_handle(),
             font_trigger: cx.focus_handle().tab_stop(true),
@@ -205,12 +254,23 @@ fn settings(
             .child(div().mb(px(12.)).child(heading(shell, title)))
     };
 
-    let theme = segmented(
+    let theme = segments(
         [ThemeMode::Light, ThemeMode::Dark].map(|theme| (theme.label(), theme)),
         config.theme,
         palette,
         cx,
-        |config, theme| config.theme = theme,
+        |shell, theme, cx| shell.change_config(cx, |config| config.theme = theme),
+        |theme, _, selected| {
+            icon(
+                if theme == ThemeMode::Light {
+                    SUN_ICON
+                } else {
+                    MOON_ICON
+                },
+                if selected { palette.ink } else { palette.muted },
+                16.,
+            )
+        },
     );
     let direction = segmented(
         [
@@ -220,15 +280,19 @@ fn settings(
         mode.axis(),
         palette,
         cx,
-        |config, axis| config.default_reading_mode = config.default_reading_mode.with_axis(axis),
+        move |shell, axis, cx| {
+            shell.change_config(cx, |c| c.default_reading_mode = mode.with_axis(axis));
+        },
     );
     let layout = segmented(
         [("分页", false), ("连续", true)],
         mode.is_continuous(),
         palette,
         cx,
-        |config, continuous| {
-            config.default_reading_mode = config.default_reading_mode.with_continuous(continuous);
+        move |shell, continuous, cx| {
+            shell.change_config(cx, |c| {
+                c.default_reading_mode = mode.with_continuous(continuous);
+            });
         },
     );
 
@@ -241,20 +305,22 @@ fn settings(
                 font_size(config.font.base_size_px, state, palette, cx),
             ))
             .child(row("界面字体", fonts::trigger(shell, palette, window, cx))),
-        section(false, "阅读")
+        section(false, "新漫画默认阅读")
             .track_focus(&state.reading)
             .pb(px(20.))
             .border_b_1()
             .border_color(palette.rule)
-            .child(row("翻页方向", direction))
             .child(row("页面排布", layout))
+            .when(mode.is_continuous(), |el| {
+                el.child(row("翻页方向", direction))
+            })
             .child(
                 div()
                     .mt(px(4.))
                     .text_right()
                     .text_size(rems(TEXT_CONTROL))
                     .text_color(palette.muted)
-                    .child(format!("当前组合：{}", mode.label())),
+                    .child(format!("新漫画默认：{}", mode.label())),
             ),
     ]
 }
@@ -277,7 +343,18 @@ pub(super) fn segmented<T: Copy + Eq + 'static>(
     current: T,
     palette: ThemePalette,
     cx: &Context<AppShell>,
-    set: fn(&mut AppConfig, T),
+    set: impl Fn(&mut AppShell, T, &mut Context<AppShell>) + Copy + 'static,
+) -> Div {
+    segments(options, current, palette, cx, set, |_, label, _| label)
+}
+
+fn segments<T: Copy + Eq + 'static, E: IntoElement>(
+    options: [(&'static str, T); 2],
+    current: T,
+    palette: ThemePalette,
+    cx: &Context<AppShell>,
+    set: impl Fn(&mut AppShell, T, &mut Context<AppShell>) + Copy + 'static,
+    content: impl Fn(T, &'static str, bool) -> E,
 ) -> Div {
     track(palette).children(options.map(|(label, value)| {
         let selected = value == current;
@@ -288,7 +365,7 @@ pub(super) fn segmented<T: Copy + Eq + 'static>(
             true,
             cx.listener(move |shell, _, _, cx| {
                 if !selected {
-                    shell.change_config(cx, |config| set(config, value));
+                    set(shell, value, cx);
                 }
             }),
         )
@@ -305,7 +382,7 @@ pub(super) fn segmented<T: Copy + Eq + 'static>(
                 .text_color(palette.ink)
                 .font_weight(FontWeight::MEDIUM)
         })
-        .child(label)
+        .child(content(value, label, selected))
     }))
 }
 

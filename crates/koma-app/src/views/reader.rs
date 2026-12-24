@@ -1,8 +1,10 @@
-use std::{ops::Range, path::Path, time::Duration};
+use std::{cell::Cell, ops::Range, path::Path, rc::Rc, time::Duration};
 
 use gpui::{
-    Div, KeyDownEvent, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle, Size,
-    Task, Window, WindowControlArea, div, point, prelude::*, px, rems, size,
+    Bounds, Div, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle, ScrollStrategy,
+    Size, Task, UniformListScrollHandle, Window, WindowControlArea, canvas, div, img, point,
+    prelude::*, px, relative, rems, size, uniform_list,
 };
 use koma_core::{
     ChapterId, ComicId, FavoriteImage, FavoriteImageId, PageLocation, PageRef, ReaderState,
@@ -14,12 +16,16 @@ use super::{AppShell, pages, persistence::timestamp};
 use crate::{
     media::{MediaWindow, PageReader},
     theme::{TEXT_CONTROL, ThemePalette},
-    ui::{ContextMenu, ContextMenuExt, button},
+    ui::{button, icon},
 };
 
 pub(super) struct ReaderView {
     state: ReaderState,
-    title: String,
+    drawer_open: bool,
+    thumb_scroll: UniformListScrollHandle,
+    thumb_range: Cell<Range<usize>>,
+    scrubber_bounds: Rc<Cell<Bounds<Pixels>>>,
+    scrubber_dragging: bool,
     pages: Vec<PageRef>,
     scroll: ScrollHandle,
     strip: Strip,
@@ -124,31 +130,45 @@ enum Command {
     In,
     Out,
     Reset,
-    Hud,
 }
 
-fn shortcut(key: &str, axis: ReadingAxis) -> Option<Command> {
-    use ReadingAxis::{Horizontal, Vertical};
-    Some(match (key, axis) {
-        ("space", _) | ("right" | "d", Horizontal) | ("down" | "s" | "pagedown", Vertical) => {
-            Command::Next
-        }
-        ("left" | "a", Horizontal) | ("up" | "w" | "pageup", Vertical) => Command::Previous,
-        ("home", _) => Command::First,
-        ("end", _) => Command::Last,
-        ("+" | "=", _) => Command::In,
-        ("-", _) => Command::Out,
-        ("0", _) => Command::Reset,
-        ("h", _) => Command::Hud,
+fn shortcut(key: &str, mode: ReadingMode) -> Option<Command> {
+    let horizontal = !mode.is_continuous() || mode.axis() == ReadingAxis::Horizontal;
+    let vertical = !mode.is_continuous() || mode.axis() == ReadingAxis::Vertical;
+    Some(match key {
+        "left" | "a" if horizontal => Command::Previous,
+        "up" | "w" | "pageup" if vertical => Command::Previous,
+        "right" | "d" if horizontal => Command::Next,
+        "down" | "s" | "pagedown" if vertical => Command::Next,
+        "space" => Command::Next,
+        "home" => Command::First,
+        "end" => Command::Last,
+        "+" | "=" => Command::In,
+        "-" => Command::Out,
+        "0" => Command::Reset,
         _ => return None,
     })
+}
+
+const DRAWER_WIDTH: f32 = 224.;
+
+fn page_from_fraction(fraction: f32, total: usize) -> usize {
+    let last = total.saturating_sub(1);
+    ((fraction.clamp(0., 1.) * last as f32).round() as usize).min(last)
+}
+
+fn page_turn(x: f32, left: f32, width: f32) -> Command {
+    if x - left < width * 0.5 {
+        Command::Previous
+    } else {
+        Command::Next
+    }
 }
 
 impl ReaderView {
     pub(super) fn new(
         comic: ComicId,
         chapter: ChapterId,
-        title: String,
         pages: Vec<PageRef>,
         mode: ReadingMode,
         (index, fraction): (usize, f32),
@@ -157,7 +177,11 @@ impl ReaderView {
         let current = state.current_page();
         Self {
             state,
-            title,
+            drawer_open: false,
+            thumb_scroll: UniformListScrollHandle::new(),
+            thumb_range: Cell::default(),
+            scrubber_bounds: Rc::default(),
+            scrubber_dragging: false,
             pages,
             scroll: ScrollHandle::new(),
             strip: Strip::default(),
@@ -193,8 +217,39 @@ impl ReaderView {
         }
     }
 
-    pub(super) fn hud_visible(&self) -> bool {
-        self.state.hud_visible()
+    fn page_label(&self) -> String {
+        format!(
+            "{:02} / {:02}",
+            self.state.current_page() + 1,
+            self.state.total_pages()
+        )
+    }
+
+    fn toggle_drawer(&mut self) {
+        self.drawer_open = !self.drawer_open;
+        self.scrubber_dragging = false;
+        if self.drawer_open {
+            self.thumb_scroll
+                .scroll_to_item_strict(self.state.current_page(), ScrollStrategy::Center);
+        } else {
+            self.thumb_range.set(0..0);
+        }
+    }
+
+    fn jump_to(&mut self, index: usize) {
+        self.set_current(index);
+        self.anchor_current();
+    }
+
+    fn thumbnail_window(&self, visible: &Range<usize>) -> Range<usize> {
+        if visible.is_empty() {
+            return 0..0;
+        }
+        visible.start.saturating_sub(2)..visible.end.saturating_add(2).min(self.pages.len())
+    }
+
+    pub(super) fn mode(&self) -> ReadingMode {
+        self.state.mode()
     }
 
     pub(super) fn set_mode(&mut self, mode: ReadingMode) {
@@ -207,9 +262,17 @@ impl ReaderView {
 
     fn anchor_current(&mut self) {
         self.hint = None;
+        self.reveal_thumbnail(self.state.current_page());
         self.pending_target = Some(self.state.current_page());
         self.fraction = 0.;
         self.turn_pixels = 0.;
+    }
+
+    fn reveal_thumbnail(&self, index: usize) {
+        if self.drawer_open {
+            self.thumb_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+        }
     }
 
     fn set_current(&mut self, index: usize) {
@@ -232,7 +295,6 @@ impl ReaderView {
             Command::In => self.state.zoom_in(),
             Command::Out => self.state.zoom_out(),
             Command::Reset => self.state.reset_zoom(),
-            Command::Hud => self.state.toggle_hud(),
         }
         if before != self.state.current_page() || matches!(command, Command::First | Command::Last)
         {
@@ -256,6 +318,7 @@ impl ReaderView {
         let page = self.strip.page_at(distance);
         if page != self.state.current_page() {
             self.hint = None;
+            self.reveal_thumbnail(page);
         }
         self.set_current(page);
         self.fraction =
@@ -376,10 +439,18 @@ impl ReaderView {
             .filter(|i| !self.mounted.contains(i))
             .map(location)
             .collect::<Vec<_>>();
-        let page = self.page_id();
-        let context = matches!(location(current), PageLocation::RemoteUrl { .. })
-            .then_some((page.comic_id, page.chapter_id));
-        media.pages(context, &mounted, &prefetch, window, cx);
+        media.pages(self.remote_context(), &mounted, &prefetch, window, cx);
+    }
+
+    fn remote_context(&self) -> Option<(ComicId, ChapterId)> {
+        matches!(
+            self.pages[self.state.current_page()].location,
+            PageLocation::RemoteUrl { .. }
+        )
+        .then(|| {
+            let page = self.page_id();
+            (page.comic_id, page.chapter_id)
+        })
     }
 
     fn page(
@@ -525,16 +596,13 @@ fn extension(location: &PageLocation) -> Option<&str> {
     Path::new(name).extension()?.to_str()
 }
 
-enum PageFavoriteAction {
-    Toggle(Vec<FavoriteImageId>),
-    Save,
-    Remove(FavoriteImageId),
+struct PageFavoriteAction {
+    candidates: Vec<FavoriteImageId>,
 }
 
 enum PageFavoriteOutcome {
     Saved(FavoriteImage),
     Removed(FavoriteImageId),
-    ContentChanged,
 }
 
 impl PageFavoriteAction {
@@ -561,21 +629,8 @@ impl PageFavoriteAction {
             &fetched
         };
         // A page index can point to different bytes after a chapter is edited.
-        let actual_id = || FavoriteImageId(content_hash_hex(bytes));
-        let removal = match self {
-            Self::Save => None,
-            Self::Toggle(candidates) => {
-                let id = actual_id();
-                candidates.contains(&id).then_some(id)
-            }
-            Self::Remove(candidate) => {
-                if candidate != actual_id() {
-                    return Ok(PageFavoriteOutcome::ContentChanged);
-                }
-                Some(candidate)
-            }
-        };
-        if let Some(id) = removal {
+        let id = FavoriteImageId(content_hash_hex(bytes));
+        if self.candidates.contains(&id) {
             db.remove_favorite_image(&id)?;
             return Ok(PageFavoriteOutcome::Removed(id));
         }
@@ -597,10 +652,50 @@ fn matches_page(image: &FavoriteImage, page: &PageId) -> bool {
 }
 
 impl AppShell {
-    fn saved_page(&self, page: &PageId) -> Option<&FavoriteImage> {
-        self.favorite_images
+    pub(super) fn set_comic_reading_mode(&mut self, mode: ReadingMode, cx: &mut Context<Self>) {
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        let comic = reader.page_id().comic_id;
+        reader.set_mode(mode);
+        self.schedule_progress(cx);
+        self.comic_reading_modes.insert(comic.clone(), mode);
+        self.write_db(
+            cx,
+            "保存漫画阅读模式",
+            move |db| Ok(db.upsert_comic_reading_mode(&comic, mode, timestamp())?),
+            |_, _, _| {},
+        );
+        cx.notify();
+    }
+
+    fn page_favorite_status(&self, page: &PageId, location: &PageLocation) -> (bool, bool) {
+        let mut busy = self.persistence.saving.contains(page);
+        let content_id = self
+            .media
+            .get(location)
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|rendered| rendered.content_id.as_ref());
+        let Some(actual_id) = content_id else {
+            for image in self
+                .favorite_images
+                .iter()
+                .filter(|image| matches_page(image, page))
+            {
+                busy |= self.persistence.removing.contains(&image.id);
+            }
+            return (false, busy);
+        };
+        let mut saved = false;
+        for image in self
+            .favorite_images
             .iter()
-            .find(|image| matches_page(image, page))
+            .filter(|image| matches_page(image, page) && &image.id == actual_id)
+        {
+            saved = true;
+            busy |= self.persistence.removing.contains(&image.id);
+        }
+        (saved, busy)
     }
 
     pub(super) fn page_hint(&mut self, page: &PageId, text: &'static str, cx: &mut Context<Self>) {
@@ -632,41 +727,17 @@ impl AppShell {
         let Some(reader) = &self.reader else { return };
         let page = reader.page_id();
         let location = reader.pages[page.index].location.clone();
-        let candidate_ids = self
+        let (_, busy) = self.page_favorite_status(&page, &location);
+        if busy {
+            return;
+        }
+        let candidates = self
             .favorite_images
             .iter()
             .filter(|image| matches_page(image, &page))
             .map(|image| image.id.clone())
             .collect();
-        self.update_reader_page(
-            page,
-            location,
-            PageFavoriteAction::Toggle(candidate_ids),
-            cx,
-        );
-    }
-
-    fn save_reader_page(&mut self, page: PageId, location: PageLocation, cx: &mut Context<Self>) {
-        self.update_reader_page(page, location, PageFavoriteAction::Save, cx);
-    }
-
-    fn remove_reader_page(
-        &mut self,
-        page: PageId,
-        location: PageLocation,
-        candidate_id: FavoriteImageId,
-        cx: &mut Context<Self>,
-    ) {
-        self.update_reader_page(page, location, PageFavoriteAction::Remove(candidate_id), cx);
-    }
-
-    fn update_reader_page(
-        &mut self,
-        page: PageId,
-        location: PageLocation,
-        action: PageFavoriteAction,
-        cx: &mut Context<Self>,
-    ) {
+        let action = PageFavoriteAction { candidates };
         let image = self
             .media
             .get(&location)
@@ -687,9 +758,8 @@ impl AppShell {
         } else {
             (image.map(|image| image.original_size), None)
         };
-        if !self.persistence.saving.insert(page.clone()) {
-            return;
-        }
+        self.persistence.saving.insert(page.clone());
+        cx.notify();
         let reader = self.media.page_reader();
         let meta = FavoriteImageMeta {
             source_comic_id: Some(page.comic_id.clone()),
@@ -716,7 +786,6 @@ impl AppShell {
                 shell.persistence.saving.remove(&page);
                 let hint = match outcome {
                     None => return,
-                    Some(PageFavoriteOutcome::ContentChanged) => "当前页内容已变化，保留原收藏",
                     Some(PageFavoriteOutcome::Removed(id)) => {
                         shell.forget_image(&id);
                         "已取消收藏"
@@ -746,66 +815,6 @@ impl AppShell {
         );
     }
 
-    fn reader_menu(&self, position: Point<Pixels>) -> ContextMenu {
-        let mut menu = ContextMenu::new(position);
-        if let Some(reader) = &self.reader {
-            let mode = reader.state.mode();
-            let (axis_label, axis) = match mode.axis() {
-                ReadingAxis::Horizontal => ("切换为纵向", ReadingAxis::Vertical),
-                ReadingAxis::Vertical => ("切换为横向", ReadingAxis::Horizontal),
-            };
-            let continuous = !mode.is_continuous();
-            let layout_label = if continuous {
-                "切换为连续"
-            } else {
-                "切换为分页"
-            };
-            let bar_label = if reader.hud_visible() {
-                "隐藏顶栏"
-            } else {
-                "显示顶栏"
-            };
-            let page = reader.page_id();
-            let location = reader.pages[page.index].location.clone();
-            let candidate = self.saved_page(&page);
-            menu = if self.persistence.saving.contains(&page)
-                || candidate.is_some_and(|image| self.persistence.removing.contains(&image.id))
-            {
-                menu.disabled_item("正在更新收藏…")
-            } else if let Some(candidate) = candidate {
-                let id = candidate.id.clone();
-                menu.item("取消收藏当前页", move |shell, _, cx| {
-                    shell.remove_reader_page(page.clone(), location.clone(), id.clone(), cx);
-                })
-            } else {
-                menu.item("收藏当前页", move |shell, _, cx| {
-                    shell.save_reader_page(page.clone(), location.clone(), cx);
-                })
-            };
-            menu = menu
-                .separator()
-                .item(axis_label, move |shell, _, cx| {
-                    shell.change_config(cx, |config| {
-                        config.default_reading_mode = mode.with_axis(axis);
-                    });
-                })
-                .item(layout_label, move |shell, _, cx| {
-                    shell.change_config(cx, |config| {
-                        config.default_reading_mode = mode.with_continuous(continuous);
-                    });
-                })
-                .separator()
-                .item("重置缩放 (100%)", |shell, window, cx| {
-                    shell.reader_command(Command::Reset, window, cx);
-                })
-                .item(bar_label, |shell, window, cx| {
-                    shell.reader_command(Command::Hud, window, cx);
-                })
-                .separator();
-        }
-        menu.item("退出阅读", Self::back)
-    }
-
     fn reader_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(reader) = &mut self.reader {
             reader.command(command);
@@ -823,7 +832,19 @@ impl AppShell {
     ) {
         let key = event.keystroke.key.as_str();
         if key == "escape" {
-            self.back(window, cx);
+            if event.is_held {
+                cx.stop_propagation();
+                return;
+            }
+            if self
+                .reader
+                .as_ref()
+                .is_some_and(|reader| reader.drawer_open)
+            {
+                self.toggle_drawer(window, cx);
+            } else {
+                self.back(window, cx);
+            }
         } else if key.eq_ignore_ascii_case("f")
             && !event.keystroke.modifiers.control
             && !event.keystroke.modifiers.alt
@@ -832,7 +853,7 @@ impl AppShell {
                 self.toggle_page(cx);
             }
         } else if let Some(reader) = &self.reader
-            && let Some(command) = shortcut(key, reader.state.mode().axis())
+            && let Some(command) = shortcut(key, reader.mode())
         {
             self.reader_command(command, window, cx);
         } else {
@@ -847,11 +868,17 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let canvas = div().size_full().context_menu(cx, Self::reader_menu);
+        let canvas = div().size_full().flex();
+        if !self
+            .reader
+            .as_ref()
+            .is_some_and(|reader| reader.drawer_open)
+        {
+            self.media.reader_thumbnails(None, &[], window, cx);
+        }
         let Some(reader) = &mut self.reader else {
             self.media.pages(None, &[], &[], window, cx);
             return canvas
-                .flex()
                 .items_center()
                 .justify_center()
                 .text_color(palette.muted)
@@ -862,9 +889,9 @@ impl AppShell {
                 );
         };
         let mut view = window.viewport_size().map(f32::from);
-        if reader.hud_visible() {
-            view.height -= 36.;
-        }
+        let left = if reader.drawer_open { DRAWER_WIDTH } else { 0. };
+        view.width = (view.width - left).max(1.);
+        view.height = (view.height - 36.).max(1.);
         let before = (reader.state.current_page(), reader.fraction);
         reader.prepare(view, &mut self.media, window, cx);
         let continuous = reader.state.mode().is_continuous();
@@ -885,19 +912,13 @@ impl AppShell {
             .when(!continuous, |el| {
                 el.on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |shell, event: &gpui::MouseDownEvent, window, cx| {
-                        let x = f32::from(event.position.x) / view.width;
-                        let command = if x < 1. / 3. {
-                            Command::Previous
-                        } else if x > 2. / 3. {
-                            Command::Next
-                        } else {
-                            Command::Hud
-                        };
+                    cx.listener(move |shell, event: &MouseDownEvent, window, cx| {
+                        let command = page_turn(f32::from(event.position.x), left, view.width);
                         shell.reader_command(command, window, cx);
                     }),
                 )
             });
+        let drawer_open = reader.drawer_open;
         let scroll = reader.scroll.clone();
         let hint = reader.hint.as_ref().map(|(text, _)| *text);
         if before.0 != reader.state.current_page()
@@ -905,7 +926,11 @@ impl AppShell {
         {
             self.schedule_progress(cx);
         }
-        canvas
+        let main = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
             .child(
                 div()
                     .id("reader")
@@ -933,7 +958,262 @@ impl AppShell {
                                 .child(text),
                         ),
                 )
-            })
+            });
+        canvas
+            .when(drawer_open, |el| el.child(self.reader_drawer(palette, cx)))
+            .child(main)
+    }
+
+    fn toggle_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        reader.toggle_drawer();
+        if !reader.drawer_open {
+            self.media.reader_thumbnails(None, &[], window, cx);
+        }
+        window.focus(&self.focus_handle(), cx);
+        cx.notify();
+    }
+
+    fn jump_to_page(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(reader) = &mut self.reader {
+            reader.jump_to(index);
+            self.schedule_progress(cx);
+            cx.notify();
+        }
+    }
+
+    fn scrub(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(reader) = &self.reader else { return };
+        if !reader.scrubber_dragging {
+            return;
+        }
+        let bounds = reader.scrubber_bounds.get();
+        let fraction = f32::from(x - bounds.origin.x) / f32::from(bounds.size.width).max(1.);
+        let index = page_from_fraction(fraction, reader.pages.len());
+        if index != reader.state.current_page() || reader.fraction > 0. {
+            self.jump_to_page(index, cx);
+        }
+    }
+
+    fn scrubber(&self, reader: &ReaderView, palette: ThemePalette, cx: &Context<Self>) -> Div {
+        let bounds = reader.scrubber_bounds.clone();
+        let fraction =
+            reader.state.current_page() as f32 / reader.pages.len().saturating_sub(1).max(1) as f32;
+        let moved = cx.listener(|shell, event: &MouseMoveEvent, _, cx| {
+            shell.scrub(event.position.x, cx);
+        });
+        let released = cx.listener(|shell, event: &MouseUpEvent, _, cx| {
+            shell.scrub(event.position.x, cx);
+            if let Some(reader) = &mut shell.reader {
+                reader.scrubber_dragging = false;
+            }
+        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .px(px(18.))
+            .pt(px(14.))
+            .pb(px(8.))
+            .child(pages::mono(&self.settings).child(format!("第 {} 页", reader.page_label())))
+            .child(
+                div()
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|shell, event: &MouseDownEvent, _, cx| {
+                            if let Some(reader) = &mut shell.reader {
+                                reader.scrubber_dragging = true;
+                                shell.scrub(event.position.x, cx);
+                                cx.stop_propagation();
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(palette.surface)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(fraction))
+                                    .rounded_full()
+                                    .bg(palette.ink),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(fraction))
+                            .ml(px(-5.))
+                            .top(px(7.))
+                            .size(px(10.))
+                            .rounded_full()
+                            .bg(palette.ink),
+                    )
+                    .child(
+                        canvas(
+                            move |area, _, _| bounds.set(area),
+                            move |_, (), window, _| {
+                                window.on_mouse_event(
+                                    move |event: &MouseMoveEvent, phase, window, cx| {
+                                        if phase.capture() && event.dragging() {
+                                            moved(event, window, cx);
+                                        }
+                                    },
+                                );
+                                window.on_mouse_event(
+                                    move |event: &MouseUpEvent, phase, window, cx| {
+                                        if phase.capture() && event.button == MouseButton::Left {
+                                            released(event, window, cx);
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
+            )
+    }
+
+    fn thumbnail(
+        &self,
+        reader: &ReaderView,
+        index: usize,
+        palette: ThemePalette,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let current = reader.state.current_page() == index;
+        let mut card = div()
+            .flex_none()
+            .size(px(188.))
+            .rounded(px(8.))
+            .bg(palette.surface)
+            .overflow_hidden()
+            .border_2()
+            .border_color(if current {
+                palette.ink
+            } else {
+                palette.surface
+            });
+        if let Some(Ok(page)) = self.media.get_thumb(&reader.pages[index].location) {
+            // Tall full-resolution pages may span multiple textures.
+            card = if let [tile] = page.tiles.as_slice() {
+                card.child(
+                    img(ImageSource::Render(tile.clone()))
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+            } else {
+                let dims = fitted(size(184., 184.), page.width as f32 / page.height as f32, 1.);
+                card.flex()
+                    .items_center()
+                    .justify_center()
+                    .child(page.paint(div().w(px(dims.width)).h(px(dims.height)), px(dims.height)))
+            };
+        }
+        button(
+            ("reader-thumb", index),
+            format!("跳到第 {} 页", index + 1),
+            palette,
+            true,
+            cx.listener(move |shell, _, _, cx| shell.jump_to_page(index, cx)),
+        )
+        .aria_selected(current)
+        .w_full()
+        .h(px(224.))
+        .rounded(px(10.))
+        .flex_col()
+        .justify_center()
+        .gap(px(4.))
+        .child(card)
+        .child(
+            pages::mono(&self.settings)
+                .line_height(px(20.))
+                .text_color(if current { palette.ink } else { palette.muted })
+                .child(format!("{:02}", index + 1)),
+        )
+    }
+
+    fn reader_drawer(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
+        let Some(reader) = &self.reader else {
+            return div();
+        };
+        let list = uniform_list(
+            "reader-thumbs",
+            reader.pages.len(),
+            cx.processor(move |shell, range: Range<usize>, _, cx| {
+                let Some(reader) = &shell.reader else {
+                    return Vec::new();
+                };
+                reader.thumb_range.set(range.clone());
+                range
+                    .map(|index| shell.thumbnail(reader, index, palette, cx))
+                    .collect()
+            }),
+        )
+        .track_scroll(&reader.thumb_scroll)
+        .w_full()
+        .flex_1()
+        .min_h_0();
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .h_full()
+            .w(px(DRAWER_WIDTH))
+            .occlude()
+            .border_r_1()
+            .border_color(palette.rule)
+            .bg(palette.paper)
+            .child(self.scrubber(reader, palette, cx))
+            .child(list)
+            // uniform_list also invokes the renderer to measure one row. Only
+            // its final, prepainted range represents the visible viewport.
+            .on_children_prepainted(cx.processor(|shell, _, window, cx| {
+                if let Some(reader) = &shell.reader
+                    && reader.drawer_open
+                {
+                    let visible = reader.thumb_range.take();
+                    let overscan = reader.thumbnail_window(&visible);
+                    // Request on-screen rows before either margin.
+                    let locations = visible
+                        .clone()
+                        .chain(overscan.filter(|i| !visible.contains(i)))
+                        .map(|i| &reader.pages[i].location)
+                        .collect::<Vec<_>>();
+                    shell
+                        .media
+                        .reader_thumbnails(reader.remote_context(), &locations, window, cx);
+                }
+            }))
+    }
+
+    fn reader_direction(
+        mode: ReadingMode,
+        palette: ThemePalette,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        mode.is_continuous().then(|| {
+            pages::segmented(
+                [
+                    ("横", ReadingAxis::Horizontal),
+                    ("纵", ReadingAxis::Vertical),
+                ],
+                mode.axis(),
+                palette,
+                cx,
+                move |shell, axis, cx| shell.set_comic_reading_mode(mode.with_axis(axis), cx),
+            )
+        })
     }
 
     pub(super) fn reader_hud(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
@@ -958,47 +1238,42 @@ impl AppShell {
                 .px(px(8.))
                 .child("← 返回"),
             )
+            .when_some(self.reader.as_ref(), |bar, reader| {
+                bar.child(
+                    button(
+                        "reader-pages",
+                        format!("页面预览 {}", reader.page_label()),
+                        palette,
+                        true,
+                        cx.listener(|shell, _, window, cx| shell.toggle_drawer(window, cx)),
+                    )
+                    .aria_selected(reader.drawer_open)
+                    .h(px(26.))
+                    .px(px(8.))
+                    .when(reader.drawer_open, |el| el.bg(palette.hover))
+                    .child(pages::mono(&self.settings).child(reader.page_label())),
+                )
+            })
             .child(
                 div()
-                    .flex()
-                    .items_center()
                     .flex_1()
-                    .min_w_0()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(palette.muted)
-                            .children(self.reader.as_ref().map(|r| r.title.clone())),
-                    ),
+                    .window_control_area(WindowControlArea::Drag),
             );
         let Some(reader) = &self.reader else {
             return bar;
         };
         let state = &reader.state;
-        let mode = state.mode();
-        let direction = pages::segmented(
-            [
-                ("横", ReadingAxis::Horizontal),
-                ("纵", ReadingAxis::Vertical),
-            ],
-            mode.axis(),
-            palette,
-            cx,
-            |config, axis| {
-                config.default_reading_mode = config.default_reading_mode.with_axis(axis);
-            },
-        );
+        let mode = reader.mode();
+        let page = reader.page_id();
+        let (saved, busy) = self.page_favorite_status(&page, &reader.pages[page.index].location);
         let layout = pages::segmented(
             [("分页", false), ("连续", true)],
             mode.is_continuous(),
             palette,
             cx,
-            |config, continuous| {
-                config.default_reading_mode =
-                    config.default_reading_mode.with_continuous(continuous);
+            move |shell, continuous, cx| {
+                shell.set_comic_reading_mode(mode.with_continuous(continuous), cx);
             },
         );
         let zoom = |label: &'static str, command| {
@@ -1012,26 +1287,42 @@ impl AppShell {
             .h_full()
             .justify_center()
         };
-        bar.child(
-            pages::mono(&self.settings)
-                .flex_none()
-                .text_color(palette.muted)
-                .child(format!(
-                    "{:02} / {:02}",
-                    state.current_page() + 1,
-                    state.total_pages()
+        bar.children(Self::reader_direction(mode, palette, cx))
+            .child(layout)
+            .child(
+                pages::track(palette)
+                    .child(zoom("缩小", Command::Out).w(px(22.)).child("−"))
+                    .child(zoom("重置缩放", Command::Reset).min_w(px(44.)).child(
+                        pages::mono(&self.settings).child(format!("{:.0}%", state.zoom() * 100.)),
+                    ))
+                    .child(zoom("放大", Command::In).w(px(22.)).child("+")),
+            )
+            .child(
+                button(
+                    "reader-favorite",
+                    if saved {
+                        "取消收藏当前页"
+                    } else {
+                        "收藏当前页"
+                    },
+                    palette,
+                    !busy,
+                    cx.listener(|shell, _, _, cx| shell.toggle_page(cx)),
+                )
+                .aria_selected(saved)
+                .size(px(26.))
+                .justify_center()
+                .when(saved, |el| el.bg(palette.hover))
+                .child(icon(
+                    if saved {
+                        "M6 3h12q1 0 1 1v17l-7-5-7 5V4q0-1 1-1z M9 9l2 2 4-4"
+                    } else {
+                        "M6 3h12q1 0 1 1v17l-7-5-7 5V4q0-1 1-1z"
+                    },
+                    palette.ink,
+                    16.,
                 )),
-        )
-        .child(direction)
-        .child(layout)
-        .child(
-            pages::track(palette)
-                .child(zoom("缩小", Command::Out).w(px(22.)).child("−"))
-                .child(zoom("重置缩放", Command::Reset).min_w(px(44.)).child(
-                    pages::mono(&self.settings).child(format!("{:.0}%", state.zoom() * 100.)),
-                ))
-                .child(zoom("放大", Command::In).w(px(22.)).child("+")),
-        )
+            )
     }
 }
 
@@ -1062,11 +1353,137 @@ mod tests {
                 raw_id: "demo".into(),
             },
             ChapterId("volume".into()),
-            String::new(),
             (0..count).map(page).collect(),
             mode,
             position,
         )
+    }
+
+    #[test]
+    fn scrubber_clamps_to_valid_pages_and_rounds_to_nearest() {
+        for fraction in [-2., 0., 0.5, 1., 3.] {
+            assert_eq!(page_from_fraction(fraction, 0), 0);
+            assert_eq!(page_from_fraction(fraction, 1), 0);
+        }
+        for (fraction, page) in [
+            (-1., 0),
+            (0., 0),
+            (0.24, 0),
+            (0.25, 1),
+            (0.5, 1),
+            (1., 2),
+            (1.2, 2),
+        ] {
+            assert_eq!(page_from_fraction(fraction, 3), page);
+        }
+    }
+
+    #[test]
+    fn paged_click_uses_the_canvas_midpoint_with_or_without_drawer() {
+        for left in [0., DRAWER_WIDTH] {
+            let width = 1024. - left;
+            let midpoint = left + width / 2.;
+            assert_eq!(page_turn(left, left, width), Command::Previous);
+            assert_eq!(page_turn(midpoint - 1., left, width), Command::Previous);
+            assert_eq!(page_turn(midpoint, left, width), Command::Next);
+            assert_eq!(page_turn(1023., left, width), Command::Next);
+        }
+    }
+
+    #[test]
+    fn drawer_centers_current_page_and_limits_overscan() {
+        let mut reader = reader_at(100, ReadingMode::VerticalContinuous, (77, 0.4));
+        assert!(!reader.drawer_open);
+        reader.toggle_drawer();
+        assert!(reader.drawer_open);
+        let target = reader.thumb_scroll.0.borrow().deferred_scroll_to_item;
+        assert!(target.is_some_and(|item| {
+            item.item_index == 77
+                && item.strategy == ScrollStrategy::Center
+                && item.scroll_strict
+        }));
+        for (visible, expected) in [
+            (0..0, 0..0),
+            (0..3, 0..5),
+            (75..79, 73..81),
+            (98..100, 96..100),
+        ] {
+            assert_eq!(reader.thumbnail_window(&visible), expected);
+        }
+        reader.jump_to(96);
+        assert_eq!(reader.pending_target, Some(96));
+        assert!(reader.fraction.abs() < f32::EPSILON);
+        reader.scrubber_dragging = true;
+        reader.toggle_drawer();
+        assert!(!reader.drawer_open && !reader.scrubber_dragging);
+    }
+
+    #[test]
+    fn headless_reader_toolbar_and_open_drawer_render_in_every_mode() -> anyhow::Result<()> {
+        use koma_core::{AppConfig, ThemeMode};
+        use koma_storage::{AppPaths, ConfigStore};
+
+        let root = std::env::temp_dir().join(format!("koma-reader-render-{}", std::process::id()));
+        let paths = AppPaths::under_root(&root);
+        paths.ensure_all()?;
+        gpui_platform::headless().run(move |cx| {
+            let store = ConfigStore::new(paths.config_file());
+            let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
+            shell.update(cx, |shell, cx| {
+                for palette in [ThemeMode::Light, ThemeMode::Dark].map(ThemePalette::from) {
+                    for mode in ReadingMode::ALL {
+                        let view = reader_at(24, mode, (7, 0.));
+                        assert_eq!(view.page_label(), "08 / 24");
+                        assert_eq!(
+                            AppShell::reader_direction(mode, palette, cx).is_some(),
+                            mode.is_continuous()
+                        );
+                        shell.reader = Some(view);
+                        let _ = shell.reader_hud(palette, cx);
+                        let Some(view) = &mut shell.reader else {
+                            panic!("missing reader")
+                        };
+                        view.toggle_drawer();
+                        view.scrubber_dragging = true;
+                        let _ = shell.reader_hud(palette, cx);
+                        let _ = shell.reader_drawer(palette, cx);
+                        // Windows headless has no native window to drive uniform_list.
+                        // Build both selected and unselected rows just as the list does.
+                        let Some(view) = &shell.reader else {
+                            panic!("missing reader")
+                        };
+                        let _ = shell.thumbnail(view, 7, palette, cx);
+                        let _ = shell.thumbnail(view, 8, palette, cx);
+                        view.scrubber_bounds
+                            .set(Bounds::new(point(px(18.), px(0.)), size(px(180.), px(24.))));
+                        shell.scrub(px(250.), cx);
+                        assert_eq!(
+                            shell.reader.as_ref().map(ReaderView::page_label).as_deref(),
+                            Some("24 / 24")
+                        );
+                        shell.scrub(px(-10.), cx);
+                        assert_eq!(
+                            shell.reader.as_ref().map(ReaderView::page_label).as_deref(),
+                            Some("01 / 24")
+                        );
+                    }
+                }
+            });
+            cx.spawn(async move |cx| {
+                for task in shell
+                    .update(cx, AppShell::take_pending_saves)
+                    .into_iter()
+                    .flatten()
+                {
+                    task.await;
+                }
+                shell.update(cx, AppShell::close_services).await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -1142,25 +1559,21 @@ mod tests {
         image::RgbaImage::new(2, 2).save(&path)?;
         let original_bytes = std::fs::read(&path)?;
         let original = FavoriteImageId(content_hash_hex(&original_bytes));
-        apply(PageFavoriteAction::Save)?;
+        apply(PageFavoriteAction { candidates: vec![] })?;
         image::RgbaImage::new(3, 2).save(&path)?;
         let current = FavoriteImageId(content_hash_hex(&std::fs::read(&path)?));
         assert!(matches!(
-            apply(PageFavoriteAction::Remove(original.clone()))?,
-            PageFavoriteOutcome::ContentChanged
-        ));
-        assert!(matches!(
-            apply(PageFavoriteAction::Toggle(vec![original.clone()]))?,
+            apply(PageFavoriteAction { candidates: vec![original.clone()] })?,
             PageFavoriteOutcome::Saved(image) if image.id == current
         ));
         // A save requested before the toggle completed must stay a save.
-        apply(PageFavoriteAction::Save)?;
+        apply(PageFavoriteAction { candidates: vec![] })?;
         let images = db.list_favorite_images()?;
         assert_eq!(images.len(), 2);
         assert!(images.iter().all(|image| matches_page(image, &page)));
         assert!(images.iter().any(|image| image.id == current));
         assert!(matches!(
-            apply(PageFavoriteAction::Toggle(vec![original.clone(), current.clone()]))?,
+            apply(PageFavoriteAction { candidates: vec![original.clone(), current.clone()] })?,
             PageFavoriteOutcome::Removed(id) if id == current
         ));
         let remaining = db.list_favorite_images()?;
@@ -1205,16 +1618,12 @@ mod tests {
                 },
             )
         };
-        apply(PageFavoriteAction::Save)?;
+        apply(PageFavoriteAction { candidates: vec![] })?;
         let saved = db.list_favorite_images()?.remove(0);
         assert_eq!(saved.id, id);
         assert_eq!(std::fs::read(saved.local_file_path)?, bytes);
         assert!(
-            matches!(apply(PageFavoriteAction::Remove(id.clone()))?, PageFavoriteOutcome::Removed(removed) if removed == id)
-        );
-        apply(PageFavoriteAction::Toggle(vec![]))?;
-        assert!(
-            matches!(apply(PageFavoriteAction::Toggle(vec![id.clone()]))?, PageFavoriteOutcome::Removed(removed) if removed == id)
+            matches!(apply(PageFavoriteAction { candidates: vec![id.clone()] })?, PageFavoriteOutcome::Removed(removed) if removed == id)
         );
         assert_eq!(db.list_favorite_images()?, []);
         drop(db);
@@ -1361,17 +1770,26 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_follow_axis() {
-        use ReadingAxis::{Horizontal, Vertical};
-        assert_eq!(shortcut("right", Horizontal), Some(Command::Next));
-        assert_eq!(shortcut("right", Vertical), None);
-        assert_eq!(shortcut("pageup", Vertical), Some(Command::Previous));
-        assert_eq!(shortcut("s", Vertical), Some(Command::Next));
-        for axis in [Horizontal, Vertical] {
-            assert_eq!(shortcut("space", axis), Some(Command::Next));
-            assert_eq!(shortcut("h", axis), Some(Command::Hud));
-            assert_eq!(shortcut("=", axis), Some(Command::In));
-            assert_eq!(shortcut("0", axis), Some(Command::Reset));
+    fn shortcuts_follow_axis_only_in_continuous_mode() {
+        for mode in ReadingMode::ALL {
+            let horizontal = mode != ReadingMode::VerticalContinuous;
+            let vertical = mode != ReadingMode::HorizontalContinuous;
+            for key in ["left", "a"] {
+                assert_eq!(shortcut(key, mode), horizontal.then_some(Command::Previous));
+            }
+            for key in ["right", "d"] {
+                assert_eq!(shortcut(key, mode), horizontal.then_some(Command::Next));
+            }
+            for key in ["up", "w", "pageup"] {
+                assert_eq!(shortcut(key, mode), vertical.then_some(Command::Previous));
+            }
+            for key in ["down", "s", "pagedown"] {
+                assert_eq!(shortcut(key, mode), vertical.then_some(Command::Next));
+            }
+            assert_eq!(shortcut("space", mode), Some(Command::Next));
+            assert_eq!(shortcut("h", mode), None);
+            assert_eq!(shortcut("=", mode), Some(Command::In));
+            assert_eq!(shortcut("0", mode), Some(Command::Reset));
         }
     }
 }

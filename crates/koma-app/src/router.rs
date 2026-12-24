@@ -4,7 +4,7 @@ use koma_core::{ChapterId, ComicId};
 pub enum Route {
     #[default]
     Library,
-    FavoriteImages,
+    Favorites,
     Explore,
     Downloads,
     Settings,
@@ -26,7 +26,7 @@ impl Route {
     pub const fn label(&self) -> &'static str {
         match self {
             Self::Library | Self::ComicDetail(_) | Self::Reader { .. } => "书架",
-            Self::FavoriteImages => "收藏图片",
+            Self::Favorites => "收藏",
             Self::Explore => "探索",
             Self::Downloads => "下载",
             Self::Settings => "设置",
@@ -93,7 +93,7 @@ mod tests {
     fn traverses_all_routes_in_order_in_both_directions() {
         let mut history = NavigationHistory::default();
         let visits = [
-            Route::FavoriteImages,
+            Route::Favorites,
             Route::Explore,
             Route::Downloads,
             Route::Settings,
@@ -143,10 +143,10 @@ mod tests {
         history.back();
         history.back();
         assert!(history.can_go_back() && history.can_go_forward());
-        history.navigate(Route::FavoriteImages);
+        history.navigate(Route::Favorites);
         assert!(!history.can_go_forward());
         history.forward();
-        assert_eq!(history.current(), &Route::FavoriteImages);
+        assert_eq!(history.current(), &Route::Favorites);
         history.back();
         assert_eq!(history.current(), &Route::Explore);
         history.back();

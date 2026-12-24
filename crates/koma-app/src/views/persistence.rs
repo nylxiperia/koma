@@ -10,8 +10,8 @@ use crate::{
 };
 use gpui::{Context, Task, prelude::*};
 use koma_core::{
-    ComicId, ComicSummary, FavoriteComic, FavoriteImage, FavoriteImageId, ReadingProgress,
-    model::PageId,
+    ComicId, ComicSummary, FavoriteComic, FavoriteImage, FavoriteImageId, ReadingMode,
+    ReadingProgress, model::PageId,
 };
 use koma_storage::{AppPaths, LibraryDb, StorageResult};
 
@@ -35,6 +35,7 @@ struct LibrarySnapshot {
     downloads: anyhow::Result<Started>,
     comics: StorageResult<Vec<FavoriteComic>>,
     sources: anyhow::Result<(SourceManager, Vec<koma_core::InstalledSourceRecord>)>,
+    modes: StorageResult<HashMap<ComicId, ReadingMode>>,
     progress: StorageResult<Vec<ReadingProgress>>,
     images: StorageResult<Vec<FavoriteImage>>,
 }
@@ -173,6 +174,7 @@ impl AppShell {
                                 ),
                                 comics: db.list_favorite_comics(),
                                 sources,
+                                modes: db.list_all_comic_reading_modes(),
                                 progress: db.list_all_reading_progress(),
                                 images: db.list_favorite_images(),
                             }
@@ -251,6 +253,25 @@ impl AppShell {
                 .persistence
                 .report(format!("无法读取收藏漫画。{error}")),
         }
+        match snapshot.modes {
+            Ok(modes) => {
+                for (comic, mode) in modes {
+                    self.comic_reading_modes.entry(comic).or_insert(mode);
+                }
+                // A local scan can finish before the startup snapshot. Respect
+                // an explicit selection made while that snapshot was in flight.
+                if let Some(reader) = &mut self.reader
+                    && let Some(&mode) = self.comic_reading_modes.get(&reader.progress().comic_id)
+                    && reader.mode() != mode
+                {
+                    reader.set_mode(mode);
+                    self.schedule_progress(cx);
+                }
+            }
+            Err(error) => self
+                .persistence
+                .report(format!("无法读取漫画阅读模式。{error}")),
+        }
         match snapshot.progress {
             Ok(rows) => {
                 for row in rows {
@@ -281,7 +302,6 @@ impl AppShell {
                 .persistence
                 .report(format!("无法读取收藏图片。{error}")),
         }
-        self.sync_shelf();
     }
 
     // Await the previous operation before starting any I/O. The tail therefore
@@ -378,7 +398,6 @@ impl AppShell {
             } else {
                 self.favorite_comics.retain(|comic| &comic.summary.id != id);
             }
-            self.sync_shelf();
         }
     }
 
@@ -474,12 +493,23 @@ mod tests {
         let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
         db.upsert_reading_progress(&progress("book", 1))?;
         db.upsert_reading_progress(&progress("other", 3))?;
+        for book in ["book", "other"] {
+            db.upsert_comic_reading_mode(
+                &progress(book, 0).comic_id,
+                ReadingMode::HorizontalContinuous,
+                1,
+            )?;
+        }
 
         gpui_platform::headless().run(move |cx| {
             let store = ConfigStore::new(paths.config_file());
             let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
             // Queue shutdown before the startup task can publish its snapshot.
             let pending = shell.update(cx, |shell, cx| {
+                shell.comic_reading_modes.insert(
+                    progress("book", 0).comic_id,
+                    ReadingMode::VerticalContinuous,
+                );
                 shell.record_progress(progress("book", 2));
                 shell.take_pending_saves(cx)
             });
@@ -490,6 +520,14 @@ mod tests {
                 cx.update(|cx| {
                     let shell = shell.read(cx);
                     assert!(shell.persistence.dirty_progress.is_empty());
+                    assert_eq!(
+                        shell.comic_reading_modes[&progress("book", 0).comic_id],
+                        ReadingMode::VerticalContinuous
+                    );
+                    assert_eq!(
+                        shell.comic_reading_modes[&progress("other", 0).comic_id],
+                        ReadingMode::HorizontalContinuous
+                    );
                     for expected in [progress("book", 2), progress("other", 3)] {
                         assert_eq!(
                             shell.reading_progress.get(&expected.comic_id),

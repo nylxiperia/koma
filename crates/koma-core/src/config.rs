@@ -64,11 +64,23 @@ impl ReadingMode {
         matches!(self, Self::HorizontalContinuous | Self::VerticalContinuous)
     }
 
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HorizontalPaged => "horizontal_paged",
+            Self::HorizontalContinuous => "horizontal_continuous",
+            Self::VerticalPaged => "vertical_paged",
+            Self::VerticalContinuous => "vertical_continuous",
+        }
+    }
+
+    pub fn decode(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == value)
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
-            Self::HorizontalPaged => "横向分页",
+            Self::HorizontalPaged | Self::VerticalPaged => "分页",
             Self::HorizontalContinuous => "横向连续",
-            Self::VerticalPaged => "纵向分页",
             Self::VerticalContinuous => "纵向连续",
         }
     }
@@ -195,6 +207,19 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_mode_codes_and_labels() {
+        for (mode, label) in
+            ReadingMode::ALL
+                .into_iter()
+                .zip(["分页", "横向连续", "分页", "纵向连续"])
+        {
+            assert_eq!(ReadingMode::decode(mode.as_str()), Some(mode));
+            assert_eq!(mode.label(), label);
+        }
+        assert_eq!(ReadingMode::decode("paged"), None);
+    }
 
     #[test]
     fn reading_mode_orthogonal_transforms() {

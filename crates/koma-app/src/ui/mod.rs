@@ -11,7 +11,7 @@ use crate::theme::{TEXT_CONTROL, ThemePalette};
 
 pub use context_menu::{ContextMenu, ContextMenuExt};
 pub use sidebar::{SidebarDrag, divider, sidebar};
-pub use topbar::topbar;
+pub use topbar::{MOON_ICON, SUN_ICON, topbar};
 
 /// Shared floating surface for selectors and contextual actions.
 pub fn popover(id: &'static str, palette: ThemePalette) -> Stateful<Div> {

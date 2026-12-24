@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
-use gpui::{Pixels, Point, div, prelude::*, px, relative, rems};
+use gpui::{div, prelude::*, px, relative, rems};
 use koma_core::{ComicDetail, ComicId, DownloadStatus as Status, DownloadTask};
 
 use super::{AppShell, detail::reveal_path, pages};
 use crate::{
+    downloads::DownloadManager,
     router::Route,
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
     ui::{ContextMenu, ContextMenuExt},
@@ -67,54 +68,52 @@ impl AppShell {
         self.downloads.as_ref()?.downloaded_detail(comic)
     }
 
-    fn downloads_menu(&self, position: Point<Pixels>) -> ContextMenu {
-        let mut menu = ContextMenu::new(position);
-        let Some(manager) = &self.downloads else {
-            return menu;
-        };
-        let tasks = manager.tasks();
-        if tasks
-            .iter()
-            .any(|t| matches!(t.status, Status::Paused | Status::Failed))
-        {
-            menu = menu.item("全部继续", |shell, _, _| {
-                if let Some(m) = &shell.downloads {
-                    m.resume_all();
-                }
-            });
-        }
-        if tasks
-            .iter()
-            .any(|t| matches!(t.status, Status::Queued | Status::Downloading))
-        {
-            menu = menu.item("全部暂停", |shell, _, _| {
-                if let Some(m) = &shell.downloads {
-                    m.pause_all();
-                }
-            });
-        }
-        if tasks.iter().any(|t| t.status == Status::Failed) {
-            menu = menu.item("清理失败任务", |shell, _, _| {
-                if let Some(m) = &shell.downloads {
-                    m.clear_failed();
-                }
-            });
-        }
-        menu
-    }
-
     pub(super) fn downloads_view(
         &self,
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let viewport = div()
-            .id("downloads")
-            .size_full()
-            .context_menu(cx, Self::downloads_menu);
+        let viewport = div().id("downloads").size_full();
         let Some(manager) = self.downloads.as_ref().filter(|m| !m.tasks().is_empty()) else {
             return viewport;
         };
+        let tasks = manager.tasks();
+        let pause = tasks
+            .iter()
+            .any(|t| matches!(t.status, Status::Queued | Status::Downloading));
+        let resume = tasks
+            .iter()
+            .any(|t| matches!(t.status, Status::Paused | Status::Failed));
+        let clear = tasks.iter().any(|t| t.status == Status::Failed);
+        let action = |label: &'static str, run: fn(&DownloadManager)| {
+            pages::pill(
+                label,
+                label,
+                false,
+                palette,
+                cx.listener(move |shell, _, _, _| {
+                    if let Some(manager) = &shell.downloads {
+                        run(manager);
+                    }
+                }),
+            )
+        };
+        let controls = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .w_full()
+            .max_w(px(720.))
+            .gap(px(6.))
+            .when(pause, |el| {
+                el.child(action("全部暂停", DownloadManager::pause_all))
+            })
+            .when(resume, |el| {
+                el.child(action("全部继续", DownloadManager::resume_all))
+            })
+            .when(clear, |el| {
+                el.child(action("清理失败任务", DownloadManager::clear_failed))
+            });
         // Preserve first appearance across progress updates.
         let mut positions = HashMap::new();
         let mut groups: Vec<Vec<(usize, &DownloadTask)>> = Vec::new();
@@ -133,6 +132,7 @@ impl AppShell {
             .px(px(36.))
             .py(px(40.))
             .gap(px(36.))
+            .when(pause || resume, |el| el.child(controls))
             .children(groups.into_iter().enumerate().map(|(index, rows)| {
                 let first = rows[0].1;
                 let comic = first.comic_id.clone();
@@ -205,7 +205,6 @@ impl AppShell {
             comic_id: task.comic_id.clone(),
             chapter_id: task.chapter_id.clone(),
         };
-        let click = route.clone();
         let (comic, chapter) = (task.comic_id.clone(), task.chapter_id.clone());
         div()
             .id(("download-chapter", i))
@@ -219,11 +218,11 @@ impl AppShell {
             .when(complete, |el| {
                 el.cursor_pointer()
                     .on_click(cx.listener(move |shell, _, window, cx| {
-                        shell.navigate(click.clone(), window, cx);
+                        shell.navigate(route.clone(), window, cx);
                     }))
             })
             .context_menu(cx, move |shell, position| {
-                let mut menu = ContextMenu::new(position);
+                let menu = ContextMenu::new(position);
                 let Some(task) = shell
                     .downloads
                     .as_ref()
@@ -231,12 +230,6 @@ impl AppShell {
                 else {
                     return menu;
                 };
-                if task.status == Status::Completed {
-                    let route = route.clone();
-                    menu = menu.item("立即阅读", move |shell, window, cx| {
-                        shell.navigate(route.clone(), window, cx);
-                    });
-                }
                 menu.download_actions(task, true)
             })
             .child(

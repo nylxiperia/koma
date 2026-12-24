@@ -1,16 +1,14 @@
-use std::collections::HashSet;
-
 use gpui::{
-    Div, ImageSource, ObjectFit, PathPromptOptions, Task, Window, div, img, point, prelude::*, px,
-    rems,
+    Div, ImageSource, ObjectFit, PathPromptOptions, Task, Window, div, img, prelude::*, px, rems,
 };
-use koma_core::{ComicId, ComicSummary, PageLocation, ReadingProgress};
+use koma_core::{ComicSummary, PageLocation, ReadingProgress};
 use koma_storage::{is_supported_archive, scan_roots};
 
 use super::{
     AppShell,
     detail::OpenTarget,
     grid::{CARD_WIDTH, Grid},
+    pages,
 };
 use crate::{
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
@@ -23,23 +21,13 @@ pub(super) struct Library {
     scan: Option<Task<()>>,
     pub(super) managing: bool,
     grid: Grid,
-    favorites_only: bool,
-    visible: Vec<usize>,
     message: Option<String>,
 }
 
-impl Library {
-    // Rebuild only when the scan or filter changes, never during scrolling.
-    pub(super) fn refilter(&mut self, favorites: &HashSet<ComicId>) {
-        self.visible = self
-            .comics
-            .iter()
-            .enumerate()
-            .filter_map(|(i, comic)| {
-                (!self.favorites_only || favorites.contains(&comic.id)).then_some(i)
-            })
-            .collect();
-    }
+#[derive(Clone, Copy)]
+pub(super) enum Collection {
+    Library,
+    Favorites,
 }
 
 fn card_meta(comic: &ComicSummary, progress: Option<&ReadingProgress>, favorite: bool) -> String {
@@ -73,25 +61,6 @@ fn card_meta(comic: &ComicSummary, progress: Option<&ReadingProgress>, favorite:
 }
 
 impl AppShell {
-    pub(super) fn sync_shelf(&mut self) {
-        let comics = &mut self.library.comics;
-        comics.retain(|c| c.id.source_id.0 == koma_core::SourceId::LOCAL);
-        let mut seen = HashSet::new();
-        comics.extend(self.favorite_comics.iter().filter_map(|f| {
-            let comic = &f.summary;
-            (comic.id.source_id.0 != koma_core::SourceId::LOCAL && seen.insert(&comic.id))
-                .then(|| comic.clone())
-        }));
-        self.library.refilter(&self.favorite_comic_ids);
-    }
-
-    fn filter_library(&mut self, favorites_only: bool, cx: &mut Context<Self>) {
-        self.library.favorites_only = favorites_only;
-        self.library.refilter(&self.favorite_comic_ids);
-        self.library.grid.scroll.set_offset(point(px(0.), px(0.)));
-        cx.notify();
-    }
-
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         let roots = self.config.library_roots.clone();
         self.library.message = None;
@@ -99,7 +68,6 @@ impl AppShell {
             let comics = cx.background_spawn(async move { scan_roots(&roots) }).await;
             if let Err(error) = shell.update(cx, |shell, cx| {
                 shell.library.comics = comics;
-                shell.sync_shelf();
                 shell.library.scan = None;
                 shell.media.reset(shell.config.decode_cache_mib, cx);
                 cx.notify();
@@ -169,11 +137,95 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let library = &self.library;
+        let managing = self.library.managing;
+        let has_roots = !self.config.library_roots.is_empty();
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .children(
+                [("添加文件夹", true), ("打开压缩包", false)].map(|(label, folders)| {
+                    pages::pill(
+                        label,
+                        label,
+                        false,
+                        palette,
+                        cx.listener(move |s, _, _, cx| s.choose_paths(folders, cx)),
+                    )
+                }),
+            )
+            .child(pages::pill(
+                "refresh",
+                "刷新",
+                false,
+                palette,
+                cx.listener(|s, _, _, cx| s.refresh(cx)),
+            ))
+            .when(has_roots, |el| {
+                el.child(pages::pill(
+                    "roots",
+                    "管理目录",
+                    managing,
+                    palette,
+                    cx.listener(|s, _, _, cx| {
+                        s.library.managing = !s.library.managing;
+                        cx.notify();
+                    }),
+                ))
+            });
+        let header = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .max_w(px(960.))
+            .gap(px(16.))
+            .child(actions)
+            .when(managing && has_roots, |el| {
+                el.child(self.root_manager(palette, cx))
+            })
+            .children(self.library.message.clone());
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .pt(px(36.))
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .w_full()
+                    .px(px(32.))
+                    .child(header),
+            )
+            .child(self.comic_grid(Collection::Library, palette, window, cx))
+    }
+
+    pub(super) fn comic_grid(
+        &mut self,
+        collection: Collection,
+        palette: ThemePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let (id, count, layout) = match collection {
+            Collection::Library => ("library", self.library.comics.len(), &self.library.grid),
+            Collection::Favorites => (
+                "favorite-comics",
+                self.favorite_comics.len(),
+                &self.gallery.comics,
+            ),
+        };
+        let comic_at = |i: usize| match collection {
+            Collection::Library => &self.library.comics[i],
+            Collection::Favorites => &self.favorite_comics[i].summary,
+        };
         let line = (self.config.font.base_size_px * 1.4).ceil();
         let card_height = (CARD_WIDTH * 1.4).ceil() + 12. + 2. * line;
-        let grid = library.grid.visible(library.visible.len(), card_height);
-        let comic_at = |i: usize| &library.comics[library.visible[i]];
+        let grid = layout.visible(count, card_height);
         let locations = grid
             .cards
             .clone()
@@ -182,164 +234,94 @@ impl AppShell {
             .collect::<Vec<_>>();
         self.media.thumbnails(&locations, window, cx);
 
-        let empty = library.visible.is_empty();
-        let roots = &self.config.library_roots;
-        let mut column = div()
+        let content = grid.rows(card_height, |i| {
+            let comic = comic_at(i);
+            let meta = card_meta(
+                comic,
+                self.reading_progress.get(&comic.id),
+                self.favorite_comic_ids.contains(&comic.id),
+            );
+            let id = comic.id.clone();
+            let target = comic.clone();
+            button(
+                ("comic", i),
+                comic.title.clone(),
+                palette,
+                true,
+                cx.listener(move |shell, _, window, cx| {
+                    shell.open_comic(id.clone(), OpenTarget::Browse, window, cx);
+                }),
+            )
+            .context_menu(cx, move |shell, position| {
+                let id = &target.id;
+                let browse = id.clone();
+                let mut menu =
+                    ContextMenu::new(position).item("查看章节", move |shell, window, cx| {
+                        shell.open_comic(browse.clone(), OpenTarget::Detail, window, cx);
+                    });
+                if shell.reading_progress.contains_key(id) {
+                    let start = id.clone();
+                    menu = menu.item("从头阅读", move |shell, window, cx| {
+                        shell.open_comic(start.clone(), OpenTarget::FirstChapter, window, cx);
+                    });
+                }
+                menu.favorite_comic(shell, target.clone())
+                    .reveal_comic(id.clone())
+            })
+            .flex_col()
+            .items_start()
+            .rounded(px(10.))
+            .w(px(CARD_WIDTH))
+            .h(px(card_height))
+            .line_height(px(line))
+            .gap(px(4.))
+            .child(self.cover(comic.cover.as_ref(), CARD_WIDTH, palette))
+            .child(
+                div()
+                    .mt(px(4.))
+                    .w_full()
+                    .truncate()
+                    .text_size(rems(TEXT_BODY))
+                    .child(comic.title.clone()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_color(palette.muted)
+                    .text_size(rems(TEXT_CONTROL))
+                    .child(meta),
+            )
+            .into_any_element()
+        });
+        let column = div()
             .flex()
             .flex_col()
             .flex_none()
-            .flex_grow(1.)
             .w_full()
             .max_w(px(960.))
-            .gap(px(20.));
-        if library.favorites_only {
-            column = column.child(
-                div().flex().child(
-                    button(
-                        "all-comics",
-                        "全部漫画",
-                        palette,
-                        true,
-                        cx.listener(|shell, _, _, cx| {
-                            shell.filter_library(false, cx);
-                        }),
-                    )
-                    .px(px(10.))
-                    .h(px(26.))
-                    .bg(palette.surface)
-                    .text_color(palette.muted)
-                    .text_size(rems(TEXT_CONTROL))
-                    .child("仅看收藏  ×"),
-                ),
-            );
-        }
-        if library.managing && !roots.is_empty() {
-            column = column.child(self.root_manager(palette, cx));
-        }
-        column = column.children(library.message.clone());
-
-        let content = if empty {
-            div().flex_1()
-        } else {
-            column = library
-                .grid
-                .measure(column, cx, |shell| &mut shell.library.grid);
-            grid.rows(card_height, |i| {
-                let comic = comic_at(i);
-                let meta = card_meta(
-                    comic,
-                    self.reading_progress.get(&comic.id),
-                    self.favorite_comic_ids.contains(&comic.id),
-                );
-                let id = comic.id.clone();
-                let target = comic.clone();
-                button(
-                    ("comic", i),
-                    comic.title.clone(),
-                    palette,
-                    true,
-                    cx.listener(move |shell, _, window, cx| {
-                        shell.open_comic(id.clone(), OpenTarget::Browse, window, cx);
-                    }),
-                )
-                .context_menu(cx, move |shell, position| {
-                    let id = &target.id;
-                    let resume = shell.reading_progress.contains_key(id);
-                    let mut menu = ContextMenu::new(position);
-                    if resume {
-                        let id = id.clone();
-                        menu = menu.item("继续阅读", move |shell, window, cx| {
-                            shell.open_comic(id.clone(), OpenTarget::Browse, window, cx);
-                        });
-                    }
-                    let start = id.clone();
-                    let browse = id.clone();
-                    menu.item(
-                        if resume {
-                            "从头阅读"
-                        } else {
-                            "开始阅读"
-                        },
-                        move |shell, window, cx| {
-                            shell.open_comic(start.clone(), OpenTarget::FirstChapter, window, cx);
-                        },
-                    )
-                    .item("查看章节", move |shell, window, cx| {
-                        shell.open_comic(browse.clone(), OpenTarget::Detail, window, cx);
-                    })
-                    .favorite_comic(shell, target.clone())
-                    .separator()
-                    .reveal_comic(id.clone())
-                })
-                .flex_col()
-                .items_start()
-                .rounded(px(10.))
-                .w(px(CARD_WIDTH))
-                .h(px(card_height))
-                .line_height(px(line))
-                .gap(px(4.))
-                .child(self.cover(comic.cover.as_ref(), CARD_WIDTH, palette))
-                .child(
-                    div()
-                        .mt(px(4.))
-                        .w_full()
-                        .truncate()
-                        .text_size(rems(TEXT_BODY))
-                        .child(comic.title.clone()),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .truncate()
-                        .text_color(palette.muted)
-                        .text_size(rems(TEXT_CONTROL))
-                        .child(meta),
-                )
-                .into_any_element()
-            })
-        };
+            .child(content);
         div()
-            .id("library")
-            .context_menu(cx, |shell, position| {
-                let mut menu = ContextMenu::new(position)
-                    .item(
-                        if shell.library.favorites_only {
-                            "全部漫画"
-                        } else {
-                            "仅看收藏"
-                        },
-                        |shell, _, cx| {
-                            shell.filter_library(!shell.library.favorites_only, cx);
-                        },
-                    )
-                    .separator()
-                    .item("添加文件夹", |shell, _, cx| {
-                        shell.choose_paths(true, cx);
-                    })
-                    .item("打开压缩包", |shell, _, cx| {
-                        shell.choose_paths(false, cx);
-                    })
-                    .separator();
-                if !shell.config.library_roots.is_empty() {
-                    menu = menu.item("管理导入目录", |shell, _, _| {
-                        shell.library.managing = !shell.library.managing;
-                        if shell.library.managing {
-                            shell.library.grid.scroll.set_offset(point(px(0.), px(0.)));
-                        }
-                    });
-                }
-                menu.item("刷新书架", |shell, _, cx| shell.refresh(cx))
-            })
+            .id(id)
             .flex()
             .flex_col()
             .items_center()
+            .w_full()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .track_scroll(&library.grid.scroll)
+            .track_scroll(&layout.scroll)
             .px(px(32.))
-            .py(px(40.))
-            .child(column.child(content))
+            .pt(px(20.))
+            .pb(px(40.))
+            .child(layout.measure(
+                column,
+                cx,
+                match collection {
+                    Collection::Library => |shell| &mut shell.library.grid,
+                    Collection::Favorites => |shell| &mut shell.gallery.comics,
+                },
+            ))
     }
 
     fn root_manager(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
@@ -451,10 +433,10 @@ impl AppShell {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use koma_core::{ChapterId, SourceId};
+    use koma_core::{ChapterId, ComicId, SourceId};
 
     #[test]
-    fn filtered_shelf_intersects_scan_and_keeps_progress_in_one_caption() {
+    fn card_caption_combines_progress_and_favorite_status() {
         let make = |name: &str| ComicSummary {
             id: ComicId {
                 source_id: SourceId::local(),
@@ -465,29 +447,15 @@ mod tests {
             cover: None,
             tags: vec![],
         };
-        let mut library = Library {
-            comics: vec![make("a"), make("b"), make("c")],
-            favorites_only: true,
-            ..Library::default()
-        };
-        let favorites = HashSet::from([make("removed").id, make("b").id]);
-        library.refilter(&favorites);
-        assert_eq!(library.visible, [1]);
+        let comic = make("b");
         let progress = ReadingProgress {
-            comic_id: make("b").id,
+            comic_id: comic.id.clone(),
             chapter_id: ChapterId(".".into()),
             page_index: 13,
             scroll_fraction: 0.25,
             updated_at_unix: 1,
         };
-        assert_eq!(
-            card_meta(&library.comics[1], Some(&progress), true),
-            "♥  14/28 页"
-        );
-        library.refilter(&HashSet::new());
-        assert_eq!(library.visible, [] as [usize; 0]);
-        library.favorites_only = false;
-        library.refilter(&favorites);
-        assert_eq!(library.visible, [0, 1, 2]);
+        assert_eq!(card_meta(&comic, Some(&progress), true), "♥  14/28 页");
+        assert_eq!(card_meta(&comic, None, false), "28 页");
     }
 }

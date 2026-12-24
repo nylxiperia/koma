@@ -11,7 +11,6 @@ pub struct ReaderSnapshot {
     pub total_pages: usize,
     pub mode: ReadingMode,
     pub zoom: f32,
-    pub hud_visible: bool,
 }
 
 /// Pure, UI-independent state machine for the comic reader.
@@ -23,7 +22,6 @@ pub struct ReaderState {
     total_pages: usize,
     mode: ReadingMode,
     zoom: f32,
-    hud_visible: bool,
 }
 
 impl ReaderState {
@@ -50,7 +48,6 @@ impl ReaderState {
             total_pages,
             mode,
             zoom: 1.0,
-            hud_visible: true,
         }
     }
 
@@ -62,7 +59,6 @@ impl ReaderState {
             total_pages: self.total_pages,
             mode: self.mode,
             zoom: self.zoom,
-            hud_visible: self.hud_visible,
         }
     }
 
@@ -80,10 +76,6 @@ impl ReaderState {
 
     pub const fn zoom(&self) -> f32 {
         self.zoom
-    }
-
-    pub const fn hud_visible(&self) -> bool {
-        self.hud_visible
     }
 
     /// Advances by one page. Returns `true` if the page changed.
@@ -135,10 +127,6 @@ impl ReaderState {
 
     pub fn reset_zoom(&mut self) {
         self.zoom = 1.0;
-    }
-
-    pub fn toggle_hud(&mut self) {
-        self.hud_visible = !self.hud_visible;
     }
 
     /// Computes page indices to keep decoded in memory, ordered by priority:

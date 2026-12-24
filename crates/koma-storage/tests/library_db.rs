@@ -8,7 +8,7 @@ use std::{
 
 use koma_core::{
     ChapterId, ComicId, ComicSummary, CoreError, DownloadStatus, DownloadTask, FavoriteComic,
-    InstalledSourceRecord, PageLocation, ReadingProgress, SourceId, SourceStateStore,
+    InstalledSourceRecord, PageLocation, ReadingMode, ReadingProgress, SourceId, SourceStateStore,
 };
 use koma_storage::{
     AppPaths, FavoriteImageMeta, LibraryDb, StorageError, StorageResult, content_hash_hex,
@@ -60,7 +60,7 @@ fn open_creates_wal_schema_once_and_preserves_rows() -> TestResult {
     let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     assert_eq!(mode, "wal");
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     for name in [
         "idx_favorite_comics_added",
         "idx_reading_progress_updated",
@@ -93,14 +93,14 @@ fn failed_migration_rolls_back_and_newer_schemas_are_preserved() -> TestResult {
         |r| r.get(0),
     )?;
     assert_eq!(tables, 1);
-    conn.execute_batch("PRAGMA user_version = 3;")?;
+    conn.execute_batch("PRAGMA user_version = 4;")?;
     assert!(matches!(
         open(&paths),
-        Err(StorageError::UnsupportedSchema(3))
+        Err(StorageError::UnsupportedSchema(4))
     ));
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        3
+        4
     );
     Ok(())
 }
@@ -397,7 +397,7 @@ fn migrate_v1_preserves_library_and_adds_source_state() -> TestResult {
     open(&paths)?.add_favorite_comic(&saved)?;
     Connection::open(paths.library_db())?.execute_batch(
         "DROP TABLE installed_sources; DROP TABLE source_settings; DROP TABLE source_kv;
-         DROP TABLE download_tasks; PRAGMA user_version=1;",
+         DROP TABLE download_tasks; DROP TABLE comic_reading_modes; PRAGMA user_version=1;",
     )?;
     // A conflict late in the migration must roll back earlier v2 tables.
     let connection = Connection::open(paths.library_db())?;
@@ -495,5 +495,67 @@ fn installed_sources_and_download_tasks_round_trip() -> TestResult {
     assert!(!db.remove_download_task(&comic_id("b"), &task.chapter_id)?);
     assert!(db.remove_download_task(&task.comic_id, &task.chapter_id)?);
     assert_eq!(db.list_download_tasks()?, []);
+    Ok(())
+}
+
+#[test]
+fn v3_conflict_rolls_back_intermediate_v2_tables() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::under_root(tmp.path());
+    let saved = comic("local", "Book", 1);
+    open(&paths)?.add_favorite_comic(&saved)?;
+    let conn = Connection::open(paths.library_db())?;
+    // Leave a conflicting v3 table so the migration fails after all v2 steps.
+    conn.execute_batch(
+        "DROP TABLE installed_sources; DROP TABLE source_settings; DROP TABLE source_kv;
+         DROP TABLE download_tasks; PRAGMA user_version=1;",
+    )?;
+    assert!(matches!(open(&paths), Err(StorageError::Database(_))));
+    assert_eq!(
+        conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
+        1
+    );
+    conn.execute_batch("DROP TABLE comic_reading_modes;")?;
+    let db = open(&paths)?;
+    assert_eq!(db.list_favorite_comics()?, [saved]);
+    assert!(db.list_all_comic_reading_modes()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn migrate_v2_preserves_source_state_and_stores_modes_per_comic() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::under_root(tmp.path());
+    open(&paths)?.save_data("demo", "key", &true.into())?;
+    let conn = Connection::open(paths.library_db())?;
+    conn.execute_batch("DROP TABLE comic_reading_modes; PRAGMA user_version=2;")?;
+    let db = open(&paths)?;
+    assert_eq!(
+        conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        3
+    );
+    assert_eq!(db.load_data("demo", "key")?, Some(true.into()));
+    let local = comic_id("local");
+    let remote = comic_id("demo");
+    assert_eq!(db.get_comic_reading_mode(&local)?, None);
+    db.upsert_comic_reading_mode(&remote, ReadingMode::VerticalPaged, 1)?;
+    for (i, mode) in ReadingMode::ALL.into_iter().enumerate() {
+        db.upsert_comic_reading_mode(&local, mode, i64::try_from(i)?)?;
+        assert_eq!(db.get_comic_reading_mode(&local)?, Some(mode));
+        assert_eq!(serde_json::to_value(mode)?, mode.as_str());
+    }
+    drop(db);
+    let modes = open(&paths)?.list_all_comic_reading_modes()?;
+    assert_eq!(modes.len(), 2);
+    assert_eq!(modes[&local], ReadingMode::VerticalContinuous);
+    assert_eq!(modes[&remote], ReadingMode::VerticalPaged);
+    assert_eq!(
+        conn.query_row(
+            "SELECT updated_at_unix FROM comic_reading_modes WHERE source_id='local'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        3
+    );
     Ok(())
 }

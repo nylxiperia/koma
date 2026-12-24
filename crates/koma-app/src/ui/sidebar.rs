@@ -159,7 +159,7 @@ pub fn sidebar(
         .children(
             [
                 Route::Library,
-                Route::FavoriteImages,
+                Route::Favorites,
                 Route::Explore,
                 Route::Downloads,
             ]
@@ -174,9 +174,7 @@ fn route_icon(route: &Route) -> &'static str {
         Route::Library | Route::ComicDetail(_) | Route::Reader { .. } => {
             "M3 4h4v16H3z M10 4h3v16h-3z M16 5l4 15 M3 8h4 M10 16h3"
         }
-        Route::FavoriteImages => {
-            "M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2z M3 17l5-5 4 4 4-5 5 6 M11 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0"
-        }
+        Route::Favorites => "M6 3h12q1 0 1 1v17l-7-5-7 5V4q0-1 1-1z",
         Route::Explore => "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0 M16.5 7.5l-3 6-6 3 3-6z",
         Route::Downloads => "M12 3v12 M7 10l5 5 5-5 M4 15v4q0 1 1 1h14q1 0 1-1v-4",
         Route::Settings => {

@@ -86,11 +86,14 @@ fn migrate(connection: &mut Connection) -> StorageResult<()> {
                 ON favorite_images(source_id, comic_raw_id, chapter_id, page_index);
             PRAGMA user_version = 1;",
         )?,
-        1 | 2 => {}
+        1..=3 => {}
         _ => return Err(StorageError::UnsupportedSchema(version)),
     }
     if version < 2 {
         tx.execute_batch(sources::SCHEMA_V2)?;
+    }
+    if version < 3 {
+        tx.execute_batch(sources::SCHEMA_V3)?;
     }
     tx.commit()?;
     Ok(())
@@ -114,7 +117,7 @@ impl LibraryDb {
         connection.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
         let current_version: i64 =
             connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if current_version > 2 {
+        if current_version > 3 {
             return Err(StorageError::UnsupportedSchema(current_version));
         }
 

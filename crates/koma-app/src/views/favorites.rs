@@ -5,6 +5,7 @@ use super::{
     AppShell,
     detail::OpenTarget,
     grid::{CARD_WIDTH, Grid},
+    library::Collection,
     pages,
     reader::fitted,
 };
@@ -13,8 +14,17 @@ use crate::{
     ui::{ContextMenu, ContextMenuExt, button, icon},
 };
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FavoritesTab {
+    #[default]
+    Comics,
+    Images,
+}
+
 #[derive(Default)]
 pub(super) struct Gallery {
+    tab: FavoritesTab,
+    pub(super) comics: Grid,
     grid: Grid,
     pub(super) lightbox: Option<usize>,
 }
@@ -33,17 +43,8 @@ fn location(image: &FavoriteImage) -> PageLocation {
     }
 }
 
-fn plate_menu(image: &FavoriteImage, position: Point<Pixels>, in_lightbox: bool) -> ContextMenu {
+fn plate_menu(image: &FavoriteImage, position: Point<Pixels>) -> ContextMenu {
     let mut menu = ContextMenu::new(position);
-    if in_lightbox {
-        menu = menu.item("关闭预览", |shell, _, cx| shell.preview(None, cx));
-    } else {
-        let id = image.id.clone();
-        menu = menu.item("查看大图", move |shell, _, cx| {
-            let index = shell.favorite_images.iter().position(|img| img.id == id);
-            shell.preview(index, cx);
-        });
-    }
     if let Some(page) = source_page(image) {
         menu = menu.item("跳回原漫画此页", move |shell, window, cx| {
             shell.preview(None, cx);
@@ -138,6 +139,50 @@ impl AppShell {
             self.media.pages(None, &[&key], &[], window, cx);
             return self.lightbox(image, &key, palette, window, cx);
         }
+        let tabs = pages::segmented(
+            [
+                ("漫画", FavoritesTab::Comics),
+                ("图片", FavoritesTab::Images),
+            ],
+            self.gallery.tab,
+            palette,
+            cx,
+            |shell, tab, cx| {
+                shell.gallery.tab = tab;
+                cx.notify();
+            },
+        );
+        let content = match self.gallery.tab {
+            FavoritesTab::Comics => self
+                .comic_grid(Collection::Favorites, palette, window, cx)
+                .into_any_element(),
+            FavoritesTab::Images => self.image_grid(palette, window, cx).into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .flex_1()
+            .min_h_0()
+            .pt(px(36.))
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .w_full()
+                    .flex_none()
+                    .px(px(32.))
+                    .child(div().flex().w_full().max_w(px(960.)).child(tabs)),
+            )
+            .child(content)
+    }
+
+    fn image_grid(
+        &mut self,
+        palette: ThemePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         if self.favorite_images.is_empty() {
             self.media.thumbnails(&[], window, cx);
             return div().size_full();
@@ -178,7 +223,7 @@ impl AppShell {
                     shell.preview(Some(i), cx);
                 }),
             )
-            .context_menu(cx, move |_, position| plate_menu(&target, position, false))
+            .context_menu(cx, move |_, position| plate_menu(&target, position))
             .flex_col()
             .rounded(px(10.))
             .w(px(CARD_WIDTH))
@@ -210,7 +255,7 @@ impl AppShell {
             .max_w(px(960.))
             .gap(px(20.))
             .child(rows);
-        div().size_full().flex().child(
+        div().w_full().min_h_0().flex_1().flex().child(
             div()
                 .id("plates")
                 .flex()
@@ -221,7 +266,8 @@ impl AppShell {
                 .overflow_y_scroll()
                 .track_scroll(&grid.scroll)
                 .px(px(32.))
-                .py(px(40.))
+                .pt(px(20.))
+                .pb(px(40.))
                 .child(grid.measure(column, cx, |shell| &mut shell.gallery.grid)),
         )
     }
@@ -243,7 +289,7 @@ impl AppShell {
             .flex()
             .justify_center()
             .items_center()
-            .context_menu(cx, move |_, position| plate_menu(&target, position, true))
+            .context_menu(cx, move |_, position| plate_menu(&target, position))
             .child(
                 div()
                     .absolute()
@@ -270,7 +316,7 @@ impl AppShell {
                 page.paint(
                     div()
                         .occlude()
-                        .context_menu(cx, move |_, position| plate_menu(&target, position, true))
+                        .context_menu(cx, move |_, position| plate_menu(&target, position))
                         .flex_none()
                         .w(px(fit.width))
                         .h(px(fit.height)),

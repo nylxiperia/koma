@@ -280,10 +280,6 @@ impl AppShell {
                 shell.opening = None;
                 match result {
                     Ok((comic, chapter, pages)) if !pages.is_empty() => {
-                        let title = shell
-                            .detail
-                            .as_ref()
-                            .map_or_else(String::new, |detail| reader_title(detail, &chapter));
                         let saved = shell
                             .reading_progress
                             .get(&comic)
@@ -297,14 +293,12 @@ impl AppShell {
                             cx.notify();
                             return;
                         }
-                        shell.reader = Some(ReaderView::new(
-                            comic,
-                            chapter,
-                            title,
-                            pages,
-                            shell.config.default_reading_mode,
-                            position,
-                        ));
+                        let mode = shell
+                            .comic_reading_modes
+                            .get(&comic)
+                            .copied()
+                            .unwrap_or(shell.config.default_reading_mode);
+                        shell.reader = Some(ReaderView::new(comic, chapter, pages, mode, position));
                         shell.schedule_progress(cx);
                     }
                     Ok(_) => shell.open_error = Some("本话没有可阅读的页面。".into()),
@@ -343,6 +337,12 @@ impl AppShell {
         let cover = detail.and_then(|d| d.summary.cover.as_ref());
         self.media
             .thumbnails(&cover.into_iter().collect::<Vec<_>>(), window, cx);
+        self.detail_content(palette, cx)
+    }
+
+    fn detail_content(&self, palette: ThemePalette, cx: &Context<Self>) -> impl IntoElement {
+        let detail = self.detail.as_ref();
+        let cover = detail.and_then(|d| d.summary.cover.as_ref());
         let viewport = div()
             .id("detail")
             .flex_1()
@@ -355,15 +355,21 @@ impl AppShell {
             .py(px(40.));
         let Some(detail) = detail else {
             return viewport
-                .context_menu(cx, |_, position| {
-                    ContextMenu::new(position)
-                        .item("刷新详情", |shell, _, cx| shell.refresh_detail(cx))
-                })
+                .gap(px(12.))
                 .child(
                     self.open_error
                         .clone()
                         .unwrap_or_else(|| "正在加载…".into()),
-                );
+                )
+                .when(self.open_error.is_some(), |el| {
+                    el.child(pages::pill(
+                        "retry-detail",
+                        "重试",
+                        false,
+                        palette,
+                        cx.listener(|s, _, _, cx| s.refresh_detail(cx)),
+                    ))
+                });
         };
         let id = &detail.summary.id;
         let groups = chapter_groups(&detail.chapters);
@@ -384,48 +390,20 @@ impl AppShell {
             .map(|p| &p.chapter_id)
             .or_else(|| chapters.clone().next().map(|c| &c.id))
             .map(|chapter| chapter_route(id, chapter));
-        let primary = route.clone();
-        let viewport = viewport.context_menu(cx, move |shell, position| {
-            let mut menu = ContextMenu::new(position);
-            if let Some(detail) = &shell.detail {
-                let id = &detail.summary.id;
-                if let Some(route) = primary.clone() {
-                    menu = menu.item(label, move |shell, window, cx| {
-                        shell.navigate(route.clone(), window, cx);
-                    });
-                }
-                menu = menu.favorite_comic(shell, detail.summary.clone());
-                if id.source_id.0 != SourceId::LOCAL {
-                    return menu
-                        .item("刷新详情", |shell, _, cx| shell.refresh_detail(cx))
-                        .item("下载全部章节", |shell, _, _| {
-                            if let (Some(manager), Some(detail)) = (&shell.downloads, &shell.detail)
-                            {
-                                let groups = chapter_groups(&detail.chapters);
-                                let selected = groups.get(shell.chapter_group).copied().flatten();
-                                manager.enqueue_chapters(
-                                    &detail.summary,
-                                    detail
-                                        .chapters
-                                        .iter()
-                                        .filter(|c| c.group.as_deref() == selected),
-                                );
-                            }
-                        });
-                }
-                menu = menu
-                    .item("返回书架", |shell, window, cx| {
-                        shell.navigate(Route::Library, window, cx);
-                    })
-                    .separator()
-                    .reveal_comic(id.clone());
-            }
-            menu
+        let online = id.source_id.0 != SourceId::LOCAL;
+        let viewport = viewport.when(!online, |el| {
+            let comic = id.clone();
+            el.context_menu(cx, move |_, position| {
+                ContextMenu::new(position).reveal_comic(comic.clone())
+            })
         });
         let toggle = detail.summary.clone();
         let favorite_label = if favorite { "已收藏" } else { "收藏" };
         let actions = div()
             .flex()
+            .flex_wrap()
+            .items_center()
+            .max_w_full()
             .gap(px(8.))
             .text_size(rems(TEXT_CONTROL))
             .child(
@@ -459,7 +437,41 @@ impl AppShell {
                 .bg(palette.surface)
                 .aria_selected(favorite)
                 .child(favorite_label),
-            );
+            )
+            .when(online, |el| {
+                el.child(
+                    button(
+                        "download-all",
+                        "下载全部",
+                        palette,
+                        self.downloads.is_some() && chapters.clone().next().is_some(),
+                        cx.listener(|shell, _, _, _| {
+                            if let (Some(manager), Some(detail)) = (&shell.downloads, &shell.detail)
+                            {
+                                let groups = chapter_groups(&detail.chapters);
+                                let selected = groups.get(shell.chapter_group).copied().flatten();
+                                manager.enqueue_chapters(
+                                    &detail.summary,
+                                    detail
+                                        .chapters
+                                        .iter()
+                                        .filter(|c| c.group.as_deref() == selected),
+                                );
+                            }
+                        }),
+                    )
+                    .h(px(28.))
+                    .px(px(12.))
+                    .child("下载全部"),
+                )
+                .child(pages::pill(
+                    "refresh-detail",
+                    "刷新",
+                    false,
+                    palette,
+                    cx.listener(|s, _, _, cx| s.refresh_detail(cx)),
+                ))
+            });
         let summary = div()
             .flex()
             .items_center()
@@ -516,14 +528,8 @@ impl AppShell {
                         return ContextMenu::new(position);
                     };
                     let comic = &detail.summary.id;
-                    let route = chapter_route(comic, &chapter_id);
-                    let menu = ContextMenu::new(position).item(
-                        "阅读此话",
-                        move |shell, window, cx| {
-                            shell.navigate(route.clone(), window, cx);
-                        },
-                    );
-                    if comic.source_id.0 == SourceId::LOCAL {
+                    let menu = ContextMenu::new(position);
+                    if !online {
                         return menu;
                     }
                     if let Some(task) = shell
@@ -547,11 +553,6 @@ impl AppShell {
                 .px(px(8.))
                 .gap(px(20.))
                 .child(
-                    pages::mono(&self.settings)
-                        .text_color(palette.muted)
-                        .child(format!("{:03}", i + 1)),
-                )
-                .child(
                     div()
                         .flex_1()
                         .min_w_0()
@@ -560,28 +561,27 @@ impl AppShell {
                         .child(chapter.title.clone()),
                 )
                 .child(
-                    pages::mono(&self.settings)
+                    div()
+                        .flex_none()
+                        .text_size(rems(TEXT_CONTROL))
                         .text_color(palette.muted)
                         .children(
                             if let Some(p) = progress.filter(|p| p.chapter_id == chapter.id) {
-                                Some(format!("上次读到 · p. {}", p.page_index.saturating_add(1)))
+                                Some(format!("上次读到第 {} 页", p.page_index.saturating_add(1)))
                             } else {
                                 chapter.page_count.map(|n| format!("{n}p"))
                             },
                         ),
                 )
-                .when(
-                    id.source_id.0 != SourceId::LOCAL && chapter.is_downloaded,
-                    |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .text_size(rems(TEXT_CONTROL))
-                                .text_color(palette.muted)
-                                .child("已下载"),
-                        )
-                    },
-                )
+                .when(online && chapter.is_downloaded, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_size(rems(TEXT_CONTROL))
+                            .text_color(palette.muted)
+                            .child("已下载"),
+                    )
+                })
             }));
         viewport.child(
             div()
@@ -626,16 +626,6 @@ impl AppShell {
                 .child(contents),
         )
     }
-}
-
-fn reader_title(detail: &ComicDetail, chapter: &ChapterId) -> String {
-    let title = &detail.summary.title;
-    if let Some(part) = detail.chapters.iter().find(|c| &c.id == chapter)
-        && &part.title != title
-    {
-        return format!("{title} / {}", part.title);
-    }
-    title.clone()
 }
 
 #[cfg(test)]
@@ -748,7 +738,6 @@ mod tests {
 
     #[test]
     fn detail_view_renders_populated_comic_without_panicking() -> anyhow::Result<()> {
-        use gpui::{WindowOptions, prelude::*};
         use koma_core::AppConfig;
         use koma_storage::{AppPaths, ConfigStore};
 
@@ -791,45 +780,46 @@ mod tests {
         };
         gpui_platform::headless().run(move |cx| {
             let store = ConfigStore::new(paths.config_file());
-            let opening = cx.open_window(WindowOptions::default(), move |window, cx| {
-                let shell = cx.new(|cx| {
-                    let mut shell = AppShell::new(AppConfig::default(), store, &paths, cx);
-                    shell.history.navigate(Route::ComicDetail(id));
-                    shell.detail = Some(detail);
-                    shell
-                });
-                let preview = shell.clone();
-                let handle = window.window_handle();
-                cx.spawn(async move |cx| {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        preview.update(cx, |shell, cx| {
-                            let _ = shell.detail_view(
-                                ThemePalette::from(shell.config.theme),
-                                window,
-                                cx,
-                            );
-                        });
-                    });
-                    let pending = preview.update(cx, AppShell::take_pending_saves);
-                    for task in pending.into_iter().flatten() {
-                        task.await;
-                    }
-                    let cleanup = preview.update(cx, AppShell::close_services);
-                    cleanup.await;
-                    cx.update(|cx| cx.quit());
-                })
-                .detach();
-                shell
+            let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
+            // Headless GPUI cannot create a native window. Build the elements directly
+            // so a second hover style on a button actually fails this test.
+            shell.update(cx, |s, cx| {
+                s.history.navigate(Route::ComicDetail(id.clone()));
+                s.reading_progress.insert(
+                    id.clone(),
+                    ReadingProgress {
+                        comic_id: id,
+                        chapter_id: ChapterId("ch1".into()),
+                        page_index: 2,
+                        scroll_fraction: 0.,
+                        updated_at_unix: 1,
+                    },
+                );
+                let palette = ThemePalette::from(s.config.theme);
+                s.detail = Some(detail.clone());
+                let _ = s.detail_content(palette, cx);
+                let mut local = detail;
+                local.summary.id.source_id = SourceId::local();
+                s.detail = Some(local);
+                let _ = s.detail_content(palette, cx);
+                s.detail = None;
+                s.open_error = Some("加载失败".into());
+                let _ = s.detail_content(palette, cx);
             });
             cx.spawn(async move |cx| {
-                if let Err(error) = opening.await {
-                    eprintln!("Opening headless detail window: {error}");
-                    cx.update(|cx| cx.quit());
+                for task in shell
+                    .update(cx, AppShell::take_pending_saves)
+                    .into_iter()
+                    .flatten()
+                {
+                    task.await;
                 }
+                shell.update(cx, AppShell::close_services).await;
+                cx.update(|cx| cx.quit());
             })
             .detach();
         });
-        let _ = std::fs::remove_dir_all(root);
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 }

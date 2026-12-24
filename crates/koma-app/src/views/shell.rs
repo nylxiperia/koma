@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{FocusHandle, KeyDownEvent, Task, Window, div, prelude::*, px, rems};
-use koma_core::{AppConfig, ComicDetail, ComicId, FavoriteComic, FavoriteImage, ReadingProgress};
+use koma_core::{
+    AppConfig, ComicDetail, ComicId, FavoriteComic, FavoriteImage, ReadingMode, ReadingProgress,
+};
 use koma_storage::{AppPaths, ConfigStore};
 
 use super::{
@@ -39,6 +41,7 @@ pub struct AppShell {
     pub(super) installed_fonts: Vec<String>,
     pub(super) settings: pages::SettingsState,
     pub(super) favorite_comic_ids: HashSet<ComicId>,
+    pub(super) comic_reading_modes: HashMap<ComicId, ReadingMode>,
     pub(super) reading_progress: HashMap<ComicId, ReadingProgress>,
     pub(super) favorite_images: Vec<FavoriteImage>,
     pub(super) gallery: Gallery,
@@ -77,6 +80,7 @@ impl AppShell {
             settings: pages::SettingsState::new(cx, &installed_fonts),
             installed_fonts,
             favorite_comic_ids: HashSet::new(),
+            comic_reading_modes: HashMap::new(),
             reading_progress: HashMap::new(),
             favorite_images: Vec::new(),
             gallery: Gallery::default(),
@@ -109,10 +113,6 @@ impl AppShell {
 
     pub fn change_config(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut AppConfig)) {
         change(&mut self.config);
-        if let Some(reader) = &mut self.reader {
-            reader.set_mode(self.config.default_reading_mode);
-            self.schedule_progress(cx);
-        }
         cx.notify();
 
         // ConfigStore uses one temporary file. Serialize writes off the UI thread
@@ -161,7 +161,8 @@ impl AppShell {
         self.context_menu.dismiss();
         self.library.managing = false;
         self.settings.close_picker();
-        self.explore.close_panel();
+        self.explore.picker_open = false;
+        self.settings.sources.reset();
         self.gallery.lightbox = None;
         self.sidebar_drag = None;
     }
@@ -222,13 +223,16 @@ impl Render for AppShell {
         let palette = ThemePalette::from(self.config.theme);
         window.set_rem_size(px(self.config.font.base_size_px));
         let reading = matches!(self.history.current(), Route::Reader { .. });
+        if !reading {
+            self.media.reader_thumbnails(None, &[], window, cx);
+        }
         let collapsed = self.config.sidebar_collapsed;
         let width = self
             .sidebar_drag
             .as_ref()
             .map_or(self.config.sidebar_width_px, ui::SidebarDrag::width);
         let content = match self.history.current() {
-            Route::FavoriteImages => self.favorites_view(palette, window, cx).into_any_element(),
+            Route::Favorites => self.favorites_view(palette, window, cx).into_any_element(),
             Route::Explore => self.explore_view(palette, window, cx).into_any_element(),
             Route::Library => self.library_view(palette, window, cx).into_any_element(),
             Route::ComicDetail(_) => self.detail_view(palette, window, cx).into_any_element(),
@@ -242,7 +246,6 @@ impl Render for AppShell {
                 pages::page(self, palette, window, cx).into_any_element()
             }
         };
-        let show_bar = self.reader.as_ref().is_none_or(ReaderView::hud_visible);
         let main = div()
             .flex()
             .flex_col()
@@ -252,10 +255,7 @@ impl Render for AppShell {
             .overflow_hidden()
             .child(content)
             .when(
-                matches!(
-                    self.history.current(),
-                    Route::Library | Route::FavoriteImages
-                ),
+                matches!(self.history.current(), Route::Library | Route::Favorites),
                 |el| {
                     el.when_some(self.open_status(), |el, text| {
                         el.child(
@@ -330,6 +330,11 @@ impl Render for AppShell {
                     && event.keystroke.key == "escape"
                 {
                     shell.escape_explore(window, cx);
+                } else if matches!(shell.history.current(), Route::Settings)
+                    && shell.settings.tab == pages::SettingsTab::Sources
+                    && event.keystroke.key == "escape"
+                {
+                    shell.escape_sources(window, cx);
                 } else if event.keystroke.key == "escape" && shell.library.managing {
                     shell.library.managing = false;
                     cx.stop_propagation();
@@ -352,16 +357,14 @@ impl Render for AppShell {
                     shell.change_config(cx, |config| config.font.ui_family = family);
                 }
             }))
-            .when(show_bar, |el| {
-                el.child(ui::topbar(
-                    &self.history,
-                    reading.then(|| self.reader_hud(palette, cx)),
-                    &self.config,
-                    palette,
-                    window,
-                    cx,
-                ))
-            })
+            .child(ui::topbar(
+                &self.history,
+                reading.then(|| self.reader_hud(palette, cx)),
+                &self.config,
+                palette,
+                window,
+                cx,
+            ))
             .child(
                 div()
                     .flex()
@@ -448,6 +451,7 @@ mod tests {
             updated_at_unix: 1,
         };
         db.upsert_reading_progress(&saved)?;
+        db.upsert_comic_reading_mode(&comic_id, ReadingMode::VerticalContinuous, 1)?;
         let saved_id = comic_id.clone();
         gpui_platform::headless().run(move |cx| {
             let store = ConfigStore::new(paths.config_file());
@@ -498,7 +502,26 @@ mod tests {
                 let pending =
                     shell.update(cx, |s, cx| {
                         assert!(s.open_error.is_none(), "{:?}", s.open_error);
-                        assert!(s.reader.is_some());
+                        assert_eq!(
+                            s.reader.as_ref().map(ReaderView::mode),
+                            Some(ReadingMode::VerticalContinuous)
+                        );
+                        s.change_config(cx, |c| {
+                            c.default_reading_mode = ReadingMode::HorizontalContinuous;
+                        });
+                        assert_eq!(
+                            s.reader.as_ref().map(ReaderView::mode),
+                            Some(ReadingMode::VerticalContinuous)
+                        );
+                        s.set_comic_reading_mode(ReadingMode::VerticalPaged, cx);
+                        assert_eq!(
+                            s.reader.as_ref().map(ReaderView::mode),
+                            Some(ReadingMode::VerticalPaged)
+                        );
+                        assert_eq!(
+                            s.config.default_reading_mode,
+                            ReadingMode::HorizontalContinuous
+                        );
                         assert!(s.detail.as_ref().is_some_and(
                             |d| d.summary.title == "Book" && d.chapters[0].is_downloaded
                         ));
@@ -515,6 +538,10 @@ mod tests {
         assert!(
             db.get_reading_progress(&saved_id)?
                 .is_some_and(|p| p.chapter_id == task.chapter_id)
+        );
+        assert_eq!(
+            db.get_comic_reading_mode(&saved_id)?,
+            Some(ReadingMode::VerticalPaged)
         );
         drop(db);
         std::fs::remove_dir_all(root)?;

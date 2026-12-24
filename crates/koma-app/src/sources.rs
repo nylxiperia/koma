@@ -71,6 +71,58 @@ enum Origin<'a> {
     Catalog(&'a SourceCatalogEntry),
 }
 
+const COPY_MANGA: &str = "copy_manga";
+const DEVICE_KEYS: [&str; 3] = ["_deviceinfo", "_device", "_pseudoid"];
+
+fn clear_device_data(id: &SourceId, store: &dyn SourceStateStore) -> CoreResult<()> {
+    if id.0 == COPY_MANGA {
+        for key in DEVICE_KEYS {
+            store.delete_data(COPY_MANGA, key)?;
+        }
+    }
+    Ok(())
+}
+
+fn visible_settings(source: &VeneraSource) -> Vec<SourceSettingSpec> {
+    let mut settings = source.settings_schema();
+    if source.descriptor().id.0 == COPY_MANGA {
+        settings.retain(|s| {
+            !matches!(
+                s.key.as_str(),
+                "clear_device_info" | "auto_clear_device_info"
+            )
+        });
+    }
+    settings
+}
+
+struct SourceStore(Arc<dyn SourceStateStore>);
+
+impl SourceStateStore for SourceStore {
+    fn load_data(&self, source: &str, key: &str) -> CoreResult<Option<Value>> {
+        self.0.load_data(source, key)
+    }
+
+    fn save_data(&self, source: &str, key: &str, value: &Value) -> CoreResult<()> {
+        self.0.save_data(source, key, value)
+    }
+
+    fn delete_data(&self, source: &str, key: &str) -> CoreResult<()> {
+        self.0.delete_data(source, key)
+    }
+
+    fn load_setting(&self, source: &str, key: &str) -> CoreResult<Option<Value>> {
+        if source == COPY_MANGA && key == "auto_clear_device_info" {
+            return Ok(Some(Value::Bool(true)));
+        }
+        self.0.load_setting(source, key)
+    }
+
+    fn save_setting(&self, source: &str, key: &str, value: &Value) -> CoreResult<()> {
+        self.0.save_setting(source, key, value)
+    }
+}
+
 #[derive(Default)]
 struct Staged {
     // A tombstone hides the live value until the transaction commits.
@@ -347,7 +399,7 @@ impl SourceManager {
     fn publish(&self, source: VeneraSource) -> SourceInfo {
         let info = SourceInfo {
             descriptor: source.descriptor(),
-            settings: source.settings_schema(),
+            settings: visible_settings(&source),
             pages: source.explore_pages(),
             search: source.search_options(),
         };
@@ -370,10 +422,11 @@ impl SourceManager {
     }
 
     fn start(&self, id: &SourceId, script: String) -> Result<VeneraSource> {
+        clear_device_data(id, self.db.as_ref())?;
         Ok(self.runtime.block_on(VeneraSource::load_from_script(
             id.clone(),
             script,
-            self.db.clone(),
+            Arc::new(SourceStore(self.db.clone())),
             self.http.clone(),
         ))?)
     }
@@ -517,10 +570,12 @@ impl SourceManager {
         };
         let previous_path = previous.map(|r| self.managed_path(r)).transpose()?;
         let store = Arc::new(SwitchableSourceStore::new(self.db.clone()));
+        // Stage deletions too, so a rejected candidate cannot alter the installed source.
+        clear_device_data(&record.id, store.as_ref())?;
         let candidate = self.runtime.block_on(VeneraSource::load_candidate(
             record.id.clone(),
             script.clone(),
-            store.clone(),
+            Arc::new(SourceStore(store.clone())),
             self.http.clone(),
         ))?;
         ensure!(
@@ -529,6 +584,9 @@ impl SourceManager {
         );
 
         let path = self.write_candidate(&mut record, &records, script.as_bytes())?;
+        // Ensure any device identifiers written during candidate init are cleared
+        // inside the same SQLite commit transaction.
+        clear_device_data(&record.id, store.as_ref())?;
         if let Err(error) = store.commit_to_live(&record) {
             remove_script(&path);
             return Err(error);
@@ -545,8 +603,7 @@ impl SourceManager {
     }
 
     pub fn settings(&self, id: &SourceId) -> Result<HashMap<String, Value>> {
-        self.source(id)?
-            .settings_schema()
+        visible_settings(&self.source(id)?)
             .into_iter()
             .map(|spec| {
                 let value = self
@@ -774,6 +831,68 @@ mod tests {
         drop(manager);
         fs::remove_dir_all(root)?;
         result
+    }
+
+    #[test]
+    fn copy_manga_install_and_restore_use_fresh_devices_and_hide_controls() -> Result<()> {
+        with_installed(|manager, _, _| {
+            let db = &manager.db;
+            let seed = || -> CoreResult<()> {
+                db.save_setting(COPY_MANGA, "auto_clear_device_info", &false.into())?;
+                for key in DEVICE_KEYS {
+                    db.save_data(COPY_MANGA, key, &"old".into())?;
+                }
+                Ok(())
+            };
+            let check = |info: SourceInfo| -> Result<()> {
+                assert_eq!(info.settings.len(), 1);
+                assert_eq!(info.settings[0].key, "base");
+                assert_eq!(
+                    manager.settings(&info.descriptor.id)?,
+                    HashMap::from([("base".into(), "ok".into())])
+                );
+                for key in DEVICE_KEYS {
+                    assert_eq!(db.load_data(COPY_MANGA, key)?, None);
+                }
+                let comic = ComicId {
+                    source_id: info.descriptor.id,
+                    raw_id: "1".into(),
+                };
+                assert_eq!(manager.detail(&comic)?.summary.title, "fresh");
+                Ok(())
+            };
+            let script = r#"class Copy extends ComicSource {
+                key="copy_manga"
+                name="Copy"
+                version="1"
+                settings={
+                    auto_clear_device_info:{type:"switch",default:false},
+                    clear_device_info:{type:"callback",callback:()=>{}},
+                    base:{type:"input",default:"ok"}
+                }
+                init(){
+                    if(this.loadSetting("auto_clear_device_info") !== true) throw "auto clear off";
+                    for(const k of ["_deviceinfo","_device","_pseudoid"])
+                        if(this.loadData(k) != null) throw "stale device";
+                    if(!this.loadData("installed")) this.saveData("_device", "init");
+                    this.saveData("installed", true);
+                }
+                comic={loadInfo:()=>({title:this.loadSetting("auto_clear_device_info") === true ? "fresh" : "stale", cover:"https://demo/shared",chapters:{One:{ep:"chapter"}}})}
+            }"#;
+            seed()?;
+            db.save_data("demo", "_device", &"other".into())?;
+            let ImportOutcome::Loaded(record, info) =
+                manager.install(script.into(), Origin::Local, false, 1, &HashSet::new())?
+            else {
+                anyhow::bail!("missing source")
+            };
+            check(info)?;
+            manager.unload(&record.id);
+            seed()?;
+            check(manager.restore(&record)?)?;
+            assert_eq!(db.load_data("demo", "_device")?, Some("other".into()));
+            Ok(())
+        })
     }
 
     fn catalog_entry(version: &str) -> SourceCatalogEntry {

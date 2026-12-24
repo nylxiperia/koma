@@ -1,6 +1,6 @@
 use koma_core::{
     ChapterId, ComicId, CoreError, CoreResult, DownloadStatus, DownloadTask, InstalledSourceRecord,
-    SourceId, SourceStateStore,
+    ReadingMode, SourceId, SourceStateStore,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -32,7 +32,63 @@ pub(super) const SCHEMA_V2: &str = "
     );
     PRAGMA user_version = 2;";
 
+pub(super) const SCHEMA_V3: &str = "
+    CREATE TABLE comic_reading_modes (
+        source_id TEXT NOT NULL,
+        raw_id TEXT NOT NULL,
+        reading_mode TEXT NOT NULL,
+        updated_at_unix INTEGER NOT NULL,
+        PRIMARY KEY (source_id, raw_id)
+    );
+    PRAGMA user_version = 3;";
+
+fn reading_mode(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReadingMode> {
+    let code: String = row.get("reading_mode")?;
+    ReadingMode::decode(&code).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Text,
+            format!("unknown reading mode: {code}").into(),
+        )
+    })
+}
+
 impl LibraryDb {
+    pub fn upsert_comic_reading_mode(
+        &self,
+        comic_id: &ComicId,
+        mode: ReadingMode,
+        updated_at_unix: i64,
+    ) -> StorageResult<()> {
+        self.connection()?.execute(
+            "INSERT INTO comic_reading_modes (source_id, raw_id, reading_mode, updated_at_unix)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(source_id, raw_id) DO UPDATE SET
+                reading_mode = excluded.reading_mode, updated_at_unix = excluded.updated_at_unix",
+            params![
+                comic_id.source_id.0,
+                comic_id.raw_id,
+                mode.as_str(),
+                updated_at_unix
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_comic_reading_mode(&self, comic_id: &ComicId) -> StorageResult<Option<ReadingMode>> {
+        Ok(self.connection()?.query_row(
+            "SELECT source_id, raw_id, reading_mode FROM comic_reading_modes WHERE source_id=? AND raw_id=?",
+            [&comic_id.source_id.0, &comic_id.raw_id], reading_mode
+        ).optional()?)
+    }
+
+    pub fn list_all_comic_reading_modes(&self) -> StorageResult<HashMap<ComicId, ReadingMode>> {
+        let db = self.connection()?;
+        db.prepare("SELECT source_id, raw_id, reading_mode FROM comic_reading_modes")?
+            .query_and_then([], |row| Ok((comic_id_from_row(row)?, reading_mode(row)?)))?
+            .collect()
+    }
+
     pub fn upsert_installed_source(&self, record: &InstalledSourceRecord) -> StorageResult<()> {
         Self::write_record(&*self.connection()?, record)
     }

@@ -4,6 +4,10 @@ use koma_core::{AppConfig, ThemeMode};
 use super::{button, icon};
 use crate::{router::NavigationHistory, theme::ThemePalette, views::AppShell};
 
+pub const SUN_ICON: &str = "M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0 M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5";
+
+pub const MOON_ICON: &str = "M20.5 14a9 9 0 0 1-10.5-11A9 9 0 1 0 20.5 14z";
+
 pub fn topbar(
     history: &NavigationHistory,
     reader_hud: Option<Div>,
@@ -18,14 +22,8 @@ pub fn topbar(
         "收起侧栏"
     };
     let (theme_label, theme_icon) = match config.theme {
-        ThemeMode::Light => (
-            "切换到纯黑",
-            "M20.5 14a9 9 0 0 1-10.5-11A9 9 0 1 0 20.5 14z",
-        ),
-        ThemeMode::Dark => (
-            "切换到纯白",
-            "M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0 M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
-        ),
+        ThemeMode::Light => ("切换到纯黑", MOON_ICON),
+        ThemeMode::Dark => ("切换到纯白", SUN_ICON),
     };
     let (zoom_label, zoom_icon) = if window.is_maximized() {
         ("还原", "M5 8h11v11H5z M8 8V5h11v11h-3")

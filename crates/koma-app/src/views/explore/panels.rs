@@ -1,4 +1,4 @@
-use super::{AppShell, Input, Replacement, input, pages};
+use super::{AppShell, Input, input, pages};
 use crate::{
     sources::{Change, ImportOutcome, SourceManager, newer_version},
     theme::{TEXT_CONTROL, ThemePalette},
@@ -12,8 +12,29 @@ use koma_core::{
 use serde_json::Value;
 use std::collections::HashMap;
 
-pub(super) enum Panel {
-    Manager,
+#[derive(Default)]
+pub(in crate::views) struct SourceSettings {
+    panel: Option<Panel>,
+    panel_job: Option<gpui::Task<()>>,
+    replacement: Option<Replacement>,
+    message: Option<String>,
+}
+
+impl SourceSettings {
+    pub(in crate::views) fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+struct Replacement {
+    existing_name: String,
+    incoming_name: String,
+    incoming_version: String,
+    source_id: SourceId,
+    script: String,
+}
+
+enum Panel {
     Catalog {
         filter: Entity<Input>,
         entries: Vec<SourceCatalogEntry>,
@@ -73,9 +94,9 @@ impl AppShell {
         self.explore.installed = records;
     }
 
-    pub(super) fn choose_script(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.explore.replacement = None;
-        self.explore.message = None;
+    fn choose_script(&mut self, cx: &mut Context<Self>) {
+        self.settings.sources.replacement = None;
+        self.settings.sources.message = None;
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             directories: false,
             files: true,
@@ -95,7 +116,7 @@ impl AppShell {
                         }
                     }
                     Ok(None) => return,
-                    Err(e) => shell.explore.message = Some(e),
+                    Err(e) => shell.settings.sources.message = Some(e),
                 }
                 cx.notify();
             }) {
@@ -109,8 +130,8 @@ impl AppShell {
         if self.explore.mutation.is_some() {
             return;
         }
-        self.explore.message = None;
-        self.explore.replacement = None;
+        self.settings.sources.message = None;
+        self.settings.sources.replacement = None;
         let pending = self.explore.restoring.clone();
         self.mutate_source(
             cx,
@@ -125,9 +146,8 @@ impl AppShell {
                         source_id,
                         script,
                     }) => {
-                        state.close_panel();
-                        state.browser.scroll.set_offset(gpui::point(px(0.), px(0.)));
-                        state.replacement = Some(Replacement {
+                        shell.settings.sources.reset();
+                        shell.settings.sources.replacement = Some(Replacement {
                             existing_name,
                             incoming_name,
                             incoming_version,
@@ -140,7 +160,7 @@ impl AppShell {
                     Ok(ImportOutcome::Disabled(r)) => (r.id.clone(), Some(r), None),
                     Ok(ImportOutcome::Removed(id)) => (id, None, None),
                     Err(e) => {
-                        state.message = Some(format!("漫画源操作失败。{e}"));
+                        shell.settings.sources.message = Some(format!("漫画源操作失败。{e}"));
                         return;
                     }
                 };
@@ -153,9 +173,6 @@ impl AppShell {
                 shell.media.reset(shell.config.decode_cache_mib, cx);
                 if let Some(info) = info {
                     state.loaded.insert(id.clone(), info);
-                    if matches!(state.panel, Some(Panel::Settings { .. })) {
-                        state.close_panel();
-                    }
                     shell.select_source(Some(id), cx);
                 } else if state.active.as_ref() == Some(&id) {
                     let next = state
@@ -169,7 +186,7 @@ impl AppShell {
         );
     }
 
-    pub(super) fn replacement_bar(
+    fn replacement_bar(
         &self,
         replacement: &Replacement,
         palette: ThemePalette,
@@ -207,7 +224,7 @@ impl AppShell {
                     palette,
                     self.explore.mutation.is_none(),
                     cx.listener(|shell, _, _, cx| {
-                        if let Some(pending) = shell.explore.replacement.take() {
+                        if let Some(pending) = shell.settings.sources.replacement.take() {
                             shell.change_source(
                                 Change::Replace {
                                     source_id: pending.source_id,
@@ -229,28 +246,39 @@ impl AppShell {
                 false,
                 palette,
                 cx.listener(|shell, _, _, cx| {
-                    shell.explore.replacement = None;
+                    shell.settings.sources.replacement = None;
                     cx.notify();
                 }),
             ))
     }
 
-    pub(super) fn show_manager(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.explore.close_panel();
-        self.explore.panel = Some(Panel::Manager);
+    pub(in crate::views) fn escape_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.settings.sources;
+        if state.replacement.take().is_none() {
+            if state.panel.is_none() {
+                return;
+            }
+            state.reset();
+        }
+        window.focus(&self.focus_handle(), cx);
+        cx.stop_propagation();
         cx.notify();
     }
 
-    pub(super) fn show_catalog(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.explore.close_panel();
-        self.explore.panel = Some(Panel::Catalog {
-            filter: Input::new(String::new(), cx),
+    fn show_catalog(&mut self, cx: &mut Context<Self>) {
+        let filter = match self.settings.sources.panel.take() {
+            Some(Panel::Catalog { filter, .. }) => filter,
+            _ => Input::new(String::new(), cx),
+        };
+        self.settings.sources.reset();
+        self.settings.sources.panel = Some(Panel::Catalog {
+            filter,
             entries: vec![],
         });
-        self.explore.panel_job =
+        self.settings.sources.panel_job =
             Some(
                 self.source_job(cx, SourceManager::catalog, |shell, result, _| {
-                    let state = &mut shell.explore;
+                    let state = &mut shell.settings.sources;
                     state.panel_job = None;
                     if let Some(Panel::Catalog { entries, .. }) = &mut state.panel {
                         match result {
@@ -263,26 +291,23 @@ impl AppShell {
         cx.notify();
     }
 
-    pub(super) fn show_settings(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.explore.active.clone() else {
-            return;
-        };
-        self.explore.close_panel();
-        self.explore.panel = Some(Panel::Settings {
+    fn show_settings(&mut self, id: SourceId, cx: &mut Context<Self>) {
+        self.settings.sources.reset();
+        self.settings.sources.panel = Some(Panel::Settings {
             id: id.clone(),
             values: HashMap::new(),
             fields: HashMap::new(),
         });
-        self.explore.panel_job = Some(self.source_job(
+        self.settings.sources.panel_job = Some(self.source_job(
             cx,
             move |m| m.settings(&id),
             |shell, result, cx| {
-                let state = &mut shell.explore;
+                let state = &mut shell.settings.sources;
                 state.panel_job = None;
                 match result {
                     Ok(saved) => {
                         if let Some(Panel::Settings { values, fields, id }) = &mut state.panel {
-                            if let Some(info) = state.loaded.get(id) {
+                            if let Some(info) = shell.explore.loaded.get(id) {
                                 for spec in &info.settings {
                                     if matches!(spec.kind, SourceSettingKind::Input { .. })
                                         && let Some(value) = saved.get(&spec.key)
@@ -305,7 +330,7 @@ impl AppShell {
     }
 
     fn save_setting(&mut self, key: String, value: Option<Value>, cx: &mut Context<Self>) {
-        let Some(Panel::Settings { id, fields, .. }) = &self.explore.panel else {
+        let Some(Panel::Settings { id, fields, .. }) = &self.settings.sources.panel else {
             return;
         };
         let id = id.clone();
@@ -316,7 +341,7 @@ impl AppShell {
             .values()
             .map(|field| (field.entity_id(), field.read(cx).edit_gen))
             .collect();
-        self.explore.message = None;
+        self.settings.sources.message = None;
         self.mutate_source(
             cx,
             move |m| {
@@ -324,7 +349,7 @@ impl AppShell {
                 m.settings(&source)
             },
             move |shell, result, cx| {
-                let state = &mut shell.explore;
+                let state = &mut shell.settings.sources;
                 match result {
                     Ok(saved) => {
                         if let Some(Panel::Settings {
@@ -347,8 +372,8 @@ impl AppShell {
                             *values = saved;
                         }
                         shell.media.reset(shell.config.decode_cache_mib, cx);
-                        if state.active.as_ref() == Some(&id) {
-                            state.browser.started = false;
+                        if shell.explore.active.as_ref() == Some(&id) {
+                            shell.explore.browser.started = false;
                             shell.start_exploring(cx);
                         }
                     }
@@ -358,59 +383,97 @@ impl AppShell {
         );
     }
 
-    pub(super) fn refresh_explore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.explore.message = None;
-        match self.explore.panel {
-            Some(Panel::Catalog { .. }) => self.show_catalog(window, cx),
-            Some(Panel::Settings { .. }) => self.show_settings(window, cx),
-            _ => {
-                self.explore.close_panel();
-                self.media.reset(self.config.decode_cache_mib, cx);
-                self.fetch_feed(false, cx);
-            }
-        }
-    }
-
-    pub(super) fn source_panel(
+    pub(in crate::views) fn source_settings_page(
         &self,
-        panel: &Panel,
         palette: ThemePalette,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Div {
-        let title = match panel {
-            Panel::Catalog { .. } => "在线漫画源仓库",
-            Panel::Settings { .. } => "源设置",
-            Panel::Manager => "管理漫画源",
-        };
-        let mut column = div().flex().flex_none().flex_col().gap(px(16.)).child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(pages::heading(self, title))
-                .child(pages::pill(
-                    "close-panel",
-                    "完成",
+    ) -> gpui::Stateful<Div> {
+        let state = &self.settings.sources;
+        let mut column = div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .w_full()
+            .max_w(px(600.))
+            .gap(px(16.));
+        let back = pages::pill(
+            "close-panel",
+            "← 返回",
+            false,
+            palette,
+            cx.listener(|shell, _, window, cx| shell.escape_sources(window, cx)),
+        );
+        let mut header = div().flex().flex_wrap().items_center().gap(px(8.));
+        let viewport_id = match &state.panel {
+            None => {
+                let enabled = self.explore.mutation.is_none() && self.sources.is_some();
+                for (label, action) in [
+                    (
+                        "在线仓库",
+                        Self::show_catalog as fn(&mut Self, &mut Context<Self>),
+                    ),
+                    ("导入本地源 (.js)", Self::choose_script),
+                ] {
+                    header = header.child(
+                        button(
+                            label,
+                            label,
+                            palette,
+                            enabled,
+                            cx.listener(move |shell, _, _, cx| action(shell, cx)),
+                        )
+                        .h(px(26.))
+                        .px(px(11.))
+                        .text_size(rems(TEXT_CONTROL))
+                        .child(label),
+                    );
+                }
+                "installed-sources"
+            }
+            Some(Panel::Catalog { .. }) => {
+                header = header.child(back).child(pages::pill(
+                    "catalog-refresh",
+                    "刷新",
                     false,
                     palette,
-                    cx.listener(|shell, _, window, cx| {
-                        shell.explore.close_panel();
-                        window.focus(&shell.focus_handle(), cx);
-                        cx.notify();
-                    }),
-                )),
-        );
+                    cx.listener(|shell, _, _, cx| shell.show_catalog(cx)),
+                ));
+                "source-catalog"
+            }
+            Some(Panel::Settings { id, .. }) => {
+                header = header.child(back);
+                if let Some(info) = self.explore.loaded.get(id) {
+                    header = header.child(
+                        pages::heading(self, info.descriptor.name.clone())
+                            .min_w_0()
+                            .truncate(),
+                    );
+                }
+                "source-settings"
+            }
+        };
+        column = column.child(header);
+        if let Some(replacement) = &state.replacement {
+            column = column.child(self.replacement_bar(replacement, palette, cx));
+        }
+        if self.explore.mutation.is_some() {
+            column = column.child(
+                div()
+                    .text_size(rems(TEXT_CONTROL))
+                    .text_color(palette.muted)
+                    .child("正在保存…"),
+            );
+        }
+        column = column.children(state.message.clone());
         let mut rows = div()
             .flex()
             .flex_col()
             .flex_none()
-            .py(px(8.))
-            .gap(px(6.))
-            .border_t_1()
-            .border_b_1()
-            .border_color(palette.rule);
-        if self.explore.panel_job.is_some() {
+            .w_full()
+            .max_w(px(600.))
+            .gap(px(6.));
+        if self.settings.sources.panel_job.is_some() {
             rows = rows.child(
                 div()
                     .text_color(palette.muted)
@@ -418,13 +481,13 @@ impl AppShell {
                     .child("正在加载…"),
             );
         }
-        match panel {
-            Panel::Manager => {
+        match &state.panel {
+            None => {
                 for (i, record) in self.explore.installed.iter().enumerate() {
                     rows = rows.child(self.managed_row(record, i, palette, cx));
                 }
             }
-            Panel::Catalog { filter, entries } => {
+            Some(Panel::Catalog { filter, entries }) => {
                 column = column.child(div().flex().child(input::field(
                     filter,
                     "搜索漫画源…",
@@ -447,7 +510,7 @@ impl AppShell {
                     }
                 }
             }
-            Panel::Settings { id, values, fields } => {
+            Some(Panel::Settings { id, values, fields }) => {
                 if let Some(info) = self.explore.loaded.get(id) {
                     for spec in &info.settings {
                         if let Some(value) = values.get(&spec.key) {
@@ -464,7 +527,29 @@ impl AppShell {
                 }
             }
         }
-        column.child(rows)
+        div()
+            .id(viewport_id)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_center()
+            .gap(px(16.))
+            .child(column)
+            .child(
+                div()
+                    .id("source-rows")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_center()
+                    .overflow_y_scroll()
+                    .pb(px(56.))
+                    .child(rows),
+            )
     }
 
     fn managed_row(
@@ -474,7 +559,6 @@ impl AppShell {
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> Div {
-        let active = self.explore.active.as_ref() == Some(&r.id);
         let ready = !self.explore.restoring.contains(&r.id);
         let enabled = ready && self.explore.mutation.is_none();
         let id = r.id.clone();
@@ -488,17 +572,24 @@ impl AppShell {
             "启用"
         };
         let mut row = row().child(source_title(&r.name, &r.version, palette));
-        if self.explore.loaded.contains_key(&id) {
-            row = row.child(pages::pill(
-                ("activate", i),
-                if active { "当前" } else { "切换" },
-                active,
-                palette,
-                cx.listener(move |shell, _, _, cx| {
-                    shell.explore.close_panel();
-                    shell.select_source(Some(id.clone()), cx);
-                }),
-            ));
+        if self
+            .explore
+            .loaded
+            .get(&id)
+            .is_some_and(|info| !info.settings.is_empty())
+        {
+            row = row.child(
+                button(
+                    ("settings", i),
+                    "设置",
+                    palette,
+                    enabled,
+                    cx.listener(move |shell, _, _, cx| shell.show_settings(id.clone(), cx)),
+                )
+                .h(px(26.))
+                .px(px(10.))
+                .child("设置"),
+            );
         }
         let row = row
             .child(
@@ -729,18 +820,35 @@ mod tests {
                     import.await;
                 }
                 let id = SourceId("demo".into());
-                let (input, first) = shell.update(cx, |s, cx| {
+                let opening = shell.update(cx, |s, cx| {
                     assert!(
                         s.explore.loaded.contains_key(&id),
                         "{:?}",
-                        s.explore.message
+                        s.settings.sources.message
                     );
-                    let input = Input::new("A".into(), cx);
-                    s.explore.panel = Some(Panel::Settings {
-                        id: id.clone(),
-                        values: HashMap::from([("base".into(), Value::from(""))]),
-                        fields: HashMap::from([("base".into(), input.clone())]),
-                    });
+                    s.explore.picker_open = true;
+                    let _ = s.running_head(
+                        &s.explore.loaded[&id],
+                        ThemePalette::from(s.config.theme),
+                        cx,
+                    );
+                    s.select_source(None, cx);
+                    assert!(!s.explore.picker_open);
+                    s.show_settings(id.clone(), cx);
+                    s.settings.sources.panel_job.take()
+                });
+                if let Some(opening) = opening {
+                    opening.await;
+                }
+                let (input, first) = shell.update(cx, |s, cx| {
+                    assert!(s.explore.active.is_none());
+                    let Some(Panel::Settings { fields, values, .. }) = &s.settings.sources.panel
+                    else {
+                        panic!("settings not loaded")
+                    };
+                    assert_eq!(values["base"], "");
+                    let input = fields["base"].clone();
+                    input.update(cx, |field, cx| field.replace(None, "A", false, None, cx));
                     s.save_setting("base".into(), Some(Value::from("A")), cx);
                     input.update(cx, |field, cx| field.replace(None, "B", false, None, cx));
                     (input, s.explore.mutation.take())
@@ -749,7 +857,8 @@ mod tests {
                     first.await;
                 }
                 let tail = shell.update(cx, |s, cx| {
-                    let Some(Panel::Settings { fields, values, .. }) = &s.explore.panel else {
+                    let Some(Panel::Settings { fields, values, .. }) = &s.settings.sources.panel
+                    else {
                         panic!("settings closed")
                     };
                     assert_eq!(values["base"], "A");

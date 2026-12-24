@@ -11,7 +11,7 @@ use crate::{theme::ThemePalette, views::AppShell};
 type Action = dyn Fn(&mut AppShell, &mut Window, &mut Context<AppShell>);
 
 enum Entry {
-    Item(&'static str, Option<Rc<Action>>),
+    Item(&'static str, Rc<Action>),
     Separator,
 }
 
@@ -34,12 +34,7 @@ impl ContextMenu {
         label: &'static str,
         action: impl Fn(&mut AppShell, &mut Window, &mut Context<AppShell>) + 'static,
     ) -> Self {
-        self.entries.push(Entry::Item(label, Some(Rc::new(action))));
-        self
-    }
-
-    pub fn disabled_item(mut self, label: &'static str) -> Self {
-        self.entries.push(Entry::Item(label, None));
+        self.entries.push(Entry::Item(label, Rc::new(action)));
         self
     }
 
@@ -59,7 +54,7 @@ impl ContextMenu {
     }
 
     pub fn overlay(&self, palette: ThemePalette, cx: &Context<AppShell>) -> impl IntoElement {
-        // Capture wheel events before the grid or reader consumes them.
+        // Capture wheel events before the underlying view consumes them.
         let scroll = cx.listener(|shell, _: &ScrollEvent, _, cx| {
             if shell.context_menu.dismiss() {
                 cx.notify();
@@ -98,9 +93,8 @@ impl ContextMenu {
                             ("context-action", i),
                             *label,
                             palette,
-                            action.is_some(),
+                            true,
                             cx.listener(move |shell, _, window, cx| {
-                                let Some(action) = &action else { return };
                                 cx.stop_propagation();
                                 window.focus(&shell.focus_handle(), cx);
                                 action(shell, window, cx);

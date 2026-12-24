@@ -11,16 +11,23 @@ use crate::{
     router::Route,
     sources::{SourceInfo, SourceManager},
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
-    ui::{ContextMenu, ContextMenuExt, button},
+    ui::{ContextMenu, ContextMenuExt, button, icon, popover},
 };
-use gpui::{Div, Entity, Pixels, Point, ScrollHandle, Task, Window, div, prelude::*, px, rems};
+use gpui::{
+    Anchor, AnchoredPositionMode, Bounds, Div, Entity, Pixels, ScrollHandle, Task, Window,
+    anchored, deferred, div, point, prelude::*, px, rems, size,
+};
 use input::Input;
 use koma_core::{
     CategoryCatalog, CategoryItem, CategoryOptionGroup, ComicSummary, ExploreContent,
     InstalledSourceRecord, OptionChoice, SourceId, SourcePageResult,
 };
-use panels::Panel;
-use std::collections::{HashMap, HashSet};
+pub(super) use panels::SourceSettings;
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 #[derive(Default)]
 pub(super) struct Explore {
@@ -30,20 +37,10 @@ pub(super) struct Explore {
     broken: HashMap<SourceId, String>,
     active: Option<SourceId>,
     browser: Browser,
-    panel: Option<Panel>,
-    panel_job: Option<Task<()>>,
+    pub(super) picker_open: bool,
+    trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(super) mutation: Option<Task<()>>,
     mutation_gen: u64,
-    replacement: Option<Replacement>,
-    message: Option<String>,
-}
-
-struct Replacement {
-    existing_name: String,
-    incoming_name: String,
-    incoming_version: String,
-    source_id: SourceId,
-    script: String,
 }
 
 #[derive(Default)]
@@ -113,12 +110,6 @@ fn default_option(choices: &[OptionChoice]) -> String {
 }
 
 impl Explore {
-    pub(super) fn close_panel(&mut self) {
-        self.replacement = None;
-        self.panel = None;
-        self.panel_job = None;
-        self.message = None;
-    }
     fn info(&self) -> Option<&SourceInfo> {
         self.loaded.get(self.active.as_ref()?)
     }
@@ -311,6 +302,7 @@ impl AppShell {
     }
 
     fn select_source(&mut self, id: Option<SourceId>, cx: &mut Context<Self>) {
+        self.explore.picker_open = false;
         self.explore.active = id;
         let mode = self.explore.info().and_then(|s| modes(s).next());
         self.explore.browser = Browser::default();
@@ -412,10 +404,8 @@ impl AppShell {
     }
 
     pub(super) fn escape_explore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.explore.replacement.is_some() {
-            self.explore.replacement = None;
-        } else if self.explore.panel.is_some() {
-            self.explore.close_panel();
+        if self.explore.picker_open {
+            self.explore.picker_open = false;
         } else if self.explore.browser.mode == Some(Mode::Search) {
             self.explore.browser.query = Some(Input::new(String::new(), cx));
             self.submit_search(cx);
@@ -427,36 +417,6 @@ impl AppShell {
         cx.notify();
     }
 
-    fn explore_menu(&self, position: Point<Pixels>) -> ContextMenu {
-        let mut menu = ContextMenu::new(position);
-        if self.explore.loaded.len() > 1 {
-            menu = menu.item("切换漫画源", Self::show_manager).separator();
-        }
-        if let Some(info) = self.explore.info() {
-            for mode in modes(info) {
-                menu = menu.item(mode.label(), move |shell, _, cx| {
-                    shell.explore.close_panel();
-                    shell.select_mode(mode, cx);
-                });
-            }
-            if !info.settings.is_empty() {
-                menu = menu.item("源设置", Self::show_settings);
-            }
-            menu = menu
-                .item("刷新", |shell, window, cx| {
-                    shell.refresh_explore(window, cx);
-                })
-                .separator();
-        }
-        menu = menu
-            .item("导入本地漫画源 (.js)", Self::choose_script)
-            .item("在线漫画源仓库", Self::show_catalog);
-        if !self.explore.installed.is_empty() {
-            menu = menu.item("管理漫画源", Self::show_manager);
-        }
-        menu
-    }
-
     pub(super) fn explore_view(
         &mut self,
         palette: ThemePalette,
@@ -466,18 +426,26 @@ impl AppShell {
         let state = &self.explore;
         let browser = &state.browser;
         let viewport = div()
-            .id(match state.panel {
-                Some(Panel::Manager) => "installed-sources",
-                Some(Panel::Settings { .. }) => "source-settings",
-                Some(Panel::Catalog { .. }) => "source-catalog",
-                None => "explore",
-            })
+            .id("explore")
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .items_center()
-            .context_menu(cx, Self::explore_menu)
+            .when(
+                state.loaded.is_empty() && state.restoring.is_empty(),
+                |el| {
+                    el.context_menu(cx, |_, position| {
+                        ContextMenu::new(position).item("管理漫画源", Self::manage_sources)
+                    })
+                },
+            )
+            .on_scroll(cx.listener(|shell, _, _, cx| {
+                if shell.explore.picker_open {
+                    shell.explore.picker_open = false;
+                    cx.notify();
+                }
+            }))
             .overflow_y_scroll()
             .px(px(32.))
             .py(px(36.));
@@ -488,29 +456,6 @@ impl AppShell {
             .w_full()
             .max_w(px(960.))
             .gap(px(20.));
-        if let Some(replacement) = &state.replacement {
-            column = column.child(self.replacement_bar(replacement, palette, cx));
-        }
-        if state.mutation.is_some() {
-            column = column.child(
-                div()
-                    .text_size(rems(TEXT_CONTROL))
-                    .text_color(palette.muted)
-                    .child("正在保存…"),
-            );
-        }
-        column = column.children(state.message.clone());
-        if let Some(panel) = &state.panel {
-            self.media.thumbnails(&[], window, cx);
-            return viewport.child(
-                column
-                    .max_w(px(660.))
-                    .child(self.source_panel(panel, palette, window, cx)),
-            );
-        }
-        if !state.broken.is_empty() {
-            column = column.children(state.broken.values().cloned());
-        }
         if let Some(info) = state.info() {
             column = column.child(self.running_head(info, palette, cx));
             match browser.mode {
@@ -586,12 +531,7 @@ impl AppShell {
                     }),
                 )
                 .context_menu(cx, move |shell, position| {
-                    let id = target.id.clone();
-                    ContextMenu::new(position)
-                        .item("查看详情", move |s, w, cx| {
-                            s.open_comic(id.clone(), OpenTarget::Detail, w, cx);
-                        })
-                        .favorite_comic(shell, target.clone())
+                    ContextMenu::new(position).favorite_comic(shell, target.clone())
                 })
                 .flex_col()
                 .items_start()
@@ -656,16 +596,138 @@ impl AppShell {
         viewport.track_scroll(&browser.scroll).child(column)
     }
 
+    fn source_picker(&self, info: &SourceInfo, palette: ThemePalette, cx: &Context<Self>) -> Div {
+        let state = &self.explore;
+        let bounds = state.trigger_bounds.clone();
+        let open = state.picker_open;
+        let chevron = if open {
+            "M6 15l6-6 6 6"
+        } else {
+            "M6 9l6 6 6-6"
+        };
+        let height = px(26.);
+        let trigger = button(
+            "source-picker",
+            info.descriptor.name.clone(),
+            palette,
+            true,
+            cx.listener(|shell, _, _, cx| {
+                shell.explore.picker_open = !shell.explore.picker_open;
+                cx.notify();
+            }),
+        )
+        .aria_expanded(open)
+        .h(height)
+        .px(px(10.))
+        .gap(px(6.))
+        .max_w(px(220.))
+        .text_size(rems(TEXT_CONTROL))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(info.descriptor.name.clone()),
+        )
+        .child(icon(chevron, palette.muted, 12.));
+        div()
+            .flex()
+            .mr(px(8.))
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(trigger) = children.first() {
+                    bounds.set(*trigger);
+                }
+            })
+            .child(trigger)
+            .when(open, |el| {
+                let rows = state
+                    .installed
+                    .iter()
+                    .filter(|r| state.loaded.contains_key(&r.id))
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let id = r.id.clone();
+                        let selected = state.active.as_ref() == Some(&id);
+                        button(
+                            ("source-choice", i),
+                            r.name.clone(),
+                            palette,
+                            true,
+                            cx.listener(move |shell, _, window, cx| {
+                                window.focus(&shell.focus_handle(), cx);
+                                shell.explore.picker_open = false;
+                                if !selected {
+                                    shell.select_source(Some(id.clone()), cx);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .aria_selected(selected)
+                        .rounded(px(7.))
+                        .h(px(30.))
+                        .px(px(10.))
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w_0().truncate().child(r.name.clone()))
+                        .when(selected, |el| {
+                            el.bg(palette.hover)
+                                .child(icon("M5 12l4 4 10-10", palette.ink, 14.))
+                        })
+                    });
+                let panel = popover("source-popover", palette)
+                    .w(px(224.))
+                    .on_mouse_down_out(cx.listener(|shell, event: &gpui::MouseDownEvent, _, cx| {
+                        if !shell.explore.trigger_bounds.get().contains(&event.position) {
+                            shell.explore.picker_open = false;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .id("source-choices")
+                            .flex()
+                            .flex_col()
+                            .max_h(px(240.))
+                            .overflow_y_scroll()
+                            .children(rows),
+                    )
+                    .child(div().mx(px(8.)).my(px(4.)).h(px(1.)).bg(palette.rule))
+                    .child(
+                        button(
+                            "manage-sources",
+                            "管理漫画源",
+                            palette,
+                            true,
+                            cx.listener(|shell, _, window, cx| shell.manage_sources(window, cx)),
+                        )
+                        .rounded(px(7.))
+                        .h(px(30.))
+                        .px(px(10.))
+                        .child("管理漫画源…"),
+                    );
+                let menu = anchored()
+                    .position_mode(AnchoredPositionMode::Local)
+                    .anchor(Anchor::TopLeft)
+                    .attach(
+                        Bounds::new(point(px(0.), px(0.)), size(px(0.), height)),
+                        Anchor::BottomLeft,
+                    )
+                    .offset(point(px(0.), px(6.)))
+                    .snap_to_window_with_margin(px(12.))
+                    .child(panel);
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_0()
+                        .child(deferred(menu)),
+                )
+            })
+    }
+
     fn running_head(&self, info: &SourceInfo, palette: ThemePalette, cx: &Context<Self>) -> Div {
         let browser = &self.explore.browser;
         let head = pills()
-            .child(
-                div()
-                    .mr(px(12.))
-                    .text_color(palette.muted)
-                    .text_size(rems(TEXT_CONTROL))
-                    .child(info.descriptor.name.clone()),
-            )
+            .child(self.source_picker(info, palette, cx))
             .children(modes(info).map(|mode| {
                 pages::pill(
                     mode.label(),
@@ -674,7 +736,17 @@ impl AppShell {
                     palette,
                     cx.listener(move |shell, _, _, cx| shell.select_mode(mode, cx)),
                 )
-            }));
+            }))
+            .child(pages::pill(
+                "refresh-explore",
+                "刷新",
+                false,
+                palette,
+                cx.listener(|shell, _, _, cx| {
+                    shell.media.reset(shell.config.decode_cache_mib, cx);
+                    shell.fetch_feed(false, cx);
+                }),
+            ));
         div().flex().flex_col().gap(px(10.)).child(head).when(
             browser.mode == Some(Mode::Discover) && info.pages.len() > 1,
             |el| {
@@ -895,6 +967,13 @@ mod tests {
                 }
                 let pending = shell.update(cx, |s, cx| {
                     assert_eq!(s.chapter_group, 1);
+                    assert_eq!(
+                        s.reader
+                            .as_ref()
+                            .map(super::super::reader::ReaderView::mode),
+                        Some(s.config.default_reading_mode)
+                    );
+                    assert!(s.comic_reading_modes.is_empty());
                     let saved = s
                         .reader
                         .as_ref()
