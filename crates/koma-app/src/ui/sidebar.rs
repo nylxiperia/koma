@@ -130,8 +130,8 @@ pub fn sidebar(
             }),
         )
         .aria_selected(selected)
-        .h(px(if collapsed { 36. } else { 30. }))
-        .gap(px(9.))
+        .h(px(32.))
+        .gap(px(10.))
         .text_size(rems(TEXT_BODY))
         .text_color(color)
         .when(collapsed, Styled::justify_center)
@@ -139,11 +139,7 @@ pub fn sidebar(
         .when(selected, |el| {
             el.bg(palette.hover).font_weight(FontWeight::MEDIUM)
         })
-        .child(icon(
-            route_icon(&route),
-            color,
-            if collapsed { 18. } else { 15. },
-        ))
+        .child(icon(route_icon(&route), color, 16.))
         .when(!collapsed, |el| {
             el.child(div().min_w_0().truncate().child(route.label()))
         })
@@ -153,13 +149,13 @@ pub fn sidebar(
         .flex()
         .flex_col()
         .flex_none()
-        .w(px(if collapsed { 56. } else { width }))
+        .w(px(if collapsed { 52. } else { width }))
         .my(px(20.))
         .when(collapsed, |el| el.border_r_1().border_color(palette.rule))
         .px(px(if collapsed { 10. } else { 14. }))
         .pt(px(16.))
         .pb(px(4.))
-        .gap(px(if collapsed { 6. } else { 4. }))
+        .gap(px(4.))
         .children(
             [
                 Route::Library,
