@@ -1,2 +1,7 @@
+[build]
+# Avoid hitting Windows's 32 KiB CreateProcessW command-line limit when Scoop's
+# sccache shim wraps Cargo's per-crate `-L dependency=...` paths in release builds.
+rustc-wrapper = ""
+
 [env]
 GPUI_FXC_PATH = { value = "tools/fxc_shim.exe", relative = true }
