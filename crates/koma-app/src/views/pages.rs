@@ -60,19 +60,13 @@ pub(super) fn page(
 ) -> impl IntoElement {
     // Increase the margin from 24 px at minimum width to 56 px at 936 px.
     let margin = (px(24.) + (window.viewport_size().width - px(680.)) / 8.).clamp(px(24.), px(56.));
-    let picker_focused = shell
-        .settings
-        .picker
-        .as_ref()
-        .is_some_and(|picker| picker.focus_handle().is_focused(window));
-    settings_page(shell, palette, margin, picker_focused, Some(window), cx)
+    settings_page(shell, palette, margin, Some(window), cx)
 }
 
 fn settings_page(
     shell: &AppShell,
     palette: ThemePalette,
     margin: Pixels,
-    picker_focused: bool,
     window: Option<&Window>,
     cx: &Context<AppShell>,
 ) -> Div {
@@ -98,7 +92,7 @@ fn settings_page(
                     shell.settings.dismiss_picker(window, cx);
                 }
             }))
-            .children(settings(shell, palette, picker_focused, window, cx))
+            .children(settings(shell, palette, window, cx))
             .into_any_element()
     };
     div()
@@ -154,6 +148,10 @@ impl SettingsState {
         }
     }
 
+    pub(super) fn picker_open(&self) -> bool {
+        self.picker.is_some()
+    }
+
     pub fn close_picker(&mut self) {
         self.picker = None;
     }
@@ -177,17 +175,29 @@ impl SettingsState {
         let key = stroke.key.as_str();
         let shift = stroke.modifiers.shift;
         if let Some(picker) = &mut self.picker {
-            if stroke.modifiers.alt || (stroke.modifiers.control && key != "backspace") {
+            if stroke.modifiers.alt
+                || (stroke.modifiers.control
+                    && key != "backspace"
+                    && !key.eq_ignore_ascii_case("f"))
+            {
                 return None;
             }
             match key {
-                "escape" if picker.is_empty() => self.dismiss_picker(window, cx),
-                "escape" | "backspace" => {
+                k if !picker.search_focused(window)
+                    && ((stroke.modifiers.control && k.eq_ignore_ascii_case("f"))
+                        || (!stroke.modifiers.control && k == "/")) =>
+                {
+                    picker.focus_search(window, cx);
+                }
+                "escape" if picker.is_empty() || !picker.search_focused(window) => {
+                    self.dismiss_picker(window, cx);
+                }
+                "escape" | "backspace" if picker.search_focused(window) => {
                     picker.erase(key == "escape", window);
                     picker.reset_caret(cx);
                 }
                 "tab" | "up" | "down" => {
-                    picker.move_focus(key == "up" || (key == "tab" && shift), window, cx);
+                    picker.move_focus(key == "up" || (key == "tab" && shift));
                 }
                 "enter" => {
                     cx.stop_propagation();
@@ -245,7 +255,6 @@ fn row(label: &'static str, control: impl IntoElement) -> Div {
 fn settings(
     shell: &AppShell,
     palette: ThemePalette,
-    picker_focused: bool,
     window: Option<&Window>,
     cx: &Context<AppShell>,
 ) -> [Div; 3] {
@@ -313,10 +322,7 @@ fn settings(
                 "界面字号",
                 font_size(config.font.base_size_px, state, palette, cx),
             ))
-            .child(row(
-                "界面字体",
-                fonts::trigger(shell, palette, picker_focused, cx),
-            )),
+            .child(row("界面字体", fonts::trigger(shell, palette, window, cx))),
         section(false, "默认阅读模式")
             .track_focus(&state.reading)
             .child(row("页面排布", layout))
@@ -457,6 +463,7 @@ mod tests {
             source_url: None,
             enabled: false,
             added_at_unix: 0,
+            sort_order: 0,
         })?;
         drop(db);
         gpui_platform::headless().run(move |cx| {
@@ -473,14 +480,7 @@ mod tests {
                         s.config.theme = theme;
                         for mode in ReadingMode::ALL {
                             s.config.default_reading_mode = mode;
-                            let _ = settings_page(
-                                s,
-                                ThemePalette::from(theme),
-                                px(24.),
-                                false,
-                                None,
-                                cx,
-                            );
+                            let _ = settings_page(s, ThemePalette::from(theme), px(24.), None, cx);
                         }
                     }
                 });

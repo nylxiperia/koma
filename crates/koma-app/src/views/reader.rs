@@ -1250,7 +1250,7 @@ impl AppShell {
 
     fn edit_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(reader) = &self.reader else { return };
-        let text = (reader.state.current_page() + 1).to_string();
+        let text = format!("{:02}", reader.state.current_page() + 1);
         self.page_input.update(cx, |field, cx| {
             field.set_text(text, cx);
             field.focus_and_select_all(window, cx);
@@ -1278,36 +1278,47 @@ impl AppShell {
         window: Option<&Window>,
         cx: &Context<Self>,
     ) -> Div {
-        let row = div().flex().items_center().h(px(28.)).gap(px(6.));
-        if editing {
+        let width = px(46.);
+        let row = pages::mono(&self.settings)
+            .flex()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .h(px(28.))
+            .gap(px(6.))
+            .child(div().child("第"));
+        let row = if editing {
             row.child(
                 input::field(&self.page_input, "", palette, window, cx, Self::submit_page)
+                    .flex_none()
                     .min_w_0()
-                    .max_w(px(68.))
+                    .w(width)
+                    .justify_center()
                     .h(px(26.))
-                    .px(px(8.))
+                    .px(px(4.))
                     .text_size(rems(TEXT_CONTROL))
                     .on_mouse_down_out(cx.listener(|shell, _, window, cx| {
                         window.focus(&shell.focus_handle(), cx);
                     })),
             )
-            .child(pages::mono(&self.settings).child(format!("/ {:02} 页", reader.pages.len())))
         } else {
-            let label = format!("第 {} 页", reader.page_label());
+            let label = format!("{:02}", reader.state.current_page() + 1);
             row.child(
                 button(
                     "edit-page",
-                    label.clone(),
+                    format!("编辑当前页，第 {label} 页"),
                     palette,
                     true,
                     cx.listener(|shell, _, window, cx| shell.edit_page(window, cx)),
                 )
                 .h(px(26.))
-                .px(px(8.))
-                .ml(px(-8.))
-                .child(pages::mono(&self.settings).child(label)),
+                .w(width)
+                .justify_center()
+                .bg(palette.surface)
+                .child(label),
             )
-        }
+        };
+        row.child(div().child(format!("/ {:02} 页", reader.pages.len())))
     }
 
     fn scrubber(

@@ -16,6 +16,9 @@ pub enum StorageError {
     #[error("unsupported library schema version: {0}")]
     UnsupportedSchema(i64),
 
+    #[error("source order must contain every installed source exactly once")]
+    InvalidSourceOrder,
+
     #[error("failed to serialize or parse comic metadata: {0}")]
     ComicMetadata(#[from] serde_json::Error),
 

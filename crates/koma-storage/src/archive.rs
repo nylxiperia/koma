@@ -160,7 +160,12 @@ impl LocalPageReader {
         }
     }
 
-    fn read_7z_oneshot(path: &Path, archive: &Archive, file: &mut File, name: &str) -> StorageResult<Vec<u8>> {
+    fn read_7z_oneshot(
+        path: &Path,
+        archive: &Archive,
+        file: &mut File,
+        name: &str,
+    ) -> StorageResult<Vec<u8>> {
         let index = archive
             .files
             .iter()

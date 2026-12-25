@@ -140,17 +140,6 @@ fn find_chapter_jump_target(chapters: &[&Chapter], query: &str) -> Option<usize>
     if chapters.is_empty() || query.is_empty() {
         return None;
     }
-    if let Ok(number) = query.parse::<usize>()
-        && number > 0
-    {
-        let exact = chapters.iter().position(|chapter| {
-            chapter
-                .title
-                .split(|c: char| !c.is_ascii_digit())
-                .any(|digits| digits.parse::<usize>() == Ok(number))
-        });
-        return Some(exact.unwrap_or_else(|| (number - 1).min(chapters.len() - 1)));
-    }
     let query = query.to_lowercase();
     chapters
         .iter()
@@ -645,7 +634,7 @@ impl AppShell {
                             .child(
                                 input::field(
                                     &self.chapter_input,
-                                    "跳转章节（序号或名称）…",
+                                    "跳转章节",
                                     palette,
                                     window,
                                     cx,
@@ -884,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn jump_prefers_exact_numbers_then_position_or_case_insensitive_title() {
+    fn jump_matches_only_the_first_case_insensitive_title_substring() {
         let chapters = [
             "第 145 话",
             "序章",
@@ -903,12 +892,13 @@ mod tests {
         });
         let refs = chapters.each_ref();
         for (query, target) in [
-            ("45", Some(2)),
+            ("45", Some(0)),
             (" 045 ", Some(2)),
             ("12", Some(5)),
             ("1", Some(0)),
-            ("2", Some(1)),
-            ("999", Some(5)),
+            ("2", Some(5)),
+            ("3", None),
+            ("999", None),
             ("eXtra", Some(3)),
             ("序", Some(1)),
             ("missing", None),

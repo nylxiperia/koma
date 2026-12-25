@@ -251,6 +251,8 @@ pub struct InstalledSourceRecord {
     pub source_url: Option<String>,
     pub enabled: bool,
     pub added_at_unix: i64,
+    #[serde(default)]
+    pub sort_order: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

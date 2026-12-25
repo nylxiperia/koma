@@ -69,7 +69,9 @@ impl ConfigStore {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("config.json");
-        let tmp_path = self.path.with_file_name(format!("{file_name}.{pid}.{seq}.tmp"));
+        let tmp_path = self
+            .path
+            .with_file_name(format!("{file_name}.{pid}.{seq}.tmp"));
         std::fs::write(&tmp_path, payload.as_bytes()).map_err(|source| StorageError::Io {
             path: tmp_path.clone(),
             source,

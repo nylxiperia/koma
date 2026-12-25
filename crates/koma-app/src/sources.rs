@@ -100,10 +100,17 @@ struct SourceStore(Arc<dyn SourceStateStore>);
 
 impl SourceStateStore for SourceStore {
     fn load_data(&self, source: &str, key: &str) -> CoreResult<Option<Value>> {
+        // Concurrent header builders must never see another request's device.
+        if source == COPY_MANGA && DEVICE_KEYS.contains(&key) {
+            return Ok(None);
+        }
         self.0.load_data(source, key)
     }
 
     fn save_data(&self, source: &str, key: &str, value: &Value) -> CoreResult<()> {
+        if source == COPY_MANGA && DEVICE_KEYS.contains(&key) {
+            return Ok(());
+        }
         self.0.save_data(source, key, value)
     }
 
@@ -328,6 +335,11 @@ impl SourceManager {
         Ok(self.db.list_installed_sources()?)
     }
 
+    pub fn reorder(&self, order: &[SourceId]) -> Result<Vec<InstalledSourceRecord>> {
+        self.db.reorder_installed_sources(order)?;
+        self.installed()
+    }
+
     fn managed_path(&self, record: &InstalledSourceRecord) -> Result<PathBuf> {
         // Existing installs may use a different basename. Validate both the
         // trusted source ID and the stored single component before joining.
@@ -479,10 +491,18 @@ impl SourceManager {
                 record.enabled = !record.enabled;
                 if record.enabled {
                     let source = self.read(&record)?;
-                    self.db.upsert_installed_source(&record)?;
+                    ensure!(
+                        self.db
+                            .set_installed_source_enabled(&record.id.0, record.enabled)?,
+                        "漫画源已移除。"
+                    );
                     Ok(ImportOutcome::Loaded(record, self.publish(source)))
                 } else {
-                    self.db.upsert_installed_source(&record)?;
+                    ensure!(
+                        self.db
+                            .set_installed_source_enabled(&record.id.0, record.enabled)?,
+                        "漫画源已移除。"
+                    );
                     self.unload(&record.id);
                     Ok(ImportOutcome::Disabled(record))
                 }
@@ -567,6 +587,14 @@ impl SourceManager {
             source_url,
             enabled: previous.is_none_or(|r| r.enabled),
             added_at_unix: previous.map_or(now, |r| r.added_at_unix),
+            sort_order: match previous {
+                Some(r) => r.sort_order,
+                None => records
+                    .last()
+                    .map_or(-1, |r| r.sort_order)
+                    .checked_add(1)
+                    .context("漫画源排序序号已达上限。")?,
+            },
         };
         let previous_path = previous.map(|r| self.managed_path(r)).transpose()?;
         let store = Arc::new(SwitchableSourceStore::new(self.db.clone()));
@@ -584,9 +612,6 @@ impl SourceManager {
         );
 
         let path = self.write_candidate(&mut record, &records, script.as_bytes())?;
-        // Ensure any device identifiers written during candidate init are cleared
-        // inside the same SQLite commit transaction.
-        clear_device_data(&record.id, store.as_ref())?;
         if let Err(error) = store.commit_to_live(&record) {
             remove_script(&path);
             return Err(error);
@@ -834,6 +859,62 @@ mod tests {
     }
 
     #[test]
+    fn new_sources_append_and_replacements_keep_their_position() -> Result<()> {
+        with_installed(|manager, first, path| {
+            let pending = HashSet::new();
+            fs::write(path, SCRIPT.replace("key=\"demo\"", "key=\"second\""))?;
+            manager.change(Change::Import(path.into()), 2, &pending)?;
+            let second = SourceId("second".into());
+            let order = [second.clone(), first.id.clone()];
+            let rows = manager.installed()?;
+            assert_eq!(rows[0], first);
+            assert_eq!(rows[1].id, second);
+            assert_eq!(rows[1].sort_order, 1);
+            let sorted = manager.reorder(&order)?;
+            assert_eq!(sorted[0].id, second);
+            manager.change(
+                Change::Replace {
+                    source_id: first.id.clone(),
+                    script: SCRIPT.into(),
+                },
+                3,
+                &pending,
+            )?;
+            let rows = manager.installed()?;
+            assert_eq!(rows[1].id, first.id);
+            assert_eq!(rows[1].sort_order, 1);
+            manager.change(Change::Toggle(rows[1].clone()), 4, &pending)?;
+            assert!(!manager.installed()?[1].enabled);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn copy_manga_device_keys_never_reach_staged_or_live_storage() -> Result<()> {
+        with_installed(|manager, _, _| {
+            let db = &manager.db;
+            let staged = Arc::new(SwitchableSourceStore::new(db.clone()));
+            for inner in [staged as Arc<dyn SourceStateStore>, db.clone()] {
+                let store = SourceStore(inner.clone());
+                for key in DEVICE_KEYS {
+                    for value in ["first", "concurrent"] {
+                        store.save_data(COPY_MANGA, key, &value.into())?;
+                        assert_eq!(store.load_data(COPY_MANGA, key)?, None);
+                        assert_eq!(inner.load_data(COPY_MANGA, key)?, None);
+                        assert_eq!(db.load_data(COPY_MANGA, key)?, None);
+                    }
+                    inner.save_data(COPY_MANGA, key, &"legacy".into())?;
+                    assert_eq!(store.load_data(COPY_MANGA, key)?, None);
+                    store.delete_data(COPY_MANGA, key)?;
+                }
+                store.save_data(COPY_MANGA, "account", &true.into())?;
+                assert_eq!(store.load_data(COPY_MANGA, "account")?, Some(true.into()));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn copy_manga_install_and_restore_use_fresh_devices_and_hide_controls() -> Result<()> {
         with_installed(|manager, _, _| {
             let db = &manager.db;
@@ -877,7 +958,18 @@ mod tests {
                     if(!this.loadData("installed")) this.saveData("_device", "init");
                     this.saveData("installed", true);
                 }
-                comic={loadInfo:()=>({title:this.loadSetting("auto_clear_device_info") === true ? "fresh" : "stale", cover:"https://demo/shared",chapters:{One:{ep:"chapter"}}})}
+                comic={loadInfo:async ()=>{
+                    await Promise.all([1,2,3].map(async request=>{
+                        for(const k of ["_deviceinfo","_device","_pseudoid"]) {
+                            if(this.loadData(k) != null) throw "shared device";
+                            this.saveData(k, request);
+                        }
+                        await Promise.resolve();
+                        for(const k of ["_deviceinfo","_device","_pseudoid"]) this.deleteData(k);
+                    }));
+                    return {title:this.loadSetting("auto_clear_device_info") === true ? "fresh" : "stale",
+                            cover:"https://demo/shared", chapters:{One:{ep:"chapter"}}};
+                }}
             }"#;
             seed()?;
             db.save_data("demo", "_device", &"other".into())?;

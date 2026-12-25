@@ -273,7 +273,7 @@ pub(super) fn field(
                     .when(!value.visible, |el| el.opacity(0.)),
             )
         })
-        .when(value.text.is_empty(), |el| {
+        .when(value.text.is_empty() && !focused, |el| {
             el.child(
                 div()
                     .truncate()

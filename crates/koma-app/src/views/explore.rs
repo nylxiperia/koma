@@ -881,6 +881,7 @@ mod tests {
                 source_url: None,
                 enabled: name != "disabled",
                 added_at_unix: 0,
+                sort_order: 0,
             })?;
         }
         std::fs::write(

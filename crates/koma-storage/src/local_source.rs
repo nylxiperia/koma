@@ -70,7 +70,10 @@ pub fn scan_roots(roots: &[String]) -> Vec<ComicSummary> {
         let listing = match Listing::read(&path) {
             Ok(listing) => listing,
             Err(err) => {
-                eprintln!("Skipping unreadable library root '{}': {err}", path.display());
+                eprintln!(
+                    "Skipping unreadable library root '{}': {err}",
+                    path.display()
+                );
                 continue;
             }
         };
@@ -80,7 +83,10 @@ pub fn scan_roots(roots: &[String]) -> Vec<ComicSummary> {
                 match Listing::read(&child) {
                     Ok(listing) => include(&child, listing),
                     Err(err) => {
-                        eprintln!("Skipping unreadable library entry '{}': {err}", child.display());
+                        eprintln!(
+                            "Skipping unreadable library entry '{}': {err}",
+                            child.display()
+                        );
                     }
                 }
             }

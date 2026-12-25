@@ -60,7 +60,7 @@ fn open_creates_wal_schema_once_and_preserves_rows() -> TestResult {
     let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     assert_eq!(mode, "wal");
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     for name in [
         "idx_favorite_comics_added",
         "idx_reading_progress_updated",
@@ -93,14 +93,14 @@ fn failed_migration_rolls_back_and_newer_schemas_are_preserved() -> TestResult {
         |r| r.get(0),
     )?;
     assert_eq!(tables, 1);
-    conn.execute_batch("PRAGMA user_version = 4;")?;
+    conn.execute_batch("PRAGMA user_version = 5;")?;
     assert!(matches!(
         open(&paths),
-        Err(StorageError::UnsupportedSchema(4))
+        Err(StorageError::UnsupportedSchema(5))
     ));
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        4
+        5
     );
     Ok(())
 }
@@ -464,9 +464,11 @@ fn installed_sources_and_download_tasks_round_trip() -> TestResult {
         source_url: None,
         enabled: true,
         added_at_unix: 4,
+        sort_order: 9,
     };
     db.upsert_installed_source(&source)?;
     source.enabled = false;
+    source.sort_order = 7;
     source.source_url = Some("https://example.org/a.js".into());
     db.upsert_installed_source(&source)?;
     let mut task = DownloadTask {
@@ -523,16 +525,72 @@ fn v3_conflict_rolls_back_intermediate_v2_tables() -> TestResult {
 }
 
 #[test]
+fn migrate_v3_preserves_source_order_and_reorders_atomically() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::under_root(tmp.path());
+    drop(open(&paths)?);
+    let conn = Connection::open(paths.library_db())?;
+    conn.execute_batch(
+        "ALTER TABLE installed_sources DROP COLUMN sort_order;
+         INSERT INTO installed_sources VALUES
+            ('c','C','1','c.js',NULL,1,8),
+            ('a','A','1','a.js',NULL,1,3),
+            ('b','B','1','b.js',NULL,0,8);
+         PRAGMA user_version=3;
+         CREATE TRIGGER fail_rank BEFORE UPDATE ON installed_sources
+         BEGIN SELECT RAISE(ABORT, 'failed rank'); END;",
+    )?;
+    assert!(matches!(open(&paths), Err(StorageError::Database(_))));
+    let version = || conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+    assert_eq!(version()?, 3);
+    conn.execute_batch("DROP TRIGGER fail_rank;")?;
+    let db = open(&paths)?;
+    assert_eq!(version()?, 4);
+    let original = db.list_installed_sources()?;
+    let positions = |rows: &[InstalledSourceRecord]| {
+        rows.iter()
+            .map(|r| (r.id.clone(), r.sort_order))
+            .collect::<Vec<_>>()
+    };
+    let [a, b, c] = ["a", "b", "c"].map(|k| SourceId(k.into()));
+    assert_eq!(
+        positions(&original),
+        [(b.clone(), 0), (c.clone(), 1), (a.clone(), 2)]
+    );
+    assert!(!original[0].enabled);
+    for invalid in [
+        vec![a.clone(), b.clone()],
+        vec![a.clone(), c.clone(), c.clone()],
+        vec![a.clone(), b.clone(), SourceId("unknown".into())],
+    ] {
+        assert!(matches!(
+            db.reorder_installed_sources(&invalid),
+            Err(StorageError::InvalidSourceOrder)
+        ));
+        assert_eq!(db.list_installed_sources()?, original);
+    }
+    db.reorder_installed_sources(&[c.clone(), a.clone(), b.clone()])?;
+    drop(db);
+    let reordered = open(&paths)?.list_installed_sources()?;
+    assert_eq!(positions(&reordered), [(c, 0), (a, 1), (b, 2)]);
+    assert!(!reordered[2].enabled);
+    Ok(())
+}
+
+#[test]
 fn migrate_v2_preserves_source_state_and_stores_modes_per_comic() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let paths = AppPaths::under_root(tmp.path());
     open(&paths)?.save_data("demo", "key", &true.into())?;
     let conn = Connection::open(paths.library_db())?;
-    conn.execute_batch("DROP TABLE comic_reading_modes; PRAGMA user_version=2;")?;
+    conn.execute_batch(
+        "DROP TABLE comic_reading_modes;
+        ALTER TABLE installed_sources DROP COLUMN sort_order; PRAGMA user_version=2;",
+    )?;
     let db = open(&paths)?;
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        3
+        4
     );
     assert_eq!(db.load_data("demo", "key")?, Some(true.into()));
     let local = comic_id("local");

@@ -2,15 +2,18 @@ use super::{AppShell, Input, input, pages};
 use crate::{
     sources::{Change, ImportOutcome, SourceManager, newer_version},
     theme::{TEXT_CONTROL, ThemePalette},
-    ui::button,
+    ui::{ContextMenu, ContextMenuExt, button, icon, primary_button},
     views::persistence::timestamp,
 };
-use gpui::{Div, Entity, PathPromptOptions, Window, div, prelude::*, px, rems};
+use gpui::{
+    Bounds, CursorStyle, Div, Entity, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
+    Pixels, Window, canvas, div, prelude::*, px, rems,
+};
 use koma_core::{
     InstalledSourceRecord, SourceCatalogEntry, SourceId, SourceSettingKind, SourceSettingSpec,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 #[derive(Default)]
 pub(in crate::views) struct SourceSettings {
@@ -18,9 +21,22 @@ pub(in crate::views) struct SourceSettings {
     panel_job: Option<gpui::Task<()>>,
     replacement: Option<Replacement>,
     message: Option<String>,
+    drag: Option<SourceDrag>,
+    row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+}
+
+struct SourceDrag {
+    from: usize,
+    target: usize,
 }
 
 impl SourceSettings {
+    fn drag_target(&self, y: Pixels) -> Option<usize> {
+        let bounds = self.row_bounds.borrow();
+        let last = bounds.len().checked_sub(1)?;
+        Some(bounds.partition_point(|row| row.bottom() < y).min(last))
+    }
+
     pub(in crate::views) fn is_catalog(&self) -> bool {
         matches!(self.panel, Some(Panel::Catalog { .. }))
     }
@@ -140,6 +156,7 @@ impl AppShell {
         }
         self.settings.sources.message = None;
         self.settings.sources.replacement = None;
+        self.settings.sources.drag = None;
         let pending = self.explore.restoring.clone();
         self.mutate_source(
             cx,
@@ -174,9 +191,14 @@ impl AppShell {
                 };
                 state.broken.remove(&id);
                 state.loaded.remove(&id);
-                state.installed.retain(|r| r.id != id);
                 if let Some(r) = record {
-                    state.installed.insert(0, r);
+                    if let Some(existing) = state.installed.iter_mut().find(|item| item.id == id) {
+                        *existing = r;
+                    } else {
+                        state.installed.push(r);
+                    }
+                } else {
+                    state.installed.retain(|r| r.id != id);
                 }
                 shell.media.reset(shell.config.decode_cache_mib, cx);
                 if let Some(info) = info {
@@ -192,6 +214,83 @@ impl AppShell {
                 }
             },
         );
+    }
+
+    fn reorder_source(&mut self, from: usize, target: usize, cx: &mut Context<Self>) {
+        let rows = &mut self.explore.installed;
+        if self.explore.mutation.is_some()
+            || from == target
+            || from >= rows.len()
+            || target >= rows.len()
+        {
+            return;
+        }
+        let previous = rows.clone();
+        let record = rows.remove(from);
+        rows.insert(target, record);
+        let order: Vec<_> = rows.iter().map(|r| r.id.clone()).collect();
+        self.settings.sources.message = None;
+        self.mutate_source(
+            cx,
+            move |manager| manager.reorder(&order),
+            move |shell, result, _| match result {
+                Ok(rows) => shell.explore.installed = rows,
+                Err(e) => {
+                    shell.explore.installed = previous;
+                    shell.settings.sources.message = Some(format!("保存漫画源排序失败。{e}"));
+                }
+            },
+        );
+    }
+
+    fn source_drag_events(&self, cx: &Context<Self>) -> impl IntoElement {
+        let dragging = self.settings.sources.drag.is_some();
+        let moved = cx.listener(|shell, event: &MouseMoveEvent, _, cx| {
+            let state = &mut shell.settings.sources;
+            if state.drag.is_none() {
+                return;
+            }
+            if !event.dragging() {
+                state.drag = None;
+                cx.notify();
+            } else if let Some(target) = state.drag_target(event.position.y)
+                && let Some(drag) = &mut state.drag
+                && drag.target != target
+            {
+                drag.target = target;
+                cx.notify();
+            }
+        });
+        let released = cx.listener(|shell, event: &MouseUpEvent, _, cx| {
+            let state = &mut shell.settings.sources;
+            if event.button == MouseButton::Left
+                && let Some(drag) = state.drag.take()
+            {
+                if let Some(target) = state.drag_target(event.position.y) {
+                    shell.reorder_source(drag.from, target, cx);
+                }
+                cx.notify();
+            }
+        });
+        canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                if dragging {
+                    window.set_window_cursor_style(CursorStyle::ClosedHand);
+                }
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() {
+                        moved(event, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase.capture() {
+                        released(event, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
     }
 
     fn replacement_bar(
@@ -261,7 +360,15 @@ impl AppShell {
     }
 
     pub(in crate::views) fn escape_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.picker_open() {
+            return;
+        }
         let state = &mut self.settings.sources;
+        if state.drag.take().is_some() {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if state.replacement.take().is_none() {
             if state.panel.is_none() {
                 return;
@@ -485,6 +592,10 @@ impl AppShell {
         }
         match &state.panel {
             None => {
+                let bounds = state.row_bounds.clone();
+                rows = rows.on_children_prepainted(move |children, _, _| {
+                    *bounds.borrow_mut() = children;
+                });
                 for (i, record) in self.explore.installed.iter().enumerate() {
                     rows = rows.child(self.managed_row(record, i, palette, cx));
                 }
@@ -530,7 +641,10 @@ impl AppShell {
             }
         }
         if state.panel.is_none() {
-            return column.id(viewport_id).child(rows);
+            return column
+                .id(viewport_id)
+                .child(rows)
+                .child(self.source_drag_events(cx));
         }
         div()
             .id(viewport_id)
@@ -568,7 +682,6 @@ impl AppShell {
         let enabled = ready && self.explore.mutation.is_none();
         let id = r.id.clone();
         let toggle = r.clone();
-        let remove = r.clone();
         let label = if !ready {
             "加载中…"
         } else if r.enabled {
@@ -581,7 +694,54 @@ impl AppShell {
             .loaded
             .get(&id)
             .is_some_and(|info| !info.settings.is_empty());
+        let action = cx.listener(move |shell, _, _, cx| {
+            shell.change_source(Change::Toggle(toggle.clone()), cx);
+        });
+        let switch = if r.enabled {
+            primary_button(("toggle", i), label, palette, enabled, action).justify_end()
+        } else {
+            button(("toggle", i), label, palette, enabled, action)
+                .bg(palette.surface)
+                .border_1()
+                .border_color(palette.rule_strong)
+        }
+        .w(px(34.))
+        .h(px(20.))
+        .px(px(if r.enabled { 3. } else { 2. }))
+        .child(div().size(px(14.)).rounded_full().bg(if r.enabled {
+            palette.paper
+        } else {
+            palette.muted
+        }));
+
+        let drag = self.settings.sources.drag.as_ref();
+        let grip = div()
+            .flex()
+            .flex_none()
+            .size(px(24.))
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .when(enabled && self.explore.installed.len() > 1, |el| {
+                el.cursor(CursorStyle::OpenHand)
+                    .hover(move |s| s.bg(palette.hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, _, cx| {
+                            shell.settings.sources.drag = Some(SourceDrag { from: i, target: i });
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+            })
+            .child(icon("M4 9h16 M4 15h16", palette.muted, 16.));
         let row = row()
+            .rounded(px(10.))
+            .when(drag.is_some_and(|d| d.target == i), |el| {
+                el.bg(palette.hover)
+            })
+            .when(drag.is_some_and(|d| d.from == i), |el| el.opacity(0.55))
+            .child(grip)
             .child(source_title(&r.name, &r.version, palette))
             .child(
                 button(
@@ -594,36 +754,17 @@ impl AppShell {
                 .h(px(26.))
                 .px(px(10.))
                 .child("设置"),
-            );
-        let row = row
-            .child(
-                button(
-                    ("toggle", i),
-                    label,
-                    palette,
-                    enabled,
-                    cx.listener(move |shell, _, _, cx| {
-                        shell.change_source(Change::Toggle(toggle.clone()), cx);
-                    }),
-                )
-                .h(px(26.))
-                .px(px(10.))
-                .child(label),
             )
-            .child(
-                button(
-                    ("remove-source", i),
-                    "移除",
-                    palette,
-                    enabled,
-                    cx.listener(move |shell, _, _, cx| {
-                        shell.change_source(Change::Remove(remove.clone()), cx);
-                    }),
-                )
-                .h(px(26.))
-                .px(px(10.))
-                .child("移除"),
-            );
+            .child(switch)
+            .when(enabled, |el| {
+                let target = r.clone();
+                el.context_menu(cx, move |_, position| {
+                    let record = target.clone();
+                    ContextMenu::new(position).item("卸载", move |shell, _, cx| {
+                        shell.change_source(Change::Remove(record.clone()), cx);
+                    })
+                })
+            });
         div()
             .child(row)
             .children(self.explore.broken.get(&r.id).cloned())
@@ -637,32 +778,30 @@ impl AppShell {
         cx: &Context<Self>,
     ) -> Div {
         let installed = self.explore.installed.iter().find(|r| r.id.0 == entry.key);
-        let (label, enabled) = match installed {
-            None => ("安装", true),
-            Some(r) if newer_version(&entry.version, &r.version) => ("更新", true),
-            _ => ("已安装", false),
-        };
-        let overwrite = installed.is_some();
-        let target = entry.clone();
-        row()
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .flex_col()
-                    .gap(px(5.))
-                    .child(source_title(&entry.name, &entry.version, palette))
-                    .when_some(entry.description.clone(), |el, text| {
-                        el.child(div().text_color(palette.muted).child(text))
-                    }),
-            )
-            .child(
+        let enabled = self.explore.mutation.is_none()
+            && installed.is_none_or(|r| !self.explore.restoring.contains(&r.id));
+        let mut row = row().child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .flex_col()
+                .gap(px(5.))
+                .child(source_title(&entry.name, &entry.version, palette))
+                .when_some(entry.description.clone(), |el, text| {
+                    el.child(div().text_color(palette.muted).child(text))
+                }),
+        );
+        if installed.is_none_or(|r| newer_version(&entry.version, &r.version)) {
+            let overwrite = installed.is_some();
+            let label = if overwrite { "更新" } else { "安装" };
+            let target = entry.clone();
+            row = row.child(
                 button(
                     ("install", i),
                     label,
                     palette,
-                    enabled && self.explore.mutation.is_none(),
+                    enabled,
                     cx.listener(move |shell, _, _, cx| {
                         shell.change_source(
                             Change::Install {
@@ -677,7 +816,25 @@ impl AppShell {
                 .px(px(12.))
                 .bg(palette.surface)
                 .child(label),
+            );
+        }
+        row.when_some(installed, |row, r| {
+            let record = r.clone();
+            row.child(
+                button(
+                    ("uninstall", i),
+                    "卸载",
+                    palette,
+                    enabled,
+                    cx.listener(move |shell, _, _, cx| {
+                        shell.change_source(Change::Remove(record.clone()), cx);
+                    }),
+                )
+                .h(px(26.))
+                .px(px(12.))
+                .child("卸载"),
             )
+        })
     }
 
     fn setting_row(
@@ -794,6 +951,97 @@ mod tests {
     use super::*;
     use koma_core::AppConfig;
     use koma_storage::{AppPaths, ConfigStore};
+
+    #[test]
+    fn drag_targets_follow_scrolled_rows_of_different_heights() {
+        let state = SourceSettings::default();
+        assert_eq!(state.drag_target(px(0.)), None);
+        *state.row_bounds.borrow_mut() = [(-20., 38.), (24., 72.), (102., 38.)]
+            .map(|(top, height)| {
+                Bounds::new(
+                    gpui::point(px(0.), px(top)),
+                    gpui::size(px(200.), px(height)),
+                )
+            })
+            .into();
+        for (y, target) in [
+            (-60., 0),
+            (10., 0),
+            (35., 1),
+            (90., 1),
+            (118., 2),
+            (200., 2),
+        ] {
+            assert_eq!(state.drag_target(px(y)), Some(target));
+        }
+    }
+
+    #[test]
+    fn reorder_updates_explore_immediately_and_rolls_back_a_failed_save() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("koma-reorder-{}", std::process::id()));
+        let paths = AppPaths::under_root(&root);
+        paths.ensure_all()?;
+        let db = koma_storage::LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
+        for (sort_order, key) in [(0, "a"), (1, "b"), (2, "c")] {
+            db.upsert_installed_source(&InstalledSourceRecord {
+                id: SourceId(key.into()),
+                name: key.into(),
+                script_file: format!("{key}.js"),
+                version: "1".into(),
+                source_url: None,
+                enabled: false,
+                added_at_unix: 1,
+                sort_order,
+            })?;
+        }
+        gpui_platform::headless().run(move |cx| {
+            let store = ConfigStore::new(paths.config_file());
+            let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
+            cx.spawn(async move |cx| {
+                if let Some(start) = shell.update(cx, |s, _| s.persistence.pending.take()) {
+                    start.await;
+                }
+                let save = shell.update(cx, |s, cx| {
+                    s.reorder_source(1, 1, cx);
+                    assert!(s.explore.mutation.is_none());
+                    s.reorder_source(0, 2, cx);
+                    assert_eq!(
+                        s.explore
+                            .installed
+                            .iter()
+                            .map(|r| r.id.0.as_str())
+                            .collect::<Vec<_>>(),
+                        ["b", "c", "a"]
+                    );
+                    s.explore.mutation.take()
+                });
+                if let Some(save) = save {
+                    save.await;
+                }
+                let (sorted, failed) = shell.update(cx, |s, cx| {
+                    let sorted = s.explore.installed.clone();
+                    assert_eq!(sorted[2].sort_order, 2);
+                    assert_eq!(db.list_installed_sources().ok(), Some(sorted.clone()));
+                    assert!(matches!(db.remove_installed_source("a"), Ok(true)));
+                    s.reorder_source(2, 0, cx);
+                    assert_eq!(s.explore.installed[0].id.0, "a");
+                    (sorted, s.explore.mutation.take())
+                });
+                if let Some(failed) = failed {
+                    failed.await;
+                }
+                shell.update(cx, |s, _| {
+                    assert!(s.settings.sources.message.is_some());
+                    assert_eq!(s.explore.installed, sorted);
+                });
+                shell.update(cx, AppShell::close_services).await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn older_setting_save_preserves_new_edits_and_queued_saves() -> anyhow::Result<()> {

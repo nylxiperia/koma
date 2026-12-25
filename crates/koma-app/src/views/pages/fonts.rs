@@ -39,14 +39,14 @@ fn choices<'a>(current: Option<&'a str>, fonts: &'a [String]) -> Vec<Option<&'a 
 pub(super) fn trigger(
     shell: &AppShell,
     palette: ThemePalette,
-    focused: bool,
+    window: Option<&Window>,
     cx: &Context<AppShell>,
 ) -> impl IntoElement {
     let current = label(
         shell.config.font.ui_family.as_deref(),
         &shell.installed_fonts,
     );
-    let open = shell.settings.picker.is_some();
+    let open = shell.settings.picker_open();
     let chevron = if open {
         "M6 15l6-6 6 6"
     } else {
@@ -60,7 +60,7 @@ pub(super) fn trigger(
         palette,
         true,
         cx.listener(|shell, _, window, cx| {
-            if shell.settings.picker.is_some() {
+            if shell.settings.picker_open() {
                 shell.settings.dismiss_picker(window, cx);
             } else {
                 let mut picker = FontPicker::new(
@@ -68,8 +68,16 @@ pub(super) fn trigger(
                     &shell.installed_fonts,
                     cx,
                 );
-                window.focus(&picker.focus_handle(), cx);
-                picker.reset_caret(cx);
+                window.focus(&picker.panel_focus, cx);
+                picker.search_blur =
+                    Some(cx.on_blur(&picker.search_focus, window, |shell, _, cx| {
+                        if let Some(picker) = &mut shell.settings.picker {
+                            picker.caret_blink = None;
+                            picker.caret_visible = false;
+                            picker.marked = None;
+                            cx.notify();
+                        }
+                    }));
                 shell.settings.picker = Some(picker);
                 cx.notify();
             }
@@ -105,6 +113,7 @@ pub(super) fn trigger(
         })
         .child(button)
         .when_some(shell.settings.picker.as_ref(), |el, picker| {
+            let focused = window.is_some_and(|window| picker.search_focused(window));
             // This zero-size origin follows the trigger through scrolling and resizing.
             // Only the button contributes to the row's layout.
             let menu = anchored()
@@ -143,7 +152,9 @@ impl FontChoice {
 }
 
 pub(super) struct FontPicker {
-    focus: FocusHandle,
+    panel_focus: FocusHandle,
+    search_focus: FocusHandle,
+    search_blur: Option<gpui::Subscription>,
     scroll: UniformListScrollHandle,
     options: Rc<[FontOption]>,
     filtered: Rc<[usize]>,
@@ -203,14 +214,16 @@ impl FontPicker {
             .unwrap_or(0);
         scroll.scroll_to_item(active, ScrollStrategy::Nearest);
         Self {
-            focus: cx.focus_handle(),
+            panel_focus: cx.focus_handle(),
+            search_focus: cx.focus_handle(),
+            search_blur: None,
             scroll,
             filtered: filter_choices(&options, ""),
             query: String::new(),
             marked: None,
             options,
             active,
-            caret_visible: true,
+            caret_visible: false,
             caret_blink: None,
         }
     }
@@ -241,8 +254,13 @@ impl FontPicker {
         }));
     }
 
-    pub(super) fn focus_handle(&self) -> FocusHandle {
-        self.focus.clone()
+    pub(super) fn search_focused(&self, window: &Window) -> bool {
+        self.search_focus.is_focused(window)
+    }
+
+    pub(super) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<AppShell>) {
+        window.focus(&self.search_focus, cx);
+        self.reset_caret(cx);
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -263,7 +281,7 @@ impl FontPicker {
             self.query.pop();
         }
         self.refilter();
-        window.notify_text_input_changed(&self.focus);
+        window.notify_text_input_changed(&self.search_focus);
     }
 
     fn replace(&mut self, range: Option<Range<usize>>, text: &str, mark: bool) {
@@ -285,7 +303,7 @@ impl FontPicker {
         self.refilter();
     }
 
-    pub(super) fn move_focus(&mut self, reverse: bool, window: &mut Window, cx: &mut App) {
+    pub(super) fn move_focus(&mut self, reverse: bool) {
         let count = self.filtered.len();
         if count == 0 {
             return;
@@ -295,7 +313,6 @@ impl FontPicker {
         } else {
             (self.active + 1) % count
         };
-        window.focus(&self.focus, cx);
         self.scroll
             .scroll_to_item(self.active, ScrollStrategy::Nearest);
     }
@@ -361,7 +378,7 @@ impl FontPicker {
         .w_full()
         .h(px(28. * self.filtered.len().min(10) as f32));
 
-        let focus = self.focus.clone();
+        let focus = self.search_focus.clone();
         let show_caret = focused && self.caret_visible;
         let caret = || {
             div()
@@ -374,6 +391,7 @@ impl FontPicker {
         };
         let entity = cx.entity();
         let search = div()
+            .track_focus(&self.search_focus)
             .flex()
             .items_center()
             .flex_none()
@@ -396,7 +414,7 @@ impl FontPicker {
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
                     if let Some(picker) = &mut shell.settings.picker {
-                        window.focus(&picker.focus_handle(), cx);
+                        window.focus(&picker.search_focus, cx);
                         picker.reset_caret(cx);
                         cx.notify();
                     }
@@ -429,8 +447,8 @@ impl FontPicker {
                         .absolute()
                         .size_full(),
                     )
-                    .when(self.is_empty(), |el| {
-                        el.gap(px(1.)).when(focused, |el| el.child(caret())).child(
+                    .when(self.is_empty() && !focused, |el| {
+                        el.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
@@ -447,8 +465,8 @@ impl FontPicker {
                                 .text_ellipsis_middle()
                                 .child(self.query.clone()),
                         )
-                        .when(focused, |el| el.child(caret()))
-                    }),
+                    })
+                    .when(focused, |el| el.child(caret())),
             )
             .when(!self.is_empty(), |el| {
                 el.child(
@@ -459,7 +477,7 @@ impl FontPicker {
                         true,
                         cx.listener(|shell, _, window, cx| {
                             if let Some(picker) = &mut shell.settings.picker {
-                                window.focus(&picker.focus, cx);
+                                window.focus(&picker.search_focus, cx);
                                 picker.erase(true, window);
                                 picker.reset_caret(cx);
                                 cx.notify();
@@ -474,7 +492,7 @@ impl FontPicker {
             });
 
         popover("font-picker", palette)
-            .track_focus(&self.focus)
+            .track_focus(&self.panel_focus)
             .w(px(264.))
             .overflow_hidden()
             .on_mouse_down_out(
@@ -501,7 +519,7 @@ impl FontPicker {
 }
 
 // GPUI sends both ordinary character input and IME commits through this handler.
-// Only register it while the floating picker owns focus.
+// Only register it while the search field owns focus.
 impl EntityInputHandler for AppShell {
     fn text_for_range(
         &mut self,
@@ -596,6 +614,27 @@ impl EntityInputHandler for AppShell {
 #[cfg(test)]
 mod tests {
     use super::{FontOption, FontPicker, choices, filter_choices, label};
+
+    #[test]
+    fn keyboard_navigation_does_not_start_the_search_caret() {
+        gpui_platform::headless().run(|cx| {
+            let mut picker = FontPicker::new(None, &["Demo".into()], cx);
+            picker.move_focus(false);
+            assert_eq!(
+                picker
+                    .active_family()
+                    .and_then(super::FontChoice::into_option)
+                    .as_deref(),
+                Some("Demo")
+            );
+            picker.move_focus(true);
+            assert_eq!(picker.active, 0);
+            assert!(picker.is_empty());
+            assert!(!picker.caret_visible);
+            assert!(picker.caret_blink.is_none());
+            cx.quit();
+        });
+    }
 
     #[test]
     fn altgr_text_filters_fonts_and_control_input_preserves_selection() {

@@ -86,7 +86,7 @@ fn migrate(connection: &mut Connection) -> StorageResult<()> {
                 ON favorite_images(source_id, comic_raw_id, chapter_id, page_index);
             PRAGMA user_version = 1;",
         )?,
-        1..=3 => {}
+        1..=4 => {}
         _ => return Err(StorageError::UnsupportedSchema(version)),
     }
     if version < 2 {
@@ -94,6 +94,9 @@ fn migrate(connection: &mut Connection) -> StorageResult<()> {
     }
     if version < 3 {
         tx.execute_batch(sources::SCHEMA_V3)?;
+    }
+    if version < 4 {
+        tx.execute_batch(sources::SCHEMA_V4)?;
     }
     tx.commit()?;
     Ok(())
@@ -117,7 +120,7 @@ impl LibraryDb {
         connection.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
         let current_version: i64 =
             connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if current_version > 3 {
+        if current_version > 4 {
             return Err(StorageError::UnsupportedSchema(current_version));
         }
 
@@ -312,7 +315,8 @@ impl LibraryDb {
             }
             match fs::symlink_metadata(path) {
                 Ok(info) if info.is_file() => {
-                    let current_bytes = fs::read(path).map_err(|err| StorageError::io(path, err))?;
+                    let current_bytes =
+                        fs::read(path).map_err(|err| StorageError::io(path, err))?;
                     if content_hash_hex(&current_bytes) != id.0 {
                         write_image(path, bytes)?;
                     }

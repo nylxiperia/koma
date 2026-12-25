@@ -4,10 +4,10 @@ use koma_core::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{LibraryDb, PageIndex, comic_id_from_row};
-use crate::StorageResult;
+use crate::{StorageError, StorageResult};
 
 pub(super) const SCHEMA_V2: &str = "
     CREATE TABLE installed_sources (
@@ -41,6 +41,16 @@ pub(super) const SCHEMA_V3: &str = "
         PRIMARY KEY (source_id, raw_id)
     );
     PRAGMA user_version = 3;";
+
+pub(super) const SCHEMA_V4: &str = "
+    ALTER TABLE installed_sources ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+    WITH ranked AS (
+        SELECT source_key, ROW_NUMBER() OVER (ORDER BY added_at_unix DESC, source_key) - 1 AS pos
+        FROM installed_sources
+    )
+    UPDATE installed_sources SET sort_order = ranked.pos
+    FROM ranked WHERE installed_sources.source_key = ranked.source_key;
+    PRAGMA user_version = 4;";
 
 fn reading_mode(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReadingMode> {
     let code: String = row.get("reading_mode")?;
@@ -116,11 +126,12 @@ impl LibraryDb {
     fn write_record(db: &Connection, record: &InstalledSourceRecord) -> StorageResult<()> {
         db.execute(
             "INSERT INTO installed_sources
-                (source_key,name,version,script_file,source_url,enabled,added_at_unix)
-             VALUES (?,?,?,?,?,?,?)
+                (source_key,name,version,script_file,source_url,enabled,added_at_unix,sort_order)
+             VALUES (?,?,?,?,?,?,?,?)
              ON CONFLICT(source_key) DO UPDATE SET name=excluded.name, version=excluded.version,
                 script_file=excluded.script_file, source_url=excluded.source_url,
-                enabled=excluded.enabled, added_at_unix=excluded.added_at_unix",
+                enabled=excluded.enabled, added_at_unix=excluded.added_at_unix,
+                sort_order=excluded.sort_order",
             params![
                 record.id.0,
                 record.name,
@@ -128,10 +139,22 @@ impl LibraryDb {
                 record.script_file,
                 record.source_url,
                 record.enabled,
-                record.added_at_unix
+                record.added_at_unix,
+                record.sort_order
             ],
         )?;
         Ok(())
+    }
+
+    pub fn set_installed_source_enabled(
+        &self,
+        source_key: &str,
+        enabled: bool,
+    ) -> StorageResult<bool> {
+        Ok(self.connection()?.execute(
+            "UPDATE installed_sources SET enabled=? WHERE source_key=?",
+            params![enabled, source_key],
+        )? != 0)
     }
 
     pub fn remove_installed_source(&self, source_key: &str) -> StorageResult<bool> {
@@ -141,9 +164,30 @@ impl LibraryDb {
         )? != 0)
     }
 
+    pub fn reorder_installed_sources(&self, order: &[SourceId]) -> StorageResult<()> {
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM installed_sources", [], |r| r.get(0))?;
+        if usize::try_from(count) != Ok(order.len()) {
+            return Err(StorageError::InvalidSourceOrder);
+        }
+        let mut seen = HashSet::with_capacity(order.len());
+        let mut update =
+            tx.prepare("UPDATE installed_sources SET sort_order=? WHERE source_key=?")?;
+        for (index, id) in (0_i64..).zip(order) {
+            if !seen.insert(id) || update.execute(params![index, id.0])? != 1 {
+                return Err(StorageError::InvalidSourceOrder);
+            }
+        }
+        drop(update);
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_installed_sources(&self) -> StorageResult<Vec<InstalledSourceRecord>> {
         let db = self.connection()?;
-        db.prepare("SELECT * FROM installed_sources ORDER BY added_at_unix DESC, source_key")?
+        db.prepare("SELECT * FROM installed_sources ORDER BY sort_order ASC, added_at_unix DESC, source_key")?
             .query_and_then([], |row| {
                 Ok(InstalledSourceRecord {
                     id: SourceId(row.get("source_key")?),
@@ -153,6 +197,7 @@ impl LibraryDb {
                     source_url: row.get("source_url")?,
                     enabled: row.get("enabled")?,
                     added_at_unix: row.get("added_at_unix")?,
+                    sort_order: row.get("sort_order")?,
                 })
             })?
             .collect()
@@ -333,6 +378,7 @@ mod tests {
             source_url: None,
             enabled: true,
             added_at_unix: 1,
+            sort_order: 0,
         };
         db.upsert_installed_source(&old)?;
         db.save_data("demo", "account", &Value::from("original"))?;
