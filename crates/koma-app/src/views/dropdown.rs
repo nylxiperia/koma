@@ -117,17 +117,18 @@ impl AppShell {
     }
 
     pub(super) fn catalog_picker(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
-        let active = self.config.active_catalog.clone();
-        let label = match active.as_deref() {
-            Some("local") => "本地导入",
-            _ => self
-                .config
-                .custom_catalogs
-                .iter()
-                .find(|c| Some(&c.id) == active.as_ref())
-                .map_or("官方仓库", |c| &c.name),
-        };
-        self.dropdown_view(&Choice::Catalog(active), label.to_owned(), palette, cx)
+        let active = self
+            .active_remote_catalog()
+            .map(|c| c.id.clone());
+        let label = self
+            .active_remote_catalog()
+            .map_or("本地导入", |c| c.name.as_str());
+        self.dropdown_view(
+            &Choice::Catalog(active.or_else(|| Some("local".into()))),
+            label.to_owned(),
+            palette,
+            cx,
+        )
     }
 
     pub(super) fn style_picker(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
@@ -155,13 +156,12 @@ impl AppShell {
                 .map(|s| (Choice::Style(s), s.label().into()))
                 .collect(),
             Choice::Catalog(_) => {
-                let mut rows = vec![(Choice::Catalog(None), "官方仓库".to_owned())];
-                rows.extend(
-                    self.config
-                        .custom_catalogs
-                        .iter()
-                        .map(|c| (Choice::Catalog(Some(c.id.clone())), c.name.clone())),
-                );
+                let mut rows: Vec<_> = self
+                    .config
+                    .custom_catalogs
+                    .iter()
+                    .map(|c| (Choice::Catalog(Some(c.id.clone())), c.name.clone()))
+                    .collect();
                 rows.push((Choice::Catalog(Some("local".into())), "本地导入".into()));
                 rows
             }

@@ -499,16 +499,21 @@ impl AppShell {
         cx.notify();
     }
 
+    pub(in crate::views) fn active_remote_catalog(&self) -> Option<&koma_core::CatalogSource> {
+        let active = self.config.active_catalog.as_deref()?;
+        if active == "local" {
+            return None;
+        }
+        self.config
+            .custom_catalogs
+            .iter()
+            .find(|c| c.id == active)
+    }
+
     pub(in crate::views) fn show_catalog(&mut self, cx: &mut Context<Self>) {
         self.dropdown.open = None;
         self.settings.close_picker();
-        let local = self.config.active_catalog.as_deref() == Some("local");
-        let url = self
-            .config
-            .custom_catalogs
-            .iter()
-            .find(|c| Some(&c.id) == self.config.active_catalog.as_ref())
-            .map(|c| c.url.clone());
+        let url = self.active_remote_catalog().map(|c| c.url.clone());
         let filter = match self.settings.sources.panel.take() {
             Some(Panel::Catalog { filter, .. }) => filter,
             _ => Input::new(String::new(), cx),
@@ -519,13 +524,13 @@ impl AppShell {
             filter,
             entries: vec![],
         });
-        if local {
+        let Some(url) = url else {
             cx.notify();
             return;
-        }
+        };
         self.settings.sources.panel_job = Some(self.source_job(
             cx,
-            move |manager| manager.catalog(url.as_deref()),
+            move |manager| manager.catalog(&url),
             |shell, result, cx| {
                 let state = &mut shell.settings.sources;
                 state.panel_job = None;
@@ -926,9 +931,7 @@ impl AppShell {
                     rows = rows.child(guide);
                 }
             }
-            Some(Panel::Catalog { .. })
-                if self.config.active_catalog.as_deref() == Some("local") =>
-            {
+            Some(Panel::Catalog { .. }) if self.active_remote_catalog().is_none() => {
                 column = column.child(pages::header_row().child(pages::pill(
                     "local-import",
                     "导入 .js 文件",
@@ -960,7 +963,11 @@ impl AppShell {
                     );
                 }
                 if empty {
-                    rows = rows.child("暂未导入本地脚本。");
+                    rows = rows.child(
+                        div()
+                            .text_color(palette.muted)
+                            .child("暂未导入本地脚本，也可点击上方「添加源 / 仓库」导入在线仓库。"),
+                    );
                 }
             }
             Some(Panel::Catalog { filter, entries }) => {

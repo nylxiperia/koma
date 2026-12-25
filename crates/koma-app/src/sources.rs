@@ -20,7 +20,7 @@ use koma_core::{
     SourceCatalogEntry, SourceDescriptor, SourceId, SourcePageResult, SourceSettingSpec,
     SourceStateStore,
 };
-use koma_source_js::{HttpClient, VENERA_OFFICIAL_INDEX_URL, VeneraSource, fetch_source_script};
+use koma_source_js::{HttpClient, VeneraSource, fetch_source_script};
 use koma_storage::LibraryDb;
 use serde_json::Value;
 use tokio::runtime::Runtime;
@@ -536,11 +536,8 @@ impl SourceManager {
         Ok(self.publish(self.read(record)?))
     }
 
-    pub fn catalog(&self, url: Option<&str>) -> Result<Vec<SourceCatalogEntry>> {
-        Ok(self.runtime.block_on(
-            self.http
-                .fetch_catalog(url.unwrap_or(VENERA_OFFICIAL_INDEX_URL)),
-        )?)
+    pub fn catalog(&self, url: &str) -> Result<Vec<SourceCatalogEntry>> {
+        Ok(self.runtime.block_on(self.http.fetch_catalog(url))?)
     }
 
     // The shell serializes mutations while allowing independent source restores.
@@ -962,10 +959,10 @@ mod tests {
             let mut request = String::new();
             BufReader::new(&mut socket).read_line(&mut request).await?;
             let body = match request.split_whitespace().nth(1) {
-                Some("/venera-app/venera-configs/main/index.json" | "/custom/index.json") => {
+                Some("/custom/index.json") => {
                     r#"[{"name":"Demo","key":"demo","version":"2","fileName":"demo.js"}]"#
                 }
-                Some("/venera-app/venera-configs/main/demo.js") => SCRIPT,
+                Some("/custom/demo.js") => SCRIPT,
                 Some("/page") => "abc",
                 Some("/cover") => "cover",
                 _ => "unexpected",
@@ -998,9 +995,10 @@ mod tests {
         let id = SourceId("demo".into());
         assert_eq!(manager.settings(&id)?["base"], "default");
         manager.set(&id, "base", Some(&Value::from("edited")))?;
-        let custom = manager.catalog(Some("https://demo/custom/index.json"))?;
+        let catalog_url = "https://demo/custom/index.json";
+        let custom = manager.catalog(catalog_url)?;
         assert_eq!(custom[0].download_url, "https://demo/custom/demo.js");
-        let entry = manager.catalog(None)?.pop().context("catalog entry")?;
+        let entry = custom.into_iter().next().context("catalog entry")?;
         let mut wrong = entry.clone();
         wrong.key = "other".into();
         assert!(
@@ -1028,7 +1026,7 @@ mod tests {
         confirm_catalog(&manager, prompt)?;
         assert_eq!(
             manager.db.source_catalog("demo")?.as_deref(),
-            Some(VENERA_OFFICIAL_INDEX_URL)
+            Some(catalog_url)
         );
         let record = manager.installed()?.pop().context("installed source")?;
         assert_eq!(record.version, "2");

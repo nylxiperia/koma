@@ -51,6 +51,7 @@ pub struct AppShell {
     pub(super) highlighted_chapter: Option<ChapterId>,
     pub(super) chapter_input: Entity<Input>,
     pub(super) page_input: Entity<Input>,
+    pub(super) zoom_input: Entity<Input>,
     pub(super) detail: Option<ComicDetail>,
     pub(super) reader: Option<ReaderView>,
     pub(super) mode_menu: super::mode_picker::ModeMenu,
@@ -99,6 +100,7 @@ impl AppShell {
             highlighted_chapter: None,
             chapter_input: Input::new(String::new(), cx),
             page_input: Input::new(String::new(), cx),
+            zoom_input: Input::new(String::new(), cx),
             refresh_spin_gen: 0,
             refresh_spinning: false,
             library: Library::default(),
@@ -182,7 +184,9 @@ impl AppShell {
         let supported = match self.history.current() {
             Route::Library | Route::ComicDetail(_) => true,
             Route::Explore => self.explore.can_refresh(),
-            Route::Settings => self.settings.sources.is_catalog(),
+            Route::Settings => {
+                self.settings.sources.is_catalog() && self.active_remote_catalog().is_some()
+            }
             _ => false,
         };
         supported.then_some(if self.refresh_spinning {
@@ -463,7 +467,7 @@ impl Render for AppShell {
             .child(ui::topbar(
                 &self.history,
                 self.refresh_generation(),
-                reading.then(|| self.reader_hud(palette, cx)),
+                reading.then(|| self.reader_hud(palette, Some(window), cx)),
                 &self.config,
                 palette,
                 window,
@@ -545,8 +549,15 @@ mod tests {
                     assert!(!s.start_refresh());
                 }
                 assert_eq!(s.refresh_spin_gen, 2);
-                // No manager has been installed yet, so this does not touch the network.
+                // Without a custom online catalog, the catalog panel shows local imports only.
                 s.show_catalog(cx);
+                assert_eq!(s.refresh_generation(), None);
+                s.config.custom_catalogs.push(koma_core::CatalogSource {
+                    id: "custom-1".into(),
+                    name: "示例仓库".into(),
+                    url: "https://example.invalid/index.json".into(),
+                });
+                s.config.active_catalog = Some("custom-1".into());
                 assert_eq!(s.refresh_generation(), Some(0));
                 let _ = s.source_settings_page(palette, None, cx);
                 s.settings.sources.reset();

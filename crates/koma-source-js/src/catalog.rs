@@ -2,11 +2,6 @@ use crate::{HttpClient, SourceJsError, SourceJsResult};
 use koma_core::SourceCatalogEntry;
 use serde::Deserialize;
 
-pub const VENERA_OFFICIAL_INDEX_URL: &str =
-    "https://raw.githubusercontent.com/venera-app/venera-configs/main/index.json";
-const RAW: &str = "https://raw.githubusercontent.com/venera-app/venera-configs/main/";
-const MIRROR: &str = "https://cdn.jsdelivr.net/gh/venera-app/venera-configs@main/";
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
@@ -61,10 +56,6 @@ pub fn parse_venera_index(
         .collect()
 }
 
-pub async fn fetch_venera_catalog(http: &HttpClient) -> SourceJsResult<Vec<SourceCatalogEntry>> {
-    http.fetch_catalog(VENERA_OFFICIAL_INDEX_URL).await
-}
-
 pub async fn fetch_source_script(http: &HttpClient, url: &str) -> SourceJsResult<String> {
     http.fetch_script(url).await
 }
@@ -82,13 +73,7 @@ impl HttpClient {
 
     pub async fn fetch_script(&self, url: &str) -> SourceJsResult<String> {
         catalog_url(url)?;
-        match (self.fetch_text(url).await, url.strip_prefix(RAW)) {
-            (Err(err), Some(path)) => {
-                eprintln!("GitHub source download failed, trying jsDelivr: {err}");
-                self.fetch_text(&format!("{MIRROR}{path}")).await
-            }
-            (result, _) => result,
-        }
+        self.fetch_text(url).await
     }
 }
 
@@ -107,12 +92,13 @@ mod tests {
     }
 
     #[test]
-    fn official_index() -> SourceJsResult<()> {
+    fn parses_index_entries() -> SourceJsResult<()> {
+        let base = "https://example.invalid/catalog/";
         let items = parse_venera_index(
             r#"[{"name":"Demo","fileName":"demo.js","key":"d","version":"1.0.1"}]"#,
-            MIRROR,
+            base,
         )?;
-        assert_eq!(items[0].download_url, format!("{MIRROR}demo.js"));
+        assert_eq!(items[0].download_url, format!("{base}demo.js"));
         assert_eq!(items[0].description, None);
         Ok(())
     }

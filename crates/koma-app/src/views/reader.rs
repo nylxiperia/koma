@@ -125,7 +125,7 @@ fn axis_size(horizontal: bool, length: f32, cross: f32) -> Size<Pixels> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Command {
     Next,
     Previous,
@@ -134,6 +134,7 @@ enum Command {
     In,
     Out,
     Reset,
+    SetZoom(f32),
 }
 
 fn shortcut(key: &str, mode: ReadingMode) -> Option<Command> {
@@ -179,6 +180,13 @@ fn adjacent_chapters<'a>(
 fn page_index(text: &str, total: usize) -> Option<usize> {
     let page = text.trim().parse::<usize>().ok()?;
     (page > 0 && total > 0).then(|| page.min(total) - 1)
+}
+
+fn parse_zoom_percent(text: &str) -> Option<f32> {
+    let trimmed = text.trim().trim_end_matches('%').trim();
+    let percent = trimmed.parse::<f32>().ok()?;
+    (percent.is_finite() && percent > 0.)
+        .then(|| (percent / 100.).clamp(ReaderState::MIN_ZOOM, ReaderState::MAX_ZOOM))
 }
 
 fn page_from_fraction(fraction: f32, total: usize) -> usize {
@@ -337,6 +345,7 @@ impl ReaderView {
             Command::In => self.state.zoom_in(),
             Command::Out => self.state.zoom_out(),
             Command::Reset => self.state.reset_zoom(),
+            Command::SetZoom(zoom) => self.state.set_zoom(zoom),
         }
         if before != self.state.current_page() || matches!(command, Command::First | Command::Last)
         {
@@ -943,7 +952,9 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.page_input.read(cx).is_focused(window) {
+        if self.page_input.read(cx).is_focused(window)
+            || self.zoom_input.read(cx).is_focused(window)
+        {
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -1430,7 +1441,30 @@ impl AppShell {
             }))
     }
 
-    pub(super) fn reader_hud(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
+    fn edit_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reader) = &self.reader else { return };
+        let text = format!("{:.0}", reader.state.zoom() * 100.);
+        self.zoom_input.update(cx, |field, cx| {
+            field.set_text(text, cx);
+            field.focus_and_select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn submit_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle(), cx);
+        if let Some(zoom) = parse_zoom_percent(&self.zoom_input.read(cx).text) {
+            self.reader_command(Command::SetZoom(zoom), window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn reader_hud(
+        &self,
+        palette: ThemePalette,
+        window: Option<&Window>,
+        cx: &Context<Self>,
+    ) -> Div {
         let neighbors = match (self.history.current(), &self.detail) {
             (
                 Route::Reader {
@@ -1531,12 +1565,40 @@ impl AppShell {
             .h_full()
             .justify_center()
         };
+        let editing_zoom = window.is_some_and(|w| self.zoom_input.read(cx).is_focused(w));
+        let zoom_width = px(52.);
+        let zoom_value = if editing_zoom {
+            input::field(&self.zoom_input, "", palette, window, cx, Self::submit_zoom)
+                .flex_none()
+                .min_w_0()
+                .w(zoom_width)
+                .justify_center()
+                .h_full()
+                .px(px(4.))
+                .text_size(rems(TEXT_CONTROL))
+                .on_mouse_down_out(cx.listener(|shell, _, window, cx| {
+                    window.focus(&shell.focus_handle(), cx);
+                }))
+                .into_any_element()
+        } else {
+            let percent = format!("{:.0}%", state.zoom() * 100.);
+            button(
+                "edit-zoom",
+                format!("编辑缩放比例，{percent}"),
+                palette,
+                true,
+                cx.listener(|shell, _, window, cx| shell.edit_zoom(window, cx)),
+            )
+            .h_full()
+            .min_w(zoom_width)
+            .justify_center()
+            .child(pages::mono(&self.settings).child(percent))
+            .into_any_element()
+        };
         bar.child(picker).child(
             pages::track()
                 .child(zoom("缩小", Command::Out).w(CONTROL_HEIGHT).child("−"))
-                .child(zoom("重置缩放", Command::Reset).min_w(px(44.)).child(
-                    pages::mono(&self.settings).child(format!("{:.0}%", state.zoom() * 100.)),
-                ))
+                .child(zoom_value)
                 .child(zoom("放大", Command::In).w(CONTROL_HEIGHT).child("+")),
         )
     }
@@ -1808,7 +1870,7 @@ mod tests {
                         shell.reader = Some(view);
                         for menu in crate::views::mode_picker::ModeMenu::STATES {
                             shell.mode_menu = menu;
-                            let _ = shell.reader_hud(palette, cx);
+                            let _ = shell.reader_hud(palette, None, cx);
                         }
                         shell.dismiss_overlays();
                         assert!(shell.mode_menu == crate::views::mode_picker::ModeMenu::Closed);
@@ -1817,7 +1879,7 @@ mod tests {
                         };
                         view.toggle_drawer();
                         view.scrubber_dragging = true;
-                        let _ = shell.reader_hud(palette, cx);
+                        let _ = shell.reader_hud(palette, None, cx);
                         let _ = shell.reader_drawer(palette, false, None, cx);
                         let _ = shell.reader_drawer(palette, true, None, cx);
                         // Windows headless has no native window to drive uniform_list.
@@ -2137,6 +2199,17 @@ mod tests {
             ..ScrollEvent::default()
         });
         assert_eq!(reader.state.current_page(), 2);
+    }
+
+    #[test]
+    fn zoom_percent_parses_clamps_and_rejects_invalid_values() {
+        assert_eq!(parse_zoom_percent("125"), Some(1.25));
+        assert_eq!(parse_zoom_percent(" 75% "), Some(0.75));
+        assert_eq!(parse_zoom_percent("10"), Some(ReaderState::MIN_ZOOM));
+        assert_eq!(parse_zoom_percent("900%"), Some(ReaderState::MAX_ZOOM));
+        assert_eq!(parse_zoom_percent("0"), None);
+        assert_eq!(parse_zoom_percent("-50"), None);
+        assert_eq!(parse_zoom_percent("abc"), None);
     }
 
     #[test]

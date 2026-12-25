@@ -25,7 +25,7 @@ Koma focuses on quiet editorial typography, GPU-accelerated rendering, and respo
   - Decodes JPEG, PNG, WebP, GIF, BMP, AVIF, and JPEG XL (`.jxl`) natively, plus local folders, `.zip`/`.cbz`, and `.7z`/`.cb7` archives.
 - **Venera `.js` Source Ecosystem**
   - Embedded QuickJS (`rquickjs`) runtime with OXC AST transforms for Venera-compatible comic source scripts.
-  - Multi-repository catalog browser (official Venera index, custom remote catalogs, and local `.js` imports) with drag-and-drop source ordering and provenance verification.
+  - Multi-repository catalog browser (user-added remote catalogs and local `.js` imports) with drag-and-drop source ordering and provenance verification.
   - Account login/logout with **Windows DPAPI** credential encryption at rest, cloud favorites synchronization (including multi-folder creation, selection, and deletion), and offline chapter downloads.
   - Standalone favorite-page gallery saved directly as readable local image files.
 - **Fast Two-Layer Caching & Priority Scheduling**
@@ -83,8 +83,6 @@ Koma uses a strict acyclic Cargo workspace (`koma-app` → `koma-source-js` / `k
 | `koma-imaging` | Multi-format BGRA8 image decoding, high-quality thumbnail resizing, L1 `moka` cache |
 | `koma-source-js` | Sandboxed `rquickjs` Venera JS engine, catalog fetcher, HTTP/cookie bridge |
 | `koma-app` | GPUI 0.3 Windows-native UI, priority media scheduler, DPAPI credential storage |
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed crate boundaries and design notes.
 
 ---
 
