@@ -23,9 +23,14 @@ use rusqlite::{
 
 use crate::{StorageError, StorageResult, content_hash_hex};
 
+/// Shared with source managers and every clone of this database handle.
+/// Writers publish under the connection lock, and only after commit.
+pub type SourceEpochs = papaya::HashMap<SourceId, i64>;
+
 #[derive(Debug, Clone)]
 pub struct LibraryDb {
     connection: Arc<Mutex<Connection>>,
+    source_epochs: Arc<SourceEpochs>,
     favorite_images_dir: PathBuf,
 }
 
@@ -86,7 +91,7 @@ fn migrate(connection: &mut Connection) -> StorageResult<()> {
                 ON favorite_images(source_id, comic_raw_id, chapter_id, page_index);
             PRAGMA user_version = 1;",
         )?,
-        1..=4 => {}
+        1..=5 => {}
         _ => return Err(StorageError::UnsupportedSchema(version)),
     }
     if version < 2 {
@@ -97,6 +102,9 @@ fn migrate(connection: &mut Connection) -> StorageResult<()> {
     }
     if version < 4 {
         tx.execute_batch(sources::SCHEMA_V4)?;
+    }
+    if version < 5 {
+        tx.execute_batch(sources::SCHEMA_V5)?;
     }
     tx.commit()?;
     Ok(())
@@ -120,7 +128,7 @@ impl LibraryDb {
         connection.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
         let current_version: i64 =
             connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if current_version > 4 {
+        if current_version > 5 {
             return Err(StorageError::UnsupportedSchema(current_version));
         }
 
@@ -143,10 +151,31 @@ impl LibraryDb {
             }
         }
         migrate(&mut connection)?;
+        let source_epochs = Arc::new(SourceEpochs::new());
+        {
+            let mut query =
+                connection.prepare("SELECT source_key, generation FROM source_epochs")?;
+            let mut rows = query.query([])?;
+            let epochs = source_epochs.pin();
+            while let Some(row) = rows.next()? {
+                epochs.insert(SourceId(row.get(0)?), row.get(1)?);
+            }
+        }
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
+            source_epochs,
             favorite_images_dir,
         })
+    }
+
+    pub fn source_epochs(&self) -> Arc<SourceEpochs> {
+        self.source_epochs.clone()
+    }
+
+    fn publish_epoch(&self, source: &str, epoch: i64) {
+        self.source_epochs
+            .pin()
+            .insert(SourceId(source.into()), epoch);
     }
 
     fn connection(&self) -> StorageResult<MutexGuard<'_, Connection>> {
@@ -310,7 +339,7 @@ impl LibraryDb {
         }
         if let Some(image) = existing {
             let path = Path::new(&image.local_file_path);
-            if !self.is_gallery_path(path, &id) {
+            if !self.is_gallery_path(path, &image) {
                 return Err(StorageError::InvalidFavoriteImage(image.local_file_path));
             }
             match fs::symlink_metadata(path) {
@@ -330,7 +359,15 @@ impl LibraryDb {
         }
 
         let ext = image_extension(bytes, ext_hint);
-        let file_name = format!("{}.{ext}", id.0);
+        let stem = image_stem(
+            meta.source_comic_title.as_deref(),
+            meta.source_page_index,
+            &id.0,
+        );
+        let mut file_name = format!("{stem}.{ext}");
+        if stem != id.0 && dir.join(&file_name).symlink_metadata().is_ok() {
+            file_name = format!("{}.{ext}", id.0);
+        }
         let path = dir.join(&file_name);
         let (source_id, raw_id) = meta
             .source_comic_id
@@ -356,7 +393,14 @@ impl LibraryDb {
             |row| self.image_from_row(row),
         )?;
         // A failed write rolls back the insert. Only publish the row after the rename.
-        write_image(&path, bytes)?;
+        // Never overwrite an unrelated file imported into the gallery directory.
+        let mut temp =
+            tempfile::NamedTempFile::new_in(dir).map_err(|e| StorageError::io(dir, e))?;
+        temp.write_all(bytes)
+            .and_then(|()| temp.as_file().sync_all())
+            .map_err(|e| StorageError::io(&path, e))?;
+        temp.persist_noclobber(&path)
+            .map_err(|e| StorageError::io(&path, e.error))?;
         tx.commit()?;
         Ok(image)
     }
@@ -377,11 +421,23 @@ impl LibraryDb {
         Ok(image)
     }
 
-    fn is_gallery_path(&self, path: &Path, id: &FavoriteImageId) -> bool {
+    fn is_gallery_path(&self, path: &Path, image: &FavoriteImage) -> bool {
+        let id = &image.id;
         path.parent() == Some(self.favorite_images_dir.as_path())
-            && path.file_stem().and_then(|s| s.to_str()) == Some(&id.0)
             && id.0.len() == 64
             && id.0.bytes().all(|b| b.is_ascii_hexdigit())
+            && path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| {
+                    stem == id.0
+                        || stem
+                            == image_stem(
+                                image.source_comic_title.as_deref(),
+                                image.source_page_index,
+                                &id.0,
+                            )
+                })
             && path
                 .extension()
                 .and_then(|s| s.to_str())
@@ -393,19 +449,19 @@ impl LibraryDb {
     pub fn remove_favorite_image(&self, id: &FavoriteImageId) -> StorageResult<bool> {
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let stored: Option<String> = tx
+        let stored = tx
             .query_row(
-                "DELETE FROM favorite_images WHERE id = ?1 RETURNING local_file_path",
+                "DELETE FROM favorite_images WHERE id = ?1 RETURNING *",
                 [&id.0],
-                |row| row.get(0),
+                |row| self.image_from_row(row),
             )
             .optional()?;
-        let Some(stored) = stored else {
+        let Some(image) = stored else {
             tx.commit()?;
             return Ok(false);
         };
-        let path = self.resolve_stored_path(&stored);
-        if self.is_gallery_path(&path, id) {
+        let path = PathBuf::from(&image.local_file_path);
+        if self.is_gallery_path(&path, &image) {
             match fs::canonicalize(&path) {
                 Ok(resolved) if resolved == path => remove_if_present(&path)?,
                 Ok(_) => {} // A symbolic link or a redirected parent.
@@ -508,7 +564,40 @@ fn image_from_row(row: &Row<'_>) -> rusqlite::Result<FavoriteImage> {
     })
 }
 
-const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
+const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "avif", "jxl", "gif", "bmp"];
+
+fn is_avif_signature(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || bytes.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let major = &bytes[8..12];
+    if matches!(major, b"avif" | b"avis") {
+        return true;
+    }
+    if matches!(major, b"mif1" | b"msf1" | b"miaf") {
+        let box_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let header_end = if box_len >= 12 {
+            box_len.min(bytes.len())
+        } else {
+            bytes.len().min(64)
+        };
+        if header_end >= 16 {
+            return bytes[16..header_end]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|brand| matches!(brand, b"avif" | b"avis"));
+        }
+    }
+    false
+}
+
+fn is_jxl_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0x0a])
+        || bytes.starts_with(&[
+            0x00, 0x00, 0x00, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a,
+        ])
+}
 
 pub(crate) fn image_extension(bytes: &[u8], hint: Option<&str>) -> &'static str {
     if let Some(hint) = hint
@@ -524,6 +613,10 @@ pub(crate) fn image_extension(bytes: &[u8], hint: Option<&str>) -> &'static str 
         "png"
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         "webp"
+    } else if is_avif_signature(bytes) {
+        "avif"
+    } else if is_jxl_signature(bytes) {
+        "jxl"
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         "gif"
     } else if bytes.starts_with(b"BM") {
@@ -539,6 +632,42 @@ fn remove_if_present(path: &Path) -> StorageResult<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(StorageError::io(path, err)),
     }
+}
+
+fn image_stem(title: Option<&str>, page: Option<usize>, hash: &str) -> String {
+    let title: String = title
+        .unwrap_or_default()
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let title = title.trim_matches([' ', '.']);
+    if title.is_empty() {
+        return hash.to_owned();
+    }
+    // A Windows device name is reserved even if followed by a dot and more text.
+    let reserved = title.split_once('.').is_some_and(|(base, _)| {
+        let base = base.trim_end().to_ascii_uppercase();
+        matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || base
+                .strip_prefix("COM")
+                .or_else(|| base.strip_prefix("LPT"))
+                .is_some_and(|n| {
+                    matches!(
+                        n,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+                })
+    });
+    let prefix = if reserved { "_" } else { "" };
+    let page = page.map_or_default(|i| format!("-p{}", i.saturating_add(1)));
+    format!("{prefix}{title}{page}-{}", &hash[..8])
 }
 
 fn write_image(path: &Path, bytes: &[u8]) -> StorageResult<()> {
@@ -600,6 +729,9 @@ mod tests {
             (&b"\xff\xd8\xff"[..], "jpg"),
             (b"\x89PNG\r\n\x1a\n", "png"),
             (b"RIFF1234WEBP", "webp"),
+            (b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00avif", "avif"),
+            (b"\xff\x0a\x01\xc0", "jxl"),
+            (b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a", "jxl"),
             (b"GIF87a", "gif"),
             (b"GIF89a", "gif"),
             (b"BM", "bmp"),

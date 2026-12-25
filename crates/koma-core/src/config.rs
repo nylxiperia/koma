@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Pure monochrome theme mode.
+/// Light/dark appearance mode shared across theme styles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
@@ -20,8 +20,37 @@ impl ThemeMode {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Light => "纯白",
-            Self::Dark => "纯黑",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+
+    pub const fn label_for(self, style: ThemeStyle) -> &'static str {
+        match (style, self) {
+            (ThemeStyle::Monochrome, Self::Light) => "纯白",
+            (ThemeStyle::Monochrome, Self::Dark) => "纯黑",
+            (ThemeStyle::Flexoki, Self::Light) => "浅色",
+            (ThemeStyle::Flexoki, Self::Dark) => "深色",
+        }
+    }
+}
+
+/// Visual palette style sharing the light/dark mode toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeStyle {
+    #[default]
+    Monochrome,
+    Flexoki,
+}
+
+impl ThemeStyle {
+    pub const ALL: [Self; 2] = [Self::Monochrome, Self::Flexoki];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Monochrome => "默认",
+            Self::Flexoki => "Flexoki",
         }
     }
 }
@@ -145,11 +174,19 @@ impl FontConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+}
+
 /// Persistent application settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub theme: ThemeMode,
+    pub theme_style: ThemeStyle,
     pub font: FontConfig,
     pub default_reading_mode: ReadingMode,
     pub sidebar_collapsed: bool,
@@ -159,18 +196,30 @@ pub struct AppConfig {
     pub library_roots: Vec<String>,
     /// Memory budget for decoded page bitmaps in MiB (clamped to 64..=4096).
     pub decode_cache_mib: u32,
+    /// Encoded remote images on disk, in MiB.
+    pub disk_cache_mib: u32,
+    pub custom_catalogs: Vec<CatalogSource>,
+    /// None selects the official index. "local" selects imported scripts.
+    pub active_catalog: Option<String>,
+    #[serde(skip_serializing)]
+    pub source_catalog_url: Option<String>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Light,
+            theme_style: ThemeStyle::Monochrome,
             font: FontConfig::default(),
             default_reading_mode: ReadingMode::HorizontalPaged,
             sidebar_collapsed: false,
             sidebar_width_px: Self::DEFAULT_SIDEBAR_WIDTH_PX,
             library_roots: Vec::new(),
             decode_cache_mib: 512,
+            disk_cache_mib: 1024,
+            custom_catalogs: Vec::new(),
+            active_catalog: None,
+            source_catalog_url: None,
         }
     }
 }
@@ -194,6 +243,36 @@ impl AppConfig {
         self.decode_cache_mib = self
             .decode_cache_mib
             .clamp(Self::MIN_CACHE_MIB, Self::MAX_CACHE_MIB);
+        self.disk_cache_mib = self.disk_cache_mib.clamp(128, 8192);
+        let legacy = self.source_catalog_url.take();
+        if self.custom_catalogs.is_empty()
+            && let Some(url) = legacy.as_deref().and_then(Self::catalog_url)
+        {
+            self.custom_catalogs.push(CatalogSource {
+                id: "legacy".into(),
+                name: "自定义仓库".into(),
+                url,
+            });
+            self.active_catalog = Some("legacy".into());
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut urls = std::collections::HashSet::new();
+        self.custom_catalogs.retain_mut(|entry| {
+            let Some(url) = Self::catalog_url(&entry.url) else {
+                return false;
+            };
+            entry.url = url;
+            entry.name = entry.name.trim().to_owned();
+            !entry.name.is_empty()
+                && !entry.id.trim().is_empty()
+                && entry.id != "local"
+                && !ids.contains(&entry.id)
+                && urls.insert(entry.url.clone())
+                && ids.insert(entry.id.clone())
+        });
+        self.active_catalog = self
+            .active_catalog
+            .filter(|id| id == "local" || ids.contains(id));
         self.library_roots = self
             .library_roots
             .into_iter()
@@ -202,11 +281,38 @@ impl AppConfig {
             .collect();
         self
     }
+
+    pub fn catalog_url(input: &str) -> Option<String> {
+        let input = input.trim();
+        let (scheme, rest) = input.split_once("://")?;
+        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            || rest.starts_with('/')
+            || rest.split(['/', '?', '#']).next()?.contains('@')
+            || input.contains('\\')
+            || input.contains(char::is_whitespace)
+        {
+            return None;
+        }
+        let mut url = url::Url::parse(input).ok()?;
+        url.host_str()?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        url.set_fragment(None);
+        Some(url.into())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_style_preserves_serialized_name() -> serde_json::Result<()> {
+        assert_eq!(ThemeStyle::Monochrome.label(), "默认");
+        assert_eq!(serde_json::to_value(ThemeStyle::Monochrome)?, "monochrome");
+        Ok(())
+    }
 
     #[test]
     fn reading_mode_codes_and_labels() {
@@ -241,6 +347,7 @@ mod tests {
     fn config_sanitization_clamps_bounds() {
         let cfg = AppConfig {
             theme: ThemeMode::Dark,
+            theme_style: ThemeStyle::Flexoki,
             font: FontConfig {
                 ui_family: Some("   ".to_owned()),
                 base_size_px: 99.0,
@@ -250,13 +357,71 @@ mod tests {
             sidebar_width_px: 999.0,
             library_roots: vec!["  ".to_owned(), " D:\\Comics ".to_owned()],
             decode_cache_mib: 8,
+            disk_cache_mib: 10,
+            source_catalog_url: Some("  https://example.org/index.json  ".into()),
+            ..AppConfig::default()
         }
         .sanitized();
 
+        assert_eq!(cfg.theme_style, ThemeStyle::Flexoki);
         assert_eq!(cfg.font.ui_family, None);
         assert!((cfg.font.base_size_px - FontConfig::MAX_SIZE_PX).abs() < f32::EPSILON);
         assert!((cfg.sidebar_width_px - AppConfig::MAX_SIDEBAR_WIDTH_PX).abs() < f32::EPSILON);
         assert_eq!(cfg.decode_cache_mib, AppConfig::MIN_CACHE_MIB);
+        assert_eq!(cfg.disk_cache_mib, 128);
+        assert_eq!(
+            cfg.custom_catalogs.first().map(|c| c.url.as_str()),
+            Some("https://example.org/index.json")
+        );
         assert_eq!(cfg.library_roots, vec!["D:\\Comics".to_owned()]);
+    }
+
+    #[test]
+    fn catalog_identity_uses_normalized_http_urls() {
+        let entry = |id: &str, url: &str| CatalogSource {
+            id: id.into(),
+            name: id.into(),
+            url: url.into(),
+        };
+        let cfg = AppConfig {
+            custom_catalogs: vec![
+                entry("one", " HTTPS://Example.org:443/a/../index.json#first "),
+                entry("two", "https://example.org/index.json"),
+                entry("two", "https://example.org/index.json?v=2"),
+            ],
+            ..AppConfig::default()
+        }
+        .sanitized();
+        assert_eq!(cfg.custom_catalogs.len(), 2);
+        assert_eq!(cfg.custom_catalogs[0].url, "https://example.org/index.json");
+        assert!(cfg.custom_catalogs[1].url.ends_with("?v=2"));
+    }
+
+    #[test]
+    fn legacy_config_and_invalid_catalog_urls() -> serde_json::Result<()> {
+        let cfg: AppConfig = serde_json::from_str("{}")?;
+        assert_eq!(cfg.disk_cache_mib, 1024);
+        assert_eq!(cfg.source_catalog_url, None);
+        for url in [
+            "https://user@host/index.json",
+            "https://:pass@host/index.json",
+            " ",
+            "ftp://abc",
+            "https://",
+            "http:///x",
+            "https://a b",
+            "http://a:99999",
+        ] {
+            let cfg = AppConfig {
+                disk_cache_mib: u32::MAX,
+                source_catalog_url: Some(url.into()),
+                ..AppConfig::default()
+            }
+            .sanitized();
+            assert_eq!(cfg.source_catalog_url, None);
+            assert_eq!(cfg.disk_cache_mib, 8192);
+        }
+        assert!(AppConfig::catalog_url("http://localhost:8888/index.json").is_some());
+        Ok(())
     }
 }

@@ -22,10 +22,26 @@ pub enum SourceJsError {
     Url(#[from] url::ParseError),
 }
 
-impl From<boa_engine::JsError> for SourceJsError {
-    fn from(value: boa_engine::JsError) -> Self {
+impl From<rquickjs::Error> for SourceJsError {
+    fn from(value: rquickjs::Error) -> Self {
         Self::Script(value.to_string())
     }
+}
+
+impl From<rquickjs::CaughtError<'_>> for SourceJsError {
+    fn from(value: rquickjs::CaughtError<'_>) -> Self {
+        Self::Script(script_message(&value))
+    }
+}
+
+pub(crate) fn script_message(err: &rquickjs::CaughtError<'_>) -> String {
+    if let rquickjs::CaughtError::Value(value) = err
+        && let Some(text) = value.as_string()
+        && let Ok(message) = text.to_string()
+    {
+        return message;
+    }
+    err.to_string()
 }
 
 pub type SourceJsResult<T> = Result<T, SourceJsError>;

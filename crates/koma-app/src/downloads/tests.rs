@@ -275,6 +275,7 @@ fn html_with_success_status_fails_before_write_and_can_retry() -> Result<()> {
         assert_eq!(fs::read_dir(dir)?.count(), 1); // manifest only
         sources.change(
             Change::Replace {
+                catalog: None,
                 source_id: comic.id.source_id.clone(),
                 script: SCRIPT.replace("length:7", "length:1"),
             },
@@ -358,6 +359,7 @@ fn resume_refetches_changed_first_url_with_same_page_count() -> Result<()> {
         mock.release.send(true)?;
         sources.change(
             Change::Replace {
+                catalog: None,
                 source_id: comic.id.source_id.clone(),
                 script: SCRIPT
                     .replace("+i+", r#"+(i===0?"new":i)+"#)

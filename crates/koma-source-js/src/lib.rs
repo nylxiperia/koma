@@ -1,4 +1,4 @@
-//! Venera comic sources executed by a dedicated Boa worker per source.
+//! Venera comic sources executed by a dedicated `QuickJS` worker per source.
 mod bridge;
 pub mod catalog;
 mod convert;

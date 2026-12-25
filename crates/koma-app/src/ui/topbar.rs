@@ -59,9 +59,13 @@ pub fn topbar(
     } else {
         "收起侧栏"
     };
-    let (theme_label, theme_icon) = match config.theme {
-        ThemeMode::Light => ("切换到纯黑", MOON_ICON),
-        ThemeMode::Dark => ("切换到纯白", SUN_ICON),
+    let theme_label = format!(
+        "切换到{}",
+        config.theme.toggled().label_for(config.theme_style)
+    );
+    let theme_icon = match config.theme {
+        ThemeMode::Light => MOON_ICON,
+        ThemeMode::Dark => SUN_ICON,
     };
     let (zoom_label, zoom_icon) = if window.is_maximized() {
         ("还原", "M5 8h11v11H5z M8 8V5h11v11h-3")

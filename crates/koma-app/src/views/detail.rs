@@ -1,7 +1,4 @@
-use gpui::{
-    Bounds, Div, ScrollStrategy, Window, canvas, div, fill, point, prelude::*, px, rems, size,
-    uniform_list,
-};
+use gpui::{Div, ScrollStrategy, Window, div, prelude::*, px, rems, uniform_list};
 use koma_core::{
     Chapter, ChapterId, ComicDetail, ComicId, ComicSummary, DownloadStatus, ReadingProgress,
     SourceId,
@@ -13,7 +10,10 @@ use super::{AppShell, input, pages, reader::ReaderView};
 use crate::{
     router::Route,
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
-    ui::{ContextMenu, ContextMenuExt, button, primary_button},
+    ui::{
+        CONTROL_HEIGHT, ContextMenu, ContextMenuExt, button, primary_button, scrollbar,
+        uniform_scrollbar,
+    },
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -92,13 +92,16 @@ pub(super) fn reveal_path(raw: &str) {
 
 impl ContextMenu {
     pub(super) fn favorite_comic(self, shell: &AppShell, summary: ComicSummary) -> Self {
-        let label = if shell.favorite_comic_ids.contains(&summary.id) {
+        if !shell.can_modify_remote_favorites(&summary.id.source_id) {
+            return self;
+        }
+        let label = if shell.gallery.has_remote_favorite(&summary.id) {
             "取消收藏"
         } else {
             "收藏漫画"
         };
         self.item(label, move |shell, _, cx| {
-            shell.toggle_comic(summary.clone(), cx);
+            shell.toggle_remote_favorite(&summary, cx);
         })
     }
 
@@ -238,10 +241,8 @@ impl AppShell {
     }
 
     pub(super) fn open_status(&self) -> Option<String> {
-        self.open_error.clone().or_else(|| {
-            (self.opening.is_some() || self.waiting_for_source.is_some())
-                .then(|| "正在加载…".to_owned())
-        })
+        (self.opening.is_some() || self.waiting_for_source.is_some())
+            .then(|| "正在加载…".to_owned())
     }
 
     pub(super) fn refresh_detail(&mut self, cx: &mut Context<Self>) {
@@ -278,7 +279,6 @@ impl AppShell {
     ) {
         let sources = self.sources.clone();
         let fallback = self.downloaded_detail(&comic);
-        self.open_error = None;
         cx.notify();
         self.waiting_for_source = None;
         let requested = match (&target, self.history.current()) {
@@ -350,7 +350,7 @@ impl AppShell {
                             shell.load_pages(comic_id.clone(), chapter_id.clone(), start, cx);
                         }
                     }
-                    Err(error) => shell.open_error = Some(format!("无法打开漫画。{error}")),
+                    Err(error) => shell.toast.show(format!("无法打开漫画。{error}"), cx),
                 }
                 cx.notify();
             }) {
@@ -368,7 +368,6 @@ impl AppShell {
     ) {
         let sources = self.sources.clone();
         let downloads = self.downloads.clone();
-        self.open_error = None;
         self.opening = Some(cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -401,7 +400,7 @@ impl AppShell {
                             |index| (index, 0.),
                         );
                         if start.is_some_and(|i| i >= pages.len()) {
-                            shell.open_error = Some("原漫画中已找不到这一页。".into());
+                            shell.toast.show("原漫画中已找不到这一页。".into(), cx);
                             cx.notify();
                             return;
                         }
@@ -413,8 +412,8 @@ impl AppShell {
                         shell.reader = Some(ReaderView::new(comic, chapter, pages, mode, position));
                         shell.schedule_progress(cx);
                     }
-                    Ok(_) => shell.open_error = Some("本话没有可阅读的页面。".into()),
-                    Err(error) => shell.open_error = Some(format!("无法打开章节。{error}")),
+                    Ok(_) => shell.toast.show("本话没有可阅读的页面。".into(), cx),
+                    Err(error) => shell.toast.show(format!("无法打开章节。{error}"), cx),
                 }
                 cx.notify();
             }) {
@@ -462,23 +461,30 @@ impl AppShell {
         let cover = detail.and_then(|d| d.summary.cover.as_ref());
         let viewport = div()
             .id("detail")
+            .track_scroll(&self.detail_scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .items_center()
-            .px(px(36.))
-            .py(px(40.));
+            .items_start()
+            .pl(pages::PAGE_PAD_LEFT)
+            .pr(pages::PAGE_PAD_RIGHT)
+            .pt(pages::PAGE_PAD_TOP)
+            .pb(px(20.));
+        let with_scrollbar = |content: gpui::Stateful<Div>| {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(content)
+                .child(scrollbar("detail-scrollbar", &self.detail_scroll, palette))
+        };
         let Some(detail) = detail else {
-            return viewport
-                .gap(px(12.))
-                .child(
-                    self.open_error
-                        .clone()
-                        .unwrap_or_else(|| "正在加载…".into()),
-                )
-                .when(self.open_error.is_some(), |el| {
+            return with_scrollbar(viewport.gap(px(12.)).children(self.open_status()).when(
+                self.open_status().is_none(),
+                |el| {
                     el.child(pages::pill(
                         "retry-detail",
                         "重试",
@@ -486,7 +492,8 @@ impl AppShell {
                         palette,
                         cx.listener(|s, _, _, cx| s.refresh_detail(cx)),
                     ))
-                });
+                },
+            ));
         };
         let id = &detail.summary.id;
         let groups = chapter_groups(&detail.chapters);
@@ -494,7 +501,7 @@ impl AppShell {
         let indices = group_indices(detail, selected);
         let last = self.last_chapter();
         let progress = last.filter(|chapter| chapter.group.as_deref() == selected);
-        let favorite = self.favorite_comic_ids.contains(id);
+        let favorite = self.gallery.has_remote_favorite(id);
         let label = if progress.is_some() {
             "继续阅读"
         } else {
@@ -513,12 +520,8 @@ impl AppShell {
         });
         let toggle = detail.summary.clone();
         let favorite_label = if favorite { "已收藏" } else { "收藏" };
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
+        let actions = pages::header_row()
             .max_w_full()
-            .gap(px(8.))
             .text_size(rems(TEXT_CONTROL))
             .child(
                 primary_button(
@@ -532,25 +535,29 @@ impl AppShell {
                         }
                     }),
                 )
-                .h(px(28.))
-                .px(px(14.))
+                .h(CONTROL_HEIGHT)
+                .px(px(12.))
                 .child(label),
             )
-            .child(
-                button(
-                    "favorite",
-                    favorite_label,
-                    palette,
-                    true,
-                    cx.listener(move |shell, _, _, cx| {
-                        shell.toggle_comic(toggle.clone(), cx);
-                    }),
-                )
-                .h(px(28.))
-                .px(px(12.))
-                .bg(palette.surface)
-                .aria_selected(favorite)
-                .child(favorite_label),
+            .when(
+                online && self.can_modify_remote_favorites(&id.source_id),
+                |el| {
+                    el.child(
+                        button(
+                            "favorite",
+                            favorite_label,
+                            palette,
+                            true,
+                            cx.listener(move |shell, _, _, cx| {
+                                shell.toggle_remote_favorite(&toggle, cx);
+                            }),
+                        )
+                        .h(CONTROL_HEIGHT)
+                        .px(px(12.))
+                        .aria_selected(favorite)
+                        .child(favorite_label),
+                    )
+                },
             )
             .when(online, |el| {
                 el.child(
@@ -574,7 +581,7 @@ impl AppShell {
                             }
                         }),
                     )
-                    .h(px(28.))
+                    .h(CONTROL_HEIGHT)
                     .px(px(12.))
                     .child("下载全部"),
                 )
@@ -661,13 +668,12 @@ impl AppShell {
             .when(!indices.is_empty(), |el| {
                 el.child(self.chapter_list(indices, palette, cx))
             });
-        viewport.child(
+        let content = viewport.child(
             div()
                 .flex()
                 .flex_col()
                 .flex_none()
                 .w_full()
-                .max_w(px(680.))
                 .gap(px(32.))
                 .child(summary)
                 .children(self.open_status())
@@ -686,8 +692,8 @@ impl AppShell {
                     },
                 )
                 .when(groups.len() > 1, |el| {
-                    el.child(div().flex().flex_wrap().gap(px(6.)).children(
-                        groups.iter().enumerate().map(|(i, name)| {
+                    el.child(pages::header_row().children(groups.iter().enumerate().map(
+                        |(i, name)| {
                             pages::pill(
                                 ("chapter-group", i),
                                 name.unwrap_or("其他").to_owned(),
@@ -700,11 +706,12 @@ impl AppShell {
                                     cx.notify();
                                 }),
                             )
-                        }),
-                    ))
+                        },
+                    )))
                 })
                 .child(contents),
-        )
+        );
+        with_scrollbar(content)
     }
 
     fn chapter_list(&self, indices: Vec<usize>, palette: ThemePalette, cx: &Context<Self>) -> Div {
@@ -741,35 +748,11 @@ impl AppShell {
             .border_b_1()
             .border_color(palette.rule)
             .child(list)
-            .when(count > VISIBLE_CHAPTERS, |el| {
-                let scroll = self.chapter_scroll.0.borrow().base_handle.clone();
-                el.child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, (), window, _| {
-                            // Read the final offset after the list applies any deferred jump.
-                            let range = CHAPTER_HEIGHT * count as f32 - height;
-                            let fraction = (-f32::from(scroll.offset().y) / range).clamp(0., 1.);
-                            let track = f32::from(bounds.size.height);
-                            let thumb = (track * height / (range + height)).max(20.);
-                            let origin =
-                                bounds.origin + point(px(0.), px((track - thumb) * fraction));
-                            window.paint_quad(
-                                fill(
-                                    Bounds::new(origin, size(bounds.size.width, px(thumb))),
-                                    palette.rule_strong,
-                                )
-                                .corner_radii(px(2.)),
-                            );
-                        },
-                    )
-                    .absolute()
-                    .right_0()
-                    .top(px(3.))
-                    .bottom(px(3.))
-                    .w(px(3.)),
-                )
-            })
+            .child(uniform_scrollbar(
+                "chapter-scrollbar",
+                &self.chapter_scroll,
+                palette,
+            ))
     }
 
     fn chapter_row(
@@ -1121,7 +1104,7 @@ mod tests {
                 s.detail = Some(local);
                 let _ = s.detail_content(palette, None, cx);
                 s.detail = None;
-                s.open_error = Some("加载失败".into());
+                s.toast.show("加载失败".into(), cx);
                 let _ = s.detail_content(palette, None, cx);
             });
             cx.spawn(async move |cx| {

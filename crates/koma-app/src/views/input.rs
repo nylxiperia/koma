@@ -9,6 +9,7 @@ use std::{ops::Range, time::Duration};
 pub(super) struct Input {
     pub text: String,
     pub edit_gen: u64,
+    masked: bool,
     focus: FocusHandle,
     marked: Option<Range<usize>>,
     selection: Range<usize>,
@@ -19,10 +20,19 @@ pub(super) struct Input {
 
 impl Input {
     pub fn new(text: String, cx: &mut Context<AppShell>) -> Entity<Self> {
+        Self::build(text, false, cx)
+    }
+
+    pub fn password(text: String, cx: &mut Context<AppShell>) -> Entity<Self> {
+        Self::build(text, true, cx)
+    }
+
+    fn build(text: String, masked: bool, cx: &mut Context<AppShell>) -> Entity<Self> {
         let end = text.encode_utf16().count();
         let input = cx.new(|cx| Self {
             text,
             edit_gen: 0,
+            masked,
             focus: cx.focus_handle().tab_stop(true),
             marked: None,
             selection: end..end,
@@ -195,8 +205,16 @@ pub(super) fn field(
     let needs_blink = focused && value.blink.is_none();
     let units: Vec<_> = value.text.encode_utf16().collect();
     let split = value.selection.end.min(units.len());
-    let left = String::from_utf16_lossy(&units[..split]);
-    let right = String::from_utf16_lossy(&units[split..]);
+    let (left, right) = if value.masked {
+        let left_chars = String::from_utf16_lossy(&units[..split]).chars().count();
+        let right_chars = String::from_utf16_lossy(&units[split..]).chars().count();
+        ("•".repeat(left_chars), "•".repeat(right_chars))
+    } else {
+        (
+            String::from_utf16_lossy(&units[..split]),
+            String::from_utf16_lossy(&units[split..]),
+        )
+    };
     let entity = input.clone();
     let key = input.clone();
     let click = input.clone();

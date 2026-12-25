@@ -116,6 +116,41 @@ mod tests {
     }
 
     #[test]
+    fn migrates_legacy_catalog_and_filters_unsafe_indexes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        let store = ConfigStore::new(tmp.path().join("config.json"));
+        std::fs::write(
+            store.path(),
+            r#"{"source_catalog_url":"https://example.org/index.json"}"#,
+        )?;
+        let mut cfg = store.load()?;
+        assert_eq!(cfg.custom_catalogs.len(), 1);
+        assert_eq!(
+            cfg.active_catalog.as_ref(),
+            Some(&cfg.custom_catalogs[0].id)
+        );
+        for (id, url) in [
+            ("second", "http://localhost/index"),
+            ("bad", "https://u:p@host/index"),
+            ("file", "file:///index"),
+        ] {
+            cfg.custom_catalogs.push(koma_core::CatalogSource {
+                id: id.into(),
+                name: id.into(),
+                url: url.into(),
+            });
+        }
+        cfg.active_catalog = Some("bad".into());
+        store.save(&cfg)?;
+        let loaded = store.load()?;
+        assert_eq!(loaded.custom_catalogs.len(), 2);
+        assert!(loaded.active_catalog.is_none());
+        assert!(!std::fs::read_to_string(store.path())?.contains("u:p"));
+        Ok(())
+    }
+
+    #[test]
     fn round_trip_save_and_overwrite() -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
         let paths = AppPaths::under_root(tmp.path());
@@ -123,6 +158,7 @@ mod tests {
 
         let first = AppConfig {
             theme: ThemeMode::Dark,
+            theme_style: koma_core::ThemeStyle::Flexoki,
             font: FontConfig {
                 ui_family: Some("LXGW Neo XiHei Plus".to_owned()),
                 base_size_px: 15.0,
@@ -132,7 +168,11 @@ mod tests {
             sidebar_width_px: 210.0,
             library_roots: vec!["D:\\Manga".to_owned()],
             decode_cache_mib: 1024,
-        };
+            disk_cache_mib: 2048,
+            source_catalog_url: Some("https://example.org/index.json".into()),
+            ..AppConfig::default()
+        }
+        .sanitized();
         store.save(&first)?;
         assert_eq!(store.load()?, first);
 

@@ -11,33 +11,24 @@ use crate::{
     router::Route,
     sources::{SourceInfo, SourceManager},
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
-    ui::{ContextMenu, ContextMenuExt, button, icon, popover},
+    ui::{ContextMenu, ContextMenuExt, button, scrollbar},
 };
-use gpui::{
-    Anchor, AnchoredPositionMode, Bounds, Div, Entity, Pixels, ScrollHandle, Task, Window,
-    anchored, deferred, div, point, prelude::*, px, rems, size,
-};
+use gpui::{Div, Entity, ScrollHandle, Task, Window, div, prelude::*, px, rems};
 use koma_core::{
     CategoryCatalog, CategoryItem, CategoryOptionGroup, ComicSummary, ExploreContent,
     InstalledSourceRecord, OptionChoice, SourceId, SourcePageResult,
 };
 pub(super) use panels::SourceSettings;
-use std::{
-    cell::Cell,
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct Explore {
-    installed: Vec<InstalledSourceRecord>,
-    loaded: HashMap<SourceId, SourceInfo>,
+    pub(super) installed: Vec<InstalledSourceRecord>,
+    pub(super) loaded: HashMap<SourceId, SourceInfo>,
     pub(super) restoring: HashSet<SourceId>,
-    broken: HashMap<SourceId, String>,
-    active: Option<SourceId>,
+    pub(super) broken: HashMap<SourceId, String>,
+    pub(super) active: Option<SourceId>,
     browser: Browser,
-    pub(super) picker_open: bool,
-    trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(super) mutation: Option<Task<()>>,
     mutation_gen: u64,
 }
@@ -55,7 +46,6 @@ struct Browser {
     grids: Vec<Grid>,
     scroll: ScrollHandle,
     pending: Option<Task<()>>,
-    error: Option<String>,
     started: bool,
 }
 
@@ -113,7 +103,7 @@ impl Explore {
         self.active.is_some() || self.browser.pending.is_some()
     }
 
-    fn info(&self) -> Option<&SourceInfo> {
+    pub(super) fn info(&self) -> Option<&SourceInfo> {
         self.loaded.get(self.active.as_ref()?)
     }
 }
@@ -195,7 +185,6 @@ impl Browser {
         self.content = None;
         self.grids.clear();
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
-        self.error = None;
     }
 
     fn accept(&mut self, response: Response, append: bool) {
@@ -246,7 +235,7 @@ impl Browser {
 impl AppShell {
     // Dropping a read task cancels delivery. Mutations have an independent
     // lifetime and are awaited on shutdown even if their panel has closed.
-    fn source_job<T: Send + 'static>(
+    pub(super) fn source_job<T: Send + 'static>(
         &self,
         cx: &mut Context<Self>,
         work: impl FnOnce(&SourceManager) -> anyhow::Result<T> + Send + 'static,
@@ -256,7 +245,7 @@ impl AppShell {
     }
 
     // Each save owns the previous tail, so shutdown waits for every submission.
-    fn mutate_source<T: Send + 'static>(
+    pub(super) fn mutate_source<T: Send + 'static>(
         &mut self,
         cx: &mut Context<Self>,
         work: impl FnOnce(&SourceManager) -> anyhow::Result<T> + Send + 'static,
@@ -304,9 +293,11 @@ impl AppShell {
         })
     }
 
-    fn select_source(&mut self, id: Option<SourceId>, cx: &mut Context<Self>) {
-        self.explore.picker_open = false;
+    pub(super) fn select_source(&mut self, id: Option<SourceId>, cx: &mut Context<Self>) {
+        self.dropdown.open = None;
         self.explore.active = id;
+        self.gallery.reset_remote();
+        self.start_favorites(cx);
         let mode = self.explore.info().and_then(|s| modes(s).next());
         self.explore.browser = Browser::default();
         if let Some(mode) = mode {
@@ -345,7 +336,7 @@ impl AppShell {
     }
 
     pub(super) fn refresh_explore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.explore.picker_open = false;
+        self.dropdown.open = None;
         window.focus(&self.focus_handle(), cx);
         self.media.reset(self.config.decode_cache_mib, cx);
         self.fetch_feed(false, cx);
@@ -369,7 +360,6 @@ impl AppShell {
             (1, None)
         };
         browser.started = true;
-        browser.error = None;
         cx.notify();
         let Some(request) = browser.request() else {
             return;
@@ -377,12 +367,12 @@ impl AppShell {
         self.explore.browser.pending = Some(self.source_job(
             cx,
             move |manager| request.run(manager, &id, page, cursor),
-            move |shell, result, _| {
+            move |shell, result, cx| {
                 let browser = &mut shell.explore.browser;
                 browser.pending = None;
                 match result {
                     Ok(response) => browser.accept(response, append),
-                    Err(e) => browser.error = Some(format!("加载失败。{e}")),
+                    Err(e) => shell.toast.show(format!("加载失败。{e}"), cx),
                 }
             },
         ));
@@ -414,8 +404,8 @@ impl AppShell {
     }
 
     pub(super) fn escape_explore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.explore.picker_open {
-            self.explore.picker_open = false;
+        if self.dropdown.open.is_some() {
+            self.dropdown.open = None;
         } else if self.explore.browser.mode == Some(Mode::Search) {
             self.explore.browser.query = Some(Input::new(String::new(), cx));
             self.submit_search(cx);
@@ -441,31 +431,19 @@ impl AppShell {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .items_center()
-            .when(
-                state.loaded.is_empty() && state.restoring.is_empty(),
-                |el| {
-                    el.context_menu(cx, |_, position| {
-                        ContextMenu::new(position).item("管理漫画源", Self::manage_sources)
-                    })
-                },
-            )
+            .items_start()
             .on_scroll(cx.listener(|shell, _, _, cx| {
-                if shell.explore.picker_open {
-                    shell.explore.picker_open = false;
+                if shell.dropdown.open.is_some() {
+                    shell.dropdown.open = None;
                     cx.notify();
                 }
             }))
             .overflow_y_scroll()
-            .px(px(32.))
-            .py(px(36.));
-        let mut column = div()
-            .flex()
-            .flex_none()
-            .flex_col()
-            .w_full()
-            .max_w(px(960.))
-            .gap(px(20.));
+            .pl(pages::PAGE_PAD_LEFT)
+            .pr(pages::PAGE_PAD_RIGHT)
+            .pt(pages::PAGE_PAD_TOP)
+            .pb(px(20.));
+        let mut column = div().flex().flex_none().flex_col().w_full().gap(px(20.));
         if let Some(info) = state.info() {
             column = column.child(self.running_head(info, palette, cx));
             match browser.mode {
@@ -474,7 +452,7 @@ impl AppShell {
                         column = column.child(
                             div()
                                 .flex()
-                                .max_w(px(600.))
+                                .max_w(px(480.))
                                 .gap(px(6.))
                                 .items_center()
                                 .child(input::field(
@@ -507,6 +485,23 @@ impl AppShell {
                 Some(Mode::Categories) => column = column.child(self.categories(palette, cx)),
                 _ => {}
             }
+        }
+        if state.loaded.is_empty() && state.restoring.is_empty() {
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(12.))
+                    .items_center()
+                    .child("暂无可用的在线漫画源")
+                    .child(pages::pill(
+                        "manage-online",
+                        "前往设置",
+                        false,
+                        palette,
+                        cx.listener(|shell, _, window, cx| shell.manage_sources(window, cx)),
+                    )),
+            );
         }
         let line = (self.config.font.base_size_px * 1.4).ceil();
         let height = (CARD_WIDTH * 1.4).ceil() + 12. + 2. * line;
@@ -586,7 +581,6 @@ impl AppShell {
                     .measure_section(section, cx, move |s| s.explore.browser.grids.get_mut(index)),
             );
         }
-        column = column.children(browser.error.clone());
         if browser.pending.is_some() {
             column = column.child(
                 div()
@@ -598,140 +592,18 @@ impl AppShell {
             column = column.child(div().flex().justify_center().child(pages::pill(
                 "more",
                 "加载更多",
-                true,
+                false,
                 palette,
                 cx.listener(|shell, _, _, cx| shell.fetch_feed(true, cx)),
             )));
         }
-        viewport.track_scroll(&browser.scroll).child(column)
-    }
-
-    fn source_picker(&self, info: &SourceInfo, palette: ThemePalette, cx: &Context<Self>) -> Div {
-        let state = &self.explore;
-        let bounds = state.trigger_bounds.clone();
-        let open = state.picker_open;
-        let chevron = if open {
-            "M6 15l6-6 6 6"
-        } else {
-            "M6 9l6 6 6-6"
-        };
-        let height = px(26.);
-        let trigger = button(
-            "source-picker",
-            info.descriptor.name.clone(),
-            palette,
-            true,
-            cx.listener(|shell, _, _, cx| {
-                shell.explore.picker_open = !shell.explore.picker_open;
-                cx.notify();
-            }),
-        )
-        .aria_expanded(open)
-        .h(height)
-        .px(px(10.))
-        .gap(px(6.))
-        .max_w(px(220.))
-        .text_size(rems(TEXT_CONTROL))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .child(info.descriptor.name.clone()),
-        )
-        .child(icon(chevron, palette.muted, 12.));
         div()
             .flex()
-            .mr(px(8.))
-            .on_children_prepainted(move |children, _, _| {
-                if let Some(trigger) = children.first() {
-                    bounds.set(*trigger);
-                }
-            })
-            .child(trigger)
-            .when(open, |el| {
-                let rows = state
-                    .installed
-                    .iter()
-                    .filter(|r| state.loaded.contains_key(&r.id))
-                    .enumerate()
-                    .map(|(i, r)| {
-                        let id = r.id.clone();
-                        let selected = state.active.as_ref() == Some(&id);
-                        button(
-                            ("source-choice", i),
-                            r.name.clone(),
-                            palette,
-                            true,
-                            cx.listener(move |shell, _, window, cx| {
-                                window.focus(&shell.focus_handle(), cx);
-                                shell.explore.picker_open = false;
-                                if !selected {
-                                    shell.select_source(Some(id.clone()), cx);
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .aria_selected(selected)
-                        .rounded(px(7.))
-                        .h(px(30.))
-                        .px(px(10.))
-                        .gap(px(8.))
-                        .child(div().flex_1().min_w_0().truncate().child(r.name.clone()))
-                        .when(selected, |el| {
-                            el.bg(palette.hover)
-                                .child(icon("M5 12l4 4 10-10", palette.ink, 14.))
-                        })
-                    });
-                let panel = popover("source-popover", palette)
-                    .w(px(224.))
-                    .on_mouse_down_out(cx.listener(|shell, event: &gpui::MouseDownEvent, _, cx| {
-                        if !shell.explore.trigger_bounds.get().contains(&event.position) {
-                            shell.explore.picker_open = false;
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .id("source-choices")
-                            .flex()
-                            .flex_col()
-                            .max_h(px(240.))
-                            .overflow_y_scroll()
-                            .children(rows),
-                    )
-                    .child(div().mx(px(8.)).my(px(4.)).h(px(1.)).bg(palette.rule))
-                    .child(
-                        button(
-                            "manage-sources",
-                            "管理漫画源",
-                            palette,
-                            true,
-                            cx.listener(|shell, _, window, cx| shell.manage_sources(window, cx)),
-                        )
-                        .rounded(px(7.))
-                        .h(px(30.))
-                        .px(px(10.))
-                        .child("管理漫画源…"),
-                    );
-                let menu = anchored()
-                    .position_mode(AnchoredPositionMode::Local)
-                    .anchor(Anchor::TopLeft)
-                    .attach(
-                        Bounds::new(point(px(0.), px(0.)), size(px(0.), height)),
-                        Anchor::BottomLeft,
-                    )
-                    .offset(point(px(0.), px(6.)))
-                    .snap_to_window_with_margin(px(12.))
-                    .child(panel);
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_0()
-                        .child(deferred(menu)),
-                )
-            })
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(viewport.track_scroll(&browser.scroll).child(column))
+            .child(scrollbar("explore-scrollbar", &browser.scroll, palette))
     }
 
     fn running_head(&self, info: &SourceInfo, palette: ThemePalette, cx: &Context<Self>) -> Div {
@@ -747,24 +619,29 @@ impl AppShell {
                     cx.listener(move |shell, _, _, cx| shell.select_mode(mode, cx)),
                 )
             }));
-        div().flex().flex_col().gap(px(10.)).child(head).when(
-            browser.mode == Some(Mode::Discover) && info.pages.len() > 1,
-            |el| {
-                el.child(pills().children(info.pages.iter().map(|page| {
-                    let i = page.index;
-                    pages::pill(
-                        ("page", i),
-                        page.title.clone(),
-                        browser.tab == i,
-                        palette,
-                        cx.listener(move |shell, _, _, cx| {
-                            shell.explore.browser.tab = i;
-                            shell.fetch_feed(false, cx);
-                        }),
-                    )
-                })))
-            },
-        )
+        div()
+            .flex()
+            .flex_col()
+            .gap(pages::HEADER_GAP)
+            .child(head)
+            .when(
+                browser.mode == Some(Mode::Discover) && info.pages.len() > 1,
+                |el| {
+                    el.child(pills().children(info.pages.iter().map(|page| {
+                        let i = page.index;
+                        pages::pill(
+                            ("page", i),
+                            page.title.clone(),
+                            browser.tab == i,
+                            palette,
+                            cx.listener(move |shell, _, _, cx| {
+                                shell.explore.browser.tab = i;
+                                shell.fetch_feed(false, cx);
+                            }),
+                        )
+                    })))
+                },
+            )
     }
 
     fn categories(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
@@ -806,7 +683,6 @@ impl AppShell {
                                 palette,
                                 cx.listener(move |s, _, _, cx| s.open_category(item.clone(), cx)),
                             )
-                            .bg(palette.surface)
                         })),
                     );
             }
@@ -856,7 +732,7 @@ impl AppShell {
 }
 
 fn pills() -> Div {
-    div().flex().flex_wrap().items_center().gap(px(5.))
+    pages::header_row()
 }
 
 #[cfg(test)]
@@ -946,8 +822,7 @@ mod tests {
                     assert!(s.explore.broken.contains_key(&SourceId("broken".into())));
                     assert_eq!(s.explore.active.as_ref(), Some(&id.source_id));
                     assert_eq!(s.refresh_generation(), Some(0));
-                    assert!(s.favorite_comic_ids.contains(&id));
-                    assert_eq!(s.favorite_comics[0].summary.id, id);
+                    assert!(!s.gallery.has_remote_favorite(&id));
                     s.fetch_feed(true, cx);
                     s.explore.browser.pending.take()
                 });

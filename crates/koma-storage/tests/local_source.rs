@@ -54,7 +54,7 @@ fn root(path: &Path) -> String {
 
 #[test]
 fn extension_filters_and_hash() {
-    for ext in ["jpg", "JPEG", "pNg", "WebP", "GIF", "bmp"] {
+    for ext in ["jpg", "JPEG", "pNg", "WebP", "AVIF", "jxl", "GIF", "bmp"] {
         assert!(is_supported_image(&format!("page.1.{ext}")));
     }
     for name in [

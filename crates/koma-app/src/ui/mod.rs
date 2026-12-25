@@ -1,4 +1,9 @@
 mod context_menu;
+mod modal;
+mod toast;
+pub use modal::Modal;
+pub use toast::Toast;
+mod scrollbar;
 mod sidebar;
 mod topbar;
 
@@ -10,10 +15,13 @@ use gpui::{
 use crate::theme::{TEXT_CONTROL, ThemePalette};
 
 pub use context_menu::{ContextMenu, ContextMenuExt};
-pub use sidebar::{SidebarDrag, divider, sidebar, sidebar_rule};
+pub use scrollbar::{scrollbar, scrollbar_on_axis, uniform_scrollbar};
+pub use sidebar::{SidebarDrag, divider, sidebar};
 #[cfg(test)]
 pub(crate) use topbar::refresh_button;
-pub use topbar::{MOON_ICON, SUN_ICON, topbar};
+pub use topbar::topbar;
+
+pub(crate) const CONTROL_HEIGHT: gpui::Pixels = px(28.);
 
 /// Shared floating surface for selectors and contextual actions.
 pub fn popover(id: &'static str, palette: ThemePalette) -> Stateful<Div> {
@@ -45,7 +53,7 @@ pub fn button(
     styled_button(id, label, palette, palette.hover, enabled, action)
 }
 
-/// Filled monochrome primary action button with a single hover style.
+/// Filled primary action button with theme-aware accent and hover styling.
 pub fn primary_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -53,9 +61,9 @@ pub fn primary_button(
     enabled: bool,
     action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    styled_button(id, label, palette, palette.muted, enabled, action)
-        .bg(palette.ink)
-        .text_color(palette.paper)
+    styled_button(id, label, palette, palette.accent_hover, enabled, action)
+        .bg(palette.accent)
+        .text_color(palette.on_accent)
 }
 
 fn styled_button(

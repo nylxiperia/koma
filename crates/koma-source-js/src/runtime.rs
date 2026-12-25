@@ -1,24 +1,22 @@
-use boa_engine::{
-    Context, JsString, JsValue, Source,
-    ast::{Declaration, Expression, StatementListItem, scope::Scope},
-    builtins::promise::PromiseState,
-    interner::Interner,
-    job::JobExecutor,
-    js_string,
-    object::builtins::JsPromise,
-    parser::Parser,
-};
 use koma_core::{
     CategoryCatalog, ChapterId, ComicDetail, ComicSummary, ExploreContent, ExplorePageSpec,
-    PageRef, SearchOptionGroup, SourceDescriptor, SourceId, SourcePageResult, SourceSettingSpec,
-    SourceStateStore,
+    FavoriteFoldersResult, PageRef, SearchOptionGroup, SourceAccountSpec, SourceDescriptor,
+    SourceId, SourcePageResult, SourceSettingSpec, SourceStateStore,
+};
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{Expression, Statement};
+use oxc_parser::Parser;
+use oxc_span::SourceType;
+use rquickjs::{
+    CatchResultExt, Ctx, Function, Object, Promise, Value as JsValue, context::EvalOptions,
+    function::Constructor, promise::PromiseState,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{cell::RefCell, rc::Rc, sync::Arc, thread, time::Duration};
+use std::{rc::Rc, sync::Arc, thread, time::Duration};
 use tokio::{
     runtime::Builder,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::LocalSet,
     time::{Instant, timeout_at},
 };
@@ -26,7 +24,7 @@ use tokio::{
 use crate::{
     HttpClient, SourceJsError, SourceJsResult,
     bridge::{self, Host, InstalledState},
-    jobs::Jobs,
+    jobs::{self, Budget, Jobs, Operation},
 };
 
 const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(45);
@@ -59,6 +57,8 @@ struct Metadata {
     settings: Vec<SourceSettingSpec>,
     explore: Vec<ExplorePageSpec>,
     search: Vec<SearchOptionGroup>,
+    #[serde(default)]
+    account: SourceAccountSpec,
 }
 
 enum Reply {
@@ -72,14 +72,32 @@ struct Command {
     reply: oneshot::Sender<SourceJsResult<Reply>>,
 }
 
+impl Command {
+    fn expired(&self) -> bool {
+        self.reply.is_closed() || Instant::now() >= self.deadline
+    }
+
+    fn complete(self, jobs: &Jobs<'_>, owner: &Operation, result: SourceJsResult<Reply>) {
+        let expired = self.expired();
+        jobs.end(owner, expired);
+        let _ = self.reply.send(if expired {
+            Err(SourceJsError::Timeout(self.op))
+        } else {
+            result
+        });
+    }
+}
+
 struct Worker {
     operation_timeout: Duration,
     tx: Option<mpsc::Sender<Command>>,
+    shutdown: Option<watch::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.shutdown.take();
         self.tx.take();
         if let Some(worker) = self.thread.take()
             && worker.join().is_err()
@@ -93,6 +111,7 @@ impl Drop for Worker {
 pub struct VeneraSource {
     worker: Arc<Worker>,
     metadata: Arc<Metadata>,
+    http: Arc<HttpClient>,
 }
 
 impl VeneraSource {
@@ -175,36 +194,47 @@ impl VeneraSource {
         operation_timeout: Duration,
     ) -> SourceJsResult<Self> {
         let deadline = operation_deadline(operation_timeout)?;
-        let strict_init = match &mode {
-            LoadMode::Inspect => None,
-            LoadMode::Installed { strict_init, .. } => Some(*strict_init),
+        let (strict_init, state, client) = match mode {
+            LoadMode::Inspect => (None, None, HttpClient::new()?),
+            LoadMode::Installed {
+                strict_init,
+                state,
+                http,
+            } => (
+                Some(strict_init),
+                Some(state),
+                http.with_isolated_cookies()?,
+            ),
         };
+        let http = Arc::new(client);
+        let worker_http = http.clone();
         let (tx, rx) = mpsc::channel(32);
         let (ready, loaded) = oneshot::channel();
+        let (shutdown, closed) = watch::channel(());
         let thread = thread::Builder::new()
             .name("koma-venera".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let setup = || -> SourceJsResult<_> {
                     let rt = Builder::new_current_thread().enable_all().build()?;
-                    let jobs = Rc::new(Jobs::default());
-                    let mut ctx = jobs.context()?;
-                    let (state, client) = match mode {
-                        LoadMode::Installed { state, http, .. } => {
-                            (Some(state), http.with_isolated_cookies()?)
-                        }
-                        LoadMode::Inspect => (None, HttpClient::new()?),
-                    };
-                    let metadata =
-                        initialize(&mut ctx, &script, Host::new(state, Arc::new(client)))?;
-                    Ok((rt, jobs, ctx, metadata))
+                    let budget = Budget::new(deadline, closed);
+                    let context = budget.context()?;
+                    Ok((rt, budget, context, Host::new(state, worker_http)))
                 };
                 match setup() {
-                    Ok((rt, jobs, mut ctx, metadata)) => {
-                        if ready.send(Ok(metadata)).is_ok() && strict_init.is_some() {
-                            LocalSet::new().block_on(&rt, serve(&mut ctx, jobs, rx));
+                    Ok((rt, budget, context, host)) => context.with(|ctx| {
+                        let jobs = Jobs::new(budget, operation_timeout);
+                        let result = initialize(&ctx, &script, host, &jobs);
+                        let result = if jobs.budget.expired() {
+                            Err(SourceJsError::Timeout("load_from_script"))
+                        } else {
+                            result
+                        };
+                        let installed = result.is_ok() && strict_init.is_some();
+                        if ready.send(result).is_ok() && installed {
+                            LocalSet::new().block_on(&rt, serve(&ctx, &jobs, rx));
                         }
-                    }
+                    }),
                     Err(err) => {
                         let _ = ready.send(Err(err));
                     }
@@ -222,12 +252,18 @@ impl VeneraSource {
         let worker = Arc::new(Worker {
             operation_timeout,
             tx: Some(tx),
+            shutdown: Some(shutdown),
             thread: Some(thread),
         });
         Ok(Self {
             worker,
             metadata: Arc::new(metadata),
+            http,
         })
+    }
+
+    pub fn clear_cookies(&self) {
+        self.http.clear_all_cookies();
     }
 
     pub fn descriptor(&self) -> SourceDescriptor {
@@ -241,6 +277,9 @@ impl VeneraSource {
     }
     pub fn search_options(&self) -> Vec<SearchOptionGroup> {
         self.metadata.search.clone()
+    }
+    pub fn account_spec(&self) -> SourceAccountSpec {
+        self.metadata.account.clone()
     }
 
     async fn request(&self, op: &'static str, args: Value) -> SourceJsResult<Reply> {
@@ -330,6 +369,54 @@ impl VeneraSource {
     pub async fn run_setting_callback(&self, setting_key: &str) -> SourceJsResult<()> {
         self.call("callback", json!([setting_key])).await
     }
+    pub async fn login(&self, account: &str, password: &str) -> SourceJsResult<bool> {
+        self.call("login", json!([account, password])).await
+    }
+    pub async fn login_with_cookies(&self, values: Vec<String>) -> SourceJsResult<bool> {
+        self.call("login_cookies", json!([values])).await
+    }
+    pub async fn logout(&self) -> SourceJsResult<()> {
+        self.call("logout", json!([])).await
+    }
+    pub async fn is_logged(&self) -> SourceJsResult<bool> {
+        self.call("is_logged", json!([])).await
+    }
+    pub async fn load_favorite_folders(
+        &self,
+        comic_id: Option<&str>,
+    ) -> SourceJsResult<FavoriteFoldersResult> {
+        self.call("favorite_folders", json!([comic_id])).await
+    }
+    pub async fn load_favorite_comics(
+        &self,
+        folder_id: Option<&str>,
+        page: u32,
+        cursor: Option<String>,
+    ) -> SourceJsResult<SourcePageResult<ComicSummary>> {
+        self.call("favorite_comics", json!([folder_id, page, cursor]))
+            .await
+    }
+    pub async fn add_favorite_folder(&self, name: &str) -> SourceJsResult<()> {
+        self.call("add_favorite_folder", json!([name])).await
+    }
+
+    pub async fn delete_favorite_folder(&self, folder_id: &str) -> SourceJsResult<()> {
+        self.call("delete_favorite_folder", json!([folder_id]))
+            .await
+    }
+
+    pub async fn add_or_del_favorite(
+        &self,
+        comic_id: &str,
+        folder_id: Option<&str>,
+        is_adding: bool,
+    ) -> SourceJsResult<()> {
+        self.call(
+            "add_or_del_favorite",
+            json!([comic_id, folder_id, is_adding]),
+        )
+        .await
+    }
 }
 
 fn episode_id(id: &str) -> Option<&str> {
@@ -364,19 +451,22 @@ async fn send_request(
     .map_err(|_| SourceJsError::Timeout(op))?
 }
 
-fn source_class(script: &str) -> SourceJsResult<String> {
-    let mut interner = Interner::default();
-    let ast = Parser::new(Source::from_bytes(script))
-        .parse_script(&Scope::new_global(), &mut interner)
-        .map_err(|e| SourceJsError::Script(e.to_string()))?;
-    for statement in ast.statements().statements() {
-        if let StatementListItem::Declaration(decl) = statement
-            && let Declaration::ClassDeclaration(class) = decl.as_ref()
-            && let Some(Expression::Identifier(parent)) = class.super_ref()
-            && interner.get("ComicSource") == Some(parent.sym())
-            && let Some(name) = interner.resolve(class.name().sym())
+fn source_class(script: &str) -> SourceJsResult<&str> {
+    // QuickJS global lexical bindings aren't properties of globalThis. Only
+    // look up an identifier parsed from a top-level class declaration.
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, script, SourceType::script()).parse();
+    if let Some(error) = parsed.diagnostics.first() {
+        return Err(SourceJsError::Script(error.to_string()));
+    }
+    for statement in &parsed.program.body {
+        if let Statement::ClassDeclaration(class) = statement
+            && let Some(heritage) = &class.heritage
+            && let Expression::Identifier(parent) = heritage.expression.without_parentheses()
+            && parent.name == "ComicSource"
+            && let Some(name) = &class.id
         {
-            return Ok(name.to_string());
+            return Ok(name.span.source_text(script));
         }
     }
     Err(SourceJsError::Invalid(
@@ -384,97 +474,342 @@ fn source_class(script: &str) -> SourceJsResult<String> {
     ))
 }
 
-fn initialize(ctx: &mut Context, script: &str, host: Host) -> SourceJsResult<Metadata> {
+fn initialize<'js>(
+    ctx: &Ctx<'js>,
+    script: &str,
+    host: Host,
+    jobs: &Rc<Jobs<'js>>,
+) -> SourceJsResult<Metadata> {
     let name = source_class(script)?;
-    host.install(ctx)?;
-    ctx.eval(Source::from_bytes(include_str!("adapter.js")))?;
-    ctx.eval(Source::from_bytes(script))?;
-    // Read the instance directly before trusting anything returned by the JS adapter.
-    let declared = ctx
-        .eval(Source::from_bytes(&format!(
-            "globalThis.__koma_source=new {name}(); __koma_source.key"
-        )))?
+    let host = host.install(ctx, jobs).catch(ctx)?;
+    ctx.eval::<(), _>(include_str!("adapter.js")).catch(ctx)?;
+    let mut options = EvalOptions::default();
+    options.strict = false;
+    ctx.eval_with_options::<(), _>(script, options).catch(ctx)?;
+    let constructor: Constructor = ctx.eval(name).catch(ctx)?;
+    let source: Object = constructor.construct(()).catch(ctx)?;
+    // Verify the actual instance before trusting anything from the adapter.
+    let declared: JsValue = source.get("key").catch(ctx)?;
+    let key = declared
         .as_string()
-        .ok_or_else(|| SourceJsError::Invalid("missing source key".into()))?;
-    bridge::host(ctx)?.verify_key(&declared.to_std_string_lossy())?;
-    let metadata = ctx.eval(Source::from_bytes("__metadata(__koma_source)"))?;
-    let metadata: Metadata = serde_json::from_value(metadata.to_json(ctx)?.unwrap_or_default())?;
+        .ok_or_else(|| SourceJsError::Invalid("missing source key".into()))?
+        .to_string()?;
+    host.verify_key(&key)?;
+    ctx.globals().set("__koma_source", source).catch(ctx)?;
+    let metadata: JsValue = ctx.eval("__metadata(__koma_source)").catch(ctx)?;
+    let metadata: Metadata = serde_json::from_value(bridge::json(&metadata).catch(ctx)?)?;
     validate_id(&metadata.descriptor.id)?;
-    bridge::host(ctx)?.verify_key(&metadata.descriptor.id.0)?;
+    host.verify_key(&metadata.descriptor.id.0)?;
     Ok(metadata)
 }
 
-fn invoke(ctx: &mut Context, command: &Command) -> SourceJsResult<JsPromise> {
-    let function = ctx
-        .global_object()
-        .get(js_string!("__koma_call"), ctx)?
-        .as_callable()
-        .ok_or_else(|| SourceJsError::Script("missing dispatcher".into()))?;
-    let args = [
-        JsString::from(command.op).into(),
-        JsValue::from_json(&command.args, ctx)?,
-    ];
-    function
-        .call(&JsValue::undefined(), &args, ctx)?
-        .as_promise()
-        .ok_or_else(|| SourceJsError::Script("expected source promise".into()))
+fn invoke<'js>(ctx: &Ctx<'js>, command: &Command) -> SourceJsResult<Promise<'js>> {
+    let function: Function = ctx.globals().get("__koma_call").catch(ctx)?;
+    let args = ctx.json_parse(command.args.to_string()).catch(ctx)?;
+    Ok(function.call((command.op, args)).catch(ctx)?)
 }
 
-fn finish(ctx: &mut Context, op: &str, state: PromiseState) -> SourceJsResult<Reply> {
-    match state {
-        PromiseState::Fulfilled(v) if op == "image" => Ok(Reply::Image(bridge::bytes(&v)?)),
-        PromiseState::Fulfilled(v) => Ok(Reply::Json(v.to_json(ctx)?.unwrap_or_default())),
-        PromiseState::Rejected(v) => Err(SourceJsError::Script(format!(
-            "{op}: {}",
-            v.to_string(ctx)?.to_std_string_lossy()
-        ))),
-        PromiseState::Pending => Err(SourceJsError::Script("unsettled promise".into())),
+fn finish(promise: &Promise<'_>, op: &str) -> SourceJsResult<Reply> {
+    let ctx = promise.ctx();
+    let value: JsValue = promise
+        .result()
+        .ok_or_else(|| SourceJsError::Script("unsettled promise".into()))?
+        .catch(ctx)
+        .map_err(|err| {
+            SourceJsError::Script(format!("{op}: {}", crate::error::script_message(&err)))
+        })?;
+    if op == "image" {
+        Ok(Reply::Image(bridge::bytes(&value).catch(ctx)?))
+    } else {
+        Ok(Reply::Json(bridge::json(&value).catch(ctx)?))
     }
 }
 
-async fn serve(ctx: &mut Context, jobs: Rc<Jobs>, mut rx: mpsc::Receiver<Command>) {
-    let cell = RefCell::new(ctx);
-    let mut running = Vec::new();
-    let mut pending = Vec::<(JsPromise, Command)>::new();
+async fn serve<'js>(ctx: &Ctx<'js>, jobs: &Jobs<'js>, mut rx: mpsc::Receiver<Command>) {
+    let mut pending = Vec::<(Promise, Command, Operation)>::new();
     loop {
-        if let Err(err) = jobs.clone().run_jobs(&mut cell.borrow_mut()) {
+        if let Err(err) = jobs::drain(ctx) {
             eprintln!("Source job failed: {err}");
         }
-        jobs.report_rejections();
         let mut i = 0;
         while i < pending.len() {
-            let (promise, cmd) = &pending[i];
-            if cmd.reply.is_closed() || Instant::now() >= cmd.deadline {
-                let (_, cmd) = pending.swap_remove(i);
-                let _ = cmd.reply.send(Err(SourceJsError::Timeout(cmd.op)));
+            let (promise, cmd, _) = &pending[i];
+            let expired = cmd.expired();
+            if !expired && promise.state() == PromiseState::Pending && !jobs.is_idle() {
+                i += 1;
                 continue;
             }
-            let state = promise.state();
-            if matches!(state, PromiseState::Pending) && (!running.is_empty() || !jobs.is_idle()) {
-                i += 1;
+            let (promise, cmd, owner) = pending.swap_remove(i);
+            jobs.activate(&owner);
+            let result = if expired {
+                Err(SourceJsError::Timeout(cmd.op))
             } else {
-                let (_, cmd) = pending.swap_remove(i);
-                let _ = cmd
-                    .reply
-                    .send(finish(&mut cell.borrow_mut(), cmd.op, state));
-            }
+                finish(&promise, cmd.op)
+            };
+            cmd.complete(jobs, &owner, result);
         }
-        let deadline = pending.iter().map(|(_, cmd)| cmd.deadline).min();
+        jobs::report_rejections(ctx);
+        let deadline = pending.iter().map(|(_, cmd, _)| cmd.deadline).min();
         tokio::select! {
+            // Register the worker waker with every pending receiver. Dropping
+            // a fetch must release its native jobs even on an idle worker.
+            () = std::future::poll_fn(|cx| {
+                for (_, cmd, _) in &mut pending {
+                    if cmd.reply.poll_closed(cx).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                }
+                std::task::Poll::Pending
+            }) => {}
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                if cmd.reply.is_closed() || Instant::now() >= cmd.deadline {
+                if cmd.expired() {
                     let _ = cmd.reply.send(Err(SourceJsError::Timeout(cmd.op)));
                     continue;
                 }
-                match invoke(&mut cell.borrow_mut(), &cmd) {
-                    Ok(promise) => pending.push((promise, cmd)),
-                    Err(err) => { let _ = cmd.reply.send(Err(err)); }
+                let owner = jobs.begin(cmd.deadline);
+                match invoke(ctx, &cmd) {
+                    Ok(promise) => pending.push((promise, cmd, owner)),
+                    Err(err) => cmd.complete(jobs, &owner, Err(err)),
                 }
             }
-            result = jobs.next(&cell, &mut running, deadline) => {
-                if let Err(err) = result { eprintln!("Native source job failed: {err}"); }
+            result = jobs.next() => {
+                if let Err(err) = result.catch(ctx) { eprintln!("Native source job failed: {err}"); }
             }
+            () = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await; } },
+                if deadline.is_some() => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use koma_core::CoreResult;
+
+    struct EmptyStore;
+    impl SourceStateStore for EmptyStore {
+        fn load_data(&self, _: &str, _: &str) -> CoreResult<Option<Value>> {
+            Ok(None)
+        }
+        fn save_data(&self, _: &str, _: &str, _: &Value) -> CoreResult<()> {
+            Ok(())
+        }
+        fn delete_data(&self, _: &str, _: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        fn load_setting(&self, _: &str, _: &str) -> CoreResult<Option<Value>> {
+            Ok(None)
+        }
+        fn save_setting(&self, _: &str, _: &str, _: &Value) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn only_top_level_declarations_select_the_constructor() -> SourceJsResult<()> {
+        let decoys = r"
+            const text = `class Fake extends ComicSource {}`;
+            const regex = /class Wrong extends ComicSource/;
+            const expression = class Nested extends ComicSource {};
+            { class Local extends ComicSource {} }
+            /* class Comment extends ComicSource {} */
+        ";
+        assert!(matches!(
+            VeneraSource::inspect_script_metadata(format!("{decoys} throw 'ran'")).await,
+            Err(SourceJsError::Invalid(_))
+        ));
+        let class = r#"class /* name */ $漫画\u0031
+            extends /* parent */ ComicSource {
+                key = "test";
+                view = new Uint8Array([1, 255, 0, 9]).subarray(1,3);
+                name = Convert.hexEncode(this.view) + __convert("hex", false, this.view,
+                    undefined, undefined, undefined, false);
+            }"#;
+        let meta = VeneraSource::inspect_script_metadata(format!("{decoys}{class}")).await?;
+        assert_eq!(meta.name, "ff00ff00");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn binary_http_requests_run_concurrently() -> SourceJsResult<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let script = r#"class Binary extends ComicSource {
+            key = "test";
+            settings = { run: { callback: async () => {
+                const data = new Uint8Array([7, 255, 0, 128, 8]).subarray(1, 4);
+                const send = () => Network.fetchBytes("POST", "https://example.org/", {}, data);
+                const responses = await Promise.all([send(), send()]);
+                for (const {body} of responses) {
+                    if (!(body instanceof ArrayBuffer) || Convert.hexEncode(body) !== "ff0080")
+                        throw "invalid response body";
+                }
+            }}};
+        }"#;
+        let source = VeneraSource::load_from_script_with_timeout(
+            SourceId("test".into()),
+            script.into(),
+            Arc::new(EmptyStore),
+            Arc::new(HttpClient::for_loopback(listener.local_addr()?)?),
+            Duration::from_secs(3),
+        )
+        .await?;
+        let server = async {
+            // Withhold both responses until both requests are in flight.
+            let mut sockets = Vec::new();
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await?;
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await? != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let mut data = [0; 3];
+                reader.read_exact(&mut data).await?;
+                assert_eq!(data, [255, 0, 128]);
+                sockets.push(reader.into_inner());
+            }
+            for mut socket in sockets {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n\xff\x00\x80")
+                    .await?;
+            }
+            SourceJsResult::Ok(())
+        };
+        tokio::try_join!(source.run_setting_callback("run"), server)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_image_request_closes_idle_workers_http_connection() -> SourceJsResult<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let source = VeneraSource::load_from_script(
+            SourceId("test".into()),
+            r#"class ImageSource extends ComicSource { key = "test"; }"#.into(),
+            Arc::new(EmptyStore),
+            Arc::new(HttpClient::for_loopback(listener.local_addr()?)?),
+        )
+        .await?;
+        let request = async {
+            let (stream, _) = listener.accept().await?;
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await? != 0 && line != "\r\n" {
+                line.clear();
+            }
+            std::io::Result::Ok(reader)
+        };
+        let mut socket = tokio::select! {
+            request = request => request?,
+            result = source.fetch_image("https://demo/image", None, None) => panic!("early completion: {result:?}"),
+        };
+        // Keep the source alive without sending a command to wake its worker.
+        let mut byte = [0];
+        let closed = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut byte)).await;
+        assert!(
+            matches!(closed, Ok(Ok(0))),
+            "socket remained open: {closed:?}"
+        );
+        drop(source);
+        Ok(())
+    }
+
+    async fn auth_fixture() -> SourceJsResult<VeneraSource> {
+        let script = r#"class Auth extends ComicSource {
+            key = "test";
+            data = { account: ["user", "secret"] };
+            loadData(k) { return this.data[k]; }
+            deleteData(k) { delete this.data[k]; }
+            attempts = 0;
+            account = {
+                login: () => {
+                    if (++this.attempts === 1) throw "sync failure";
+                    this.data.token = "renewed";
+                },
+                logout: async () => {
+                    // A request started inside the logout window expires before it ends.
+                    try { await __favorite_folders(this, null); } catch (_) {}
+                },
+            };
+            favorites = {
+                multiFolder: true,
+                loadFolders: () => {
+                    if (!this.data.token) throw "Login expired";
+                    return { folders: { ok: "OK" } };
+                }
+            };
+            settings = { check: { callback: () => {
+                if (this.attempts || this.data.token || this.data.account) throw "late login";
+            }}};
+        }"#;
+        VeneraSource::load_from_script(
+            SourceId("test".into()),
+            script.into(),
+            Arc::new(EmptyStore),
+            Arc::new(HttpClient::new()?),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn synchronous_login_failure_does_not_poison_retry() -> SourceJsResult<()> {
+        let source = auth_fixture().await?;
+        assert!(source.load_favorite_folders(None).await.is_err());
+        assert_eq!(source.load_favorite_folders(None).await?.folders.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn logout_blocks_relogin_until_credentials_are_cleared() -> SourceJsResult<()> {
+        let source = auth_fixture().await?;
+        source.logout().await?;
+        source.run_setting_callback("check").await
+    }
+
+    #[tokio::test]
+    async fn runaway_callbacks_release_the_worker() -> SourceJsResult<()> {
+        let script = r#"class Loops extends ComicSource {
+            key = "test";
+            settings = {
+                sync: {callback: () => { while (true) {} }},
+                async: {callback: async () => {
+                    await new Promise(r => setTimeout(r, 1));
+                    for (;;) {}
+                }},
+                microtasks: {callback: async () => { while (true) await 0; }},
+                isolated: {callback: () => compute(() => { while (true) {} })},
+                image: {callback: () => __modify(null, "for (;;) {}")},
+                late: {callback: async () => {
+                    await new Promise(r => setTimeout(r, 350));
+                    this.late = true;
+                }},
+                ok: {callback: () => { if (this.late) throw "late callback"; }}
+            };
+        }"#;
+        let source = VeneraSource::load_from_script_with_timeout(
+            SourceId("test".into()),
+            script.into(),
+            Arc::new(EmptyStore),
+            Arc::new(HttpClient::new()?),
+            Duration::from_millis(250),
+        )
+        .await?;
+        for key in ["late", "sync", "async", "microtasks", "isolated", "image"] {
+            let result = source.run_setting_callback(key).await;
+            assert!(
+                matches!(result, Err(SourceJsError::Timeout("callback"))),
+                "{key}: {result:?}"
+            );
+            source.run_setting_callback("ok").await?;
+        }
+        Ok(())
     }
 }

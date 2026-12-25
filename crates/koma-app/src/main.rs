@@ -1,6 +1,10 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod downloads;
 mod media;
 mod router;
+#[cfg(windows)]
+mod screenshot;
 mod sources;
 mod theme;
 mod ui;
@@ -18,6 +22,17 @@ use views::AppShell;
 
 fn main() -> Result<()> {
     let smoke = std::env::args_os().skip(1).any(|arg| arg == "--smoke");
+    let mut args = std::env::args_os().skip(1);
+    let screenshots = if smoke && args.any(|arg| arg == "--screenshot") {
+        let path = std::path::PathBuf::from(
+            args.next()
+                .ok_or_else(|| anyhow!("missing screenshot directory"))?,
+        );
+        std::fs::create_dir_all(&path)?;
+        Some(path)
+    } else {
+        None
+    };
     let paths = AppPaths::discover()?;
     let store = ConfigStore::new(paths.config_file());
     let config = store.load()?;
@@ -57,25 +72,7 @@ fn main() -> Result<()> {
                 quit_on_last_window(shell.clone(), cx);
 
                 if smoke {
-                    // Exercise the library, downloads and settings without
-                    // changing the user's configuration.
-                    let preview = shell.clone();
-                    window.on_next_frame(move |window, cx| {
-                        preview.update(cx, |shell, cx| {
-                            shell.navigate(router::Route::Downloads, window, cx);
-                        });
-                        window.refresh();
-                        window.on_next_frame(move |window, cx| {
-                            preview.update(cx, |shell, cx| {
-                                shell.navigate(router::Route::Settings, window, cx);
-                            });
-                            window.refresh();
-                            window.on_next_frame(move |window, _| {
-                                completed.set(Some(Ok(())));
-                                window.remove_window();
-                            });
-                        });
-                    });
+                    smoke_frame(shell.clone(), window, screenshots, completed, 0);
                 } else {
                     completed.set(Some(Ok(())));
                 }
@@ -98,6 +95,62 @@ fn main() -> Result<()> {
         println!("SMOKE_OK: koma-app rendered 3 frames");
     }
     Ok(())
+}
+
+fn smoke_frame(
+    shell: Entity<AppShell>,
+    window: &mut gpui::Window,
+    screenshots: Option<std::path::PathBuf>,
+    completed: Rc<Cell<Option<Result<()>>>>,
+    step: usize,
+) {
+    let capture_requested = screenshots.is_some();
+    let advance = move |window: &mut gpui::Window, cx: &mut App| {
+        if let Some(dir) = &screenshots {
+            #[cfg(windows)]
+            let capture = screenshot::save(
+                window,
+                &dir.join(["01-library.png", "02-downloads.png", "03-settings.png"][step]),
+            );
+            #[cfg(not(windows))]
+            let capture: Result<()> =
+                Err(anyhow!("Screenshots require Windows ({})", dir.display()));
+            if let Err(error) = capture {
+                completed.set(Some(Err(error)));
+                window.remove_window();
+                return;
+            }
+        }
+        let Some(route) = [router::Route::Downloads, router::Route::Settings]
+            .get(step)
+            .cloned()
+        else {
+            completed.set(Some(Ok(())));
+            window.remove_window();
+            return;
+        };
+        shell.update(cx, |shell, cx| shell.navigate(route, window, cx));
+        window.refresh();
+        smoke_frame(shell, window, screenshots, completed, step + 1);
+    };
+    window.on_next_frame(move |window, cx| {
+        if capture_requested {
+            // Let the compositor present the new route before calling PrintWindow.
+            let timer = cx
+                .background_executor()
+                .timer(std::time::Duration::from_millis(250));
+            window
+                .spawn(cx, async move |cx| {
+                    timer.await;
+                    if let Err(error) = cx.update(advance) {
+                        eprintln!("Smoke window closed: {error}");
+                    }
+                })
+                .detach();
+        } else {
+            advance(window, cx);
+        }
+    });
 }
 
 // Keep the shell alive until the settings and library writes finish.

@@ -43,17 +43,25 @@ impl Scope {
 // The Jar handles expiry, Secure, path matching and redirects. Track scopes
 // separately because Jar exposes only the Cookie request header, not deletion.
 #[derive(Default)]
-struct Cookies {
-    jar: Arc<Jar>,
-    scopes: Mutex<HashSet<Scope>>,
+struct Cookies(Mutex<CookieState>);
+
+#[derive(Default)]
+struct CookieState {
+    jar: Jar,
+    scopes: HashSet<Scope>,
+}
+
+impl Cookies {
+    fn state(&self) -> std::sync::MutexGuard<'_, CookieState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl CookieStore for Cookies {
     fn set_cookies(&self, headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
-        let mut scopes = self
-            .scopes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.state();
         for header in headers {
             let Ok(raw) = header.to_str() else { continue };
             let mut parts = raw.split(';');
@@ -82,13 +90,13 @@ impl CookieStore for Cookies {
                 }
             }
             if scope.matches(host) {
-                self.jar.add_cookie_str(raw, url);
-                scopes.insert(scope);
+                state.jar.add_cookie_str(raw, url);
+                state.scopes.insert(scope);
             }
         }
     }
     fn cookies(&self, url: &Url) -> Option<HeaderValue> {
-        self.jar.cookies(url)
+        self.state().jar.cookies(url)
     }
 }
 
@@ -271,12 +279,8 @@ impl HttpClient {
     pub fn get_cookies(&self, url: &str) -> SourceJsResult<Vec<Cookie>> {
         let url = self.target(url)?;
         let host = url.host_str().unwrap_or_default();
-        let scopes = self
-            .cookies
-            .scopes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(header) = self.cookies.cookies(&url) else {
+        let state = self.cookies.state();
+        let Some(header) = state.jar.cookies(&url) else {
             return Ok(Vec::new());
         };
         let raw = header
@@ -286,7 +290,8 @@ impl HttpClient {
             .split("; ")
             .filter_map(|pair| {
                 let (name, value) = pair.split_once('=')?;
-                let domain = scopes
+                let domain = state
+                    .scopes
                     .iter()
                     .filter(|s| {
                         s.name == name && s.matches(host) && url.path().starts_with(&s.path)
@@ -305,26 +310,29 @@ impl HttpClient {
     pub fn delete_cookies(&self, url: &str) -> SourceJsResult<()> {
         let url = self.target(url)?;
         let host = url.host_str().unwrap_or_default();
-        self.cookies
-            .scopes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|s| {
-                if !s.matches(host) {
-                    return true;
-                }
-                let domain = if s.domain {
-                    format!("; Domain={}", s.host)
-                } else {
-                    String::new()
-                };
-                self.cookies.jar.add_cookie_str(
-                    &format!("{}=; Max-Age=0; Path={}{domain}", s.name, s.path),
-                    &url,
-                );
-                false
-            });
+        let mut state = self.cookies.state();
+        let CookieState { jar, scopes } = &mut *state;
+        scopes.retain(|s| {
+            if !s.matches(host) {
+                return true;
+            }
+            let domain = if s.domain {
+                format!("; Domain={}", s.host)
+            } else {
+                String::new()
+            };
+            jar.add_cookie_str(
+                &format!("{}=; Max-Age=0; Path={}{domain}", s.name, s.path),
+                &url,
+            );
+            false
+        });
         Ok(())
+    }
+
+    pub fn clear_all_cookies(&self) {
+        // Drop the entire per-worker jar, including cookies with custom paths.
+        *self.cookies.state() = CookieState::default();
     }
 }
 
@@ -356,6 +364,8 @@ mod tests {
         client.delete_cookies(sibling)?;
         assert_eq!(client.get_cookies(sibling)?.len(), 0);
         assert_eq!(client.get_cookies(base)?.len(), 1);
+        client.clear_all_cookies();
+        assert!(client.get_cookies(base)?.is_empty());
         Ok(())
     }
 }

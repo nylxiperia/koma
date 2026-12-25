@@ -8,6 +8,7 @@ use crate::{DecodedImage, ImagingResult};
 struct CachedImage {
     pixels: Arc<DecodedImage>,
     source: Option<Arc<[u8]>>,
+    content_id: Option<String>,
 }
 
 /// Clones share one byte budget and coalesce concurrent loads of the same key.
@@ -46,6 +47,7 @@ impl ImageCache {
             CachedImage {
                 pixels: image,
                 source: None,
+                content_id: None,
             },
         );
         self.images.run_pending_tasks();
@@ -58,12 +60,19 @@ impl ImageCache {
             CachedImage {
                 pixels,
                 source: Some(source),
+                content_id: None,
             },
         );
         self.images.run_pending_tasks();
     }
 
-    /// Transfer ownership to the mounted page instead of pinning a second copy here.
+    /// Share the decoded pixels and their original bytes without evicting either.
+    pub fn get_with_source(&self, key: &str) -> Option<(Arc<DecodedImage>, Arc<[u8]>)> {
+        let entry = self.images.get(key)?;
+        Some((entry.pixels, entry.source?))
+    }
+
+    /// Remove a pair and transfer ownership to the caller.
     pub fn take_with_source(&self, key: &str) -> Option<(Arc<DecodedImage>, Arc<[u8]>)> {
         let entry = self.images.remove(key)?;
         self.images.run_pending_tasks();
@@ -75,15 +84,26 @@ impl ImageCache {
         key: String,
         load: impl FnOnce() -> ImagingResult<DecodedImage>,
     ) -> ImagingResult<Arc<DecodedImage>> {
+        self.get_or_try_insert_with_id(key, || load().map(|image| (image, None)))
+            .map(|(pixels, _)| pixels)
+    }
+
+    /// The content ID shares the pixels' lifetime, including coalesced prefetches.
+    pub fn get_or_try_insert_with_id(
+        &self,
+        key: String,
+        load: impl FnOnce() -> ImagingResult<(DecodedImage, Option<String>)>,
+    ) -> ImagingResult<(Arc<DecodedImage>, Option<String>)> {
         let result = self
             .images
             .try_get_with(key, || {
-                load().map(|image| CachedImage {
+                load().map(|(image, content_id)| CachedImage {
                     pixels: Arc::new(image),
                     source: None,
+                    content_id,
                 })
             })
-            .map(|entry| entry.pixels)
+            .map(|entry| (entry.pixels, entry.content_id))
             .map_err(Arc::unwrap_or_clone);
         if result.is_ok() {
             self.images.run_pending_tasks();
@@ -152,6 +172,22 @@ mod tests {
         cache.clear();
         cache.run_pending_tasks();
         assert_eq!(cache.entry_count(), 0);
+    }
+
+    #[test]
+    fn content_ids_are_evicted_with_their_pixels() -> ImagingResult<()> {
+        let cache = ImageCache::with_budget_bytes(64);
+        for index in 0..1000 {
+            let id = index.to_string();
+            let (_, stored) =
+                cache.get_or_try_insert_with_id(id.clone(), || Ok((image(), Some(id.clone()))))?;
+            assert_eq!(stored, Some(id));
+        }
+        assert!(cache.entry_count() <= 1);
+        cache.clear();
+        let (_, stored) = cache.get_or_try_insert_with_id("999".into(), || Ok((image(), None)))?;
+        assert_eq!(stored, None);
+        Ok(())
     }
 
     #[test]

@@ -114,7 +114,10 @@ fn page_name(index: usize, extension: &str) -> String {
 
 fn valid_name(index: usize, name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, ext)| {
-        matches!(ext, "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "img")
+        matches!(
+            ext,
+            "jpg" | "jpeg" | "png" | "webp" | "avif" | "jxl" | "gif" | "bmp" | "img"
+        )
             && name == page_name(index, ext)
     })
 }

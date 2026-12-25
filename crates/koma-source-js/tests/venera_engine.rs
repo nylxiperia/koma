@@ -1,16 +1,12 @@
-use base64::prelude::*;
-use hmac::{Hmac, KeyInit, Mac};
 use image::{ImageFormat, Rgba, RgbaImage};
 use koma_core::{
-    ChapterId, CoreError, CoreResult, ExploreContent, PageLocation, SourceId, SourceSettingKind,
+    ChapterId, CoreError, CoreResult, ExploreContent, PageLocation, SourceId,
     SourceStateStore,
 };
 use koma_source_js::{HttpClient, SourceJsError, VeneraSource};
 use serde_json::{Value, json};
-use sha2::Sha256;
 use std::{
     collections::HashMap,
-    fs,
     io::Cursor,
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -19,7 +15,6 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::Barrier,
     time::timeout,
 };
 
@@ -84,8 +79,6 @@ struct Request {
 struct Server {
     address: SocketAddr,
     requests: Mutex<Vec<Request>>,
-    detail: Barrier,
-    groups: Barrier,
 }
 
 impl Server {
@@ -94,8 +87,6 @@ impl Server {
         let server = Arc::new(Self {
             address: listener.local_addr()?,
             requests: Mutex::default(),
-            detail: Barrier::new(2),
-            groups: Barrier::new(2),
         });
         let state = server.clone();
         tokio::spawn(async move {
@@ -141,13 +132,6 @@ impl Server {
             body,
         });
         let route = path.split('?').next().ok_or("missing route")?;
-        // Neither response is released until its Promise.all peer has arrived.
-        if route.contains("/comic2/") {
-            self.detail.wait().await;
-        }
-        if route.contains("/group/") {
-            self.groups.wait().await;
-        }
         if route == "/oversized" {
             reader
                 .get_mut()
@@ -179,8 +163,7 @@ impl Server {
                     .write_to(&mut png, ImageFormat::Png)?;
                 png.into_inner()
             }
-            "/search" => return Ok(()), // detached bootstrap request fails offline
-            _ => fixture(route).to_string().into_bytes(),
+            _ => return Ok(()),
         };
         let response = format!(
             "HTTP/1.1 200 OK\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -191,36 +174,6 @@ impl Server {
         stream.write_all(&bytes).await?;
         Ok(())
     }
-}
-
-fn fixture(route: &str) -> Value {
-    let comic = json!({"name":"Series","path_word":"book","cover":"https://fixture.invalid/cover",
-        "author":[{"name":"Writer","path_word":"writer"}],"theme":[{"name":"Adventure"}],
-        "uuid":"id","brief":"Synopsis","status":{"display":"Ongoing"}});
-    let results = match route {
-        "/api/v3/system/network2" => json!({"api":[["ignored.invalid"]]}),
-        "/override/api/v3/h5/homeIndex" => json!({
-            "recComics":{"list":[comic]},"hotComics":[{"comic":comic}],"newComics":[comic],
-            "finishComics":{"list":[]},"rankDayComics":{"list":[]},"rankWeekComics":{"list":[]},"rankMonthComics":{"list":[]}
-        }),
-        "/override/api/v3/comics" | "/override/api/v3/search/comic" => {
-            json!({"total":32,"list":[comic]})
-        }
-        "/override/api/v3/comic2/book" => json!({"comic":comic,"groups":{
-            "a":{"name":"Main","path_word":"main"},"b":{"name":"Extra","path_word":"extra"}
-        }}),
-        "/override/api/v3/comic2/book/query" => json!({"collect":null}),
-        "/override/api/v3/comic/book/group/main/chapters" => {
-            json!({"list":[{"name":"Start","uuid":"ep1"}],"total":1})
-        }
-        "/override/api/v3/comic/book/group/extra/chapters" => {
-            json!({"list":[{"name":"End","uuid":"ep2"}],"total":1})
-        }
-        "/override/api/v3/comic/book/chapter2/ep1" => json!({"chapter":{"contents":[
-            {"url":"https://example.org/b.c800x.jpg"},{"url":"https://example.org/a/c800x.png"}],"words":[1,0]}}),
-        _ => Value::Null,
-    };
-    json!({"results":results})
 }
 
 const SYNTHETIC: &str = r#"
@@ -357,107 +310,6 @@ async fn synthetic_source() -> Result {
     assert!(!requests[2].headers.contains_key("cookie"));
     drop(source);
     assert_eq!(Arc::strong_count(&store), 1);
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "set KOMA_COPY_MANGA_JS to test against an external copy_manga.js"]
-async fn copy_manga_unmodified() -> Result {
-    let path = std::env::var_os("KOMA_COPY_MANGA_JS")
-        .ok_or("set KOMA_COPY_MANGA_JS to the external copy_manga.js file")?;
-    let script = fs::read_to_string(&path)
-        .map_err(|e| format!("cannot read KOMA_COPY_MANGA_JS {path:?}: {e}"))?;
-    // Read the fixture's signing input at test time. No source or key is bundled.
-    let encoded = script
-        .split_once("let secret = \"")
-        .and_then(|(_, s)| s.split('"').next())
-        .ok_or("signing input")?;
-    let key = BASE64_STANDARD.decode(encoded)?;
-    let store = Arc::new(Store::default());
-    store.save_setting("copy_manga", "base_url", &json!("fixture.invalid/override"))?;
-    let server = Server::start().await?;
-    let http = Arc::new(HttpClient::for_loopback(server.address)?);
-    let source =
-        VeneraSource::load_from_script(SourceId("copy_manga".into()), script, store.clone(), http)
-            .await?;
-    assert_eq!(source.descriptor().id.0, "copy_manga");
-    assert!(
-        source
-            .settings_schema()
-            .iter()
-            .any(|s| s.key == "base_url" && matches!(s.kind, SourceSettingKind::Input { .. }))
-    );
-    assert_eq!(source.search_options()[0].options[0].value, "");
-    let ExploreContent::Sections(sections) = source.load_explore(0, 1, None).await? else {
-        return Err("explore".into());
-    };
-    assert_eq!(sections.len(), 7);
-    assert_eq!(sections[0].comics[0].subtitle.as_deref(), Some("Writer"));
-    let catalog = source.load_category_catalog().await?.ok_or("category")?;
-    assert_eq!(catalog.groups[0].items[0].param.as_deref(), Some("ranking"));
-    assert_eq!(
-        catalog.option_groups[1].options[0].value,
-        "*datetime_updated"
-    );
-    assert_eq!(catalog.option_groups[1].options[0].label, "时间倒序");
-    let page = source
-        .load_category_comics(
-            "全部",
-            None,
-            vec![String::new(), "*datetime_updated".into()],
-            2,
-            None,
-        )
-        .await?;
-    assert_eq!(page.max_page, Some(2));
-    let found = source.search("test", vec!["name".into()], 1, None).await?;
-    assert_eq!(found.items[0].id.raw_id, "book");
-    let detail = timeout(Duration::from_secs(5), source.load_comic_detail("book")).await??;
-    assert_eq!(detail.authors, ["Writer"]);
-    assert_eq!(detail.chapters.len(), 2);
-    assert_eq!(detail.chapters[0].group.as_deref(), Some("Main"));
-    assert_eq!(detail.chapters[1].group.as_deref(), Some("Extra"));
-    let pages = source.load_chapter_pages("book", "ep1").await?;
-    for (i, path) in ["a/c1500x.webp", "b.c1500x.webp"].iter().enumerate() {
-        assert!(
-            matches!(&pages[i].location,PageLocation::RemoteUrl{url,..} if url.ends_with(path))
-        );
-    }
-    let requests = server.requests.lock().map_err(|_| "requests")?;
-    assert!(
-        requests
-            .iter()
-            .any(|r| r.path.contains("ordering=-datetime_updated"))
-    );
-    assert!(
-        requests
-            .iter()
-            .any(|r| r.path.contains("q=test&q_type=name"))
-    );
-    for req in requests.iter().filter(|r| r.path.starts_with("/override/")) {
-        let headers = &req.headers;
-        let mut mac = Hmac::<Sha256>::new_from_slice(&key)?;
-        mac.update(headers["x-auth-timestamp"].as_bytes());
-        let signature = &headers["x-auth-signature"];
-        assert_eq!(signature.len(), 64);
-        assert!(
-            signature
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        );
-        let bytes = (0..64)
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&signature[i..i + 2], 16))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        mac.verify_slice(&bytes)?;
-        for (name, len) in [("deviceinfo", 13), ("device", 15), ("pseudoid", 16)] {
-            assert_eq!(headers[name].len(), len);
-            assert_eq!(
-                store.load_data("copy_manga", &format!("_{name}"))?,
-                Some(json!(headers[name]))
-            );
-        }
-    }
     Ok(())
 }
 

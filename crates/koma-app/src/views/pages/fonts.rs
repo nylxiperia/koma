@@ -8,7 +8,10 @@ use gpui::{
 };
 
 use super::{AppShell, ThemePalette, button, icon};
-use crate::{theme::TEXT_CONTROL, ui::popover};
+use crate::{
+    theme::TEXT_CONTROL,
+    ui::{CONTROL_HEIGHT, popover, uniform_scrollbar},
+};
 
 pub(super) fn installed(name: &str, fonts: &[String]) -> bool {
     fonts.iter().any(|f| f.eq_ignore_ascii_case(name))
@@ -53,13 +56,15 @@ pub(super) fn trigger(
         "M6 9l6 6 6-6"
     };
 
-    let height = px(26.);
+    let height = CONTROL_HEIGHT;
     let button = button(
         "font-trigger",
         format!("界面字体，{current}"),
         palette,
         true,
         cx.listener(|shell, _, window, cx| {
+            shell.dropdown.open = None;
+            shell.mode_menu.dismiss();
             if shell.settings.picker_open() {
                 shell.settings.dismiss_picker(window, cx);
             } else {
@@ -90,7 +95,6 @@ pub(super) fn trigger(
     .flex_shrink_1()
     .px(px(11.))
     .gap(px(8.))
-    .bg(palette.surface)
     .text_size(rems(TEXT_CONTROL))
     .line_height(px(22.))
     .child(
@@ -161,6 +165,7 @@ pub(super) struct FontPicker {
     query: String,
     marked: Option<Range<usize>>,
     active: usize,
+    keyboard_navigation: bool,
     caret_visible: bool,
     caret_blink: Option<Task<()>>,
 }
@@ -168,6 +173,7 @@ pub(super) struct FontPicker {
 struct FontOption {
     family: Option<String>,
     name: String,
+    installed: bool,
     selected: bool,
 }
 
@@ -195,6 +201,7 @@ impl FontPicker {
                     (Some(name), Some(current)) => name.eq_ignore_ascii_case(current),
                     _ => family == current,
                 };
+                let is_installed = family.is_some_and(|name| installed(name, fonts));
                 // Only a configured custom family can be missing.
                 let name = if selected {
                     label(family, fonts)
@@ -204,6 +211,7 @@ impl FontPicker {
                 FontOption {
                     family: family.map(str::to_owned),
                     name,
+                    installed: is_installed,
                     selected,
                 }
             })
@@ -223,6 +231,7 @@ impl FontPicker {
             marked: None,
             options,
             active,
+            keyboard_navigation: false,
             caret_visible: false,
             caret_blink: None,
         }
@@ -258,11 +267,6 @@ impl FontPicker {
         self.search_focus.is_focused(window)
     }
 
-    pub(super) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<AppShell>) {
-        window.focus(&self.search_focus, cx);
-        self.reset_caret(cx);
-    }
-
     pub(super) fn is_empty(&self) -> bool {
         self.query.is_empty()
     }
@@ -270,6 +274,7 @@ impl FontPicker {
     fn refilter(&mut self) {
         self.filtered = filter_choices(&self.options, &self.query);
         self.active = 0;
+        self.keyboard_navigation = false;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
@@ -308,6 +313,7 @@ impl FontPicker {
         if count == 0 {
             return;
         }
+        self.keyboard_navigation = true;
         self.active = if reverse {
             (self.active + count - 1) % count
         } else {
@@ -334,7 +340,7 @@ impl FontPicker {
         cx: &Context<AppShell>,
     ) -> impl IntoElement {
         let options = self.options.clone();
-        let active = self.active;
+        let active = self.keyboard_navigation.then_some(self.active);
         let shell = cx.entity();
         let filtered = self.filtered.clone();
         let list = uniform_list("font-list", filtered.len(), move |range, window, _| {
@@ -342,7 +348,8 @@ impl FontPicker {
                 .map(|index| {
                     let option = &options[filtered[index]];
                     let family = option.family.clone();
-                    let highlighted = index == active;
+                    let preview_family = option.installed.then(|| option.family.clone()).flatten();
+                    let highlighted = Some(index) == active;
                     button(
                         ("font", index),
                         option.name.clone(),
@@ -356,27 +363,34 @@ impl FontPicker {
                         }),
                     )
                     .aria_selected(option.selected)
-                    .h(px(28.))
+                    .w_full()
+                    .h(CONTROL_HEIGHT)
                     .px(px(10.))
-                    .gap(px(8.))
+                    .on_hover(window.listener_for(&shell, |shell, over: &bool, _, cx| {
+                        if *over
+                            && let Some(picker) = &mut shell.settings.picker
+                            && picker.keyboard_navigation
+                        {
+                            picker.keyboard_navigation = false;
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_ellipsis_middle()
+                            .when_some(preview_family, Styled::font_family)
                             .child(option.name.clone()),
                     )
-                    .when(option.selected || highlighted, |el| el.bg(palette.hover))
-                    .when(option.selected, |el| {
-                        el.child(icon("M4 12l5 5L20 6", palette.ink, 13.))
-                    })
+                    .when(highlighted, |el| el.bg(palette.hover))
                 })
                 .collect()
         })
         .track_scroll(&self.scroll)
         .w_full()
-        .h(px(28. * self.filtered.len().min(10) as f32));
+        .h(CONTROL_HEIGHT * self.filtered.len().min(10) as f32);
 
         let focus = self.search_focus.clone();
         let show_caret = focused && self.caret_visible;
@@ -395,7 +409,7 @@ impl FontPicker {
             .flex()
             .items_center()
             .flex_none()
-            .h(px(28.))
+            .h(CONTROL_HEIGHT)
             .mx(px(3.))
             .my(px(4.))
             .pl(px(10.))
@@ -514,7 +528,10 @@ impl FontPicker {
                         .child("无匹配字体"),
                 )
             })
-            .when(!self.filtered.is_empty(), |el| el.child(list))
+            .when(!self.filtered.is_empty(), |el| {
+                el.child(list)
+                    .child(uniform_scrollbar("font-scrollbar", &self.scroll, palette))
+            })
     }
 }
 
@@ -619,7 +636,9 @@ mod tests {
     fn keyboard_navigation_does_not_start_the_search_caret() {
         gpui_platform::headless().run(|cx| {
             let mut picker = FontPicker::new(None, &["Demo".into()], cx);
+            assert!(!picker.keyboard_navigation);
             picker.move_focus(false);
+            assert!(picker.keyboard_navigation);
             assert_eq!(
                 picker
                     .active_family()
@@ -629,6 +648,8 @@ mod tests {
             );
             picker.move_focus(true);
             assert_eq!(picker.active, 0);
+            picker.refilter();
+            assert!(!picker.keyboard_navigation);
             assert!(picker.is_empty());
             assert!(!picker.caret_visible);
             assert!(picker.caret_blink.is_none());
@@ -662,6 +683,7 @@ mod tests {
             .map(|family| FontOption {
                 family: family.map(str::to_owned),
                 name: label(family, &fonts),
+                installed: family.is_some_and(|name| super::installed(name, &fonts)),
                 selected: false,
             })
             .collect();

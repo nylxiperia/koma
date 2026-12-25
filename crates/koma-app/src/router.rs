@@ -61,6 +61,18 @@ impl NavigationHistory {
         }
     }
 
+    /// Chapter changes stay in the same reader visit.
+    pub fn replace_chapter(&mut self, next: ChapterId) -> bool {
+        if let Route::Reader { chapter_id, .. } = &mut self.current
+            && *chapter_id != next
+        {
+            *chapter_id = next;
+            self.future.clear();
+            return true;
+        }
+        false
+    }
+
     pub fn back(&mut self) {
         if let Some(route) = self.past.pop() {
             self.future
@@ -163,6 +175,34 @@ mod tests {
         history.back();
         assert_eq!(history.current(), &Route::Library);
         assert!(!history.can_go_back());
+    }
+
+    #[test]
+    fn chapter_changes_replace_the_reader_and_preserve_the_detail_entry() {
+        let mut history = NavigationHistory::default();
+        let comic_id = koma_core::ComicId {
+            source_id: koma_core::SourceId::local(),
+            raw_id: "book".into(),
+        };
+        let detail = Route::ComicDetail(comic_id.clone());
+        let chapter = |id: &str| koma_core::ChapterId(id.into());
+        let reader = |id: &str| Route::Reader {
+            comic_id: comic_id.clone(),
+            chapter_id: chapter(id),
+        };
+        history.navigate(detail.clone());
+        assert!(!history.replace_chapter(chapter("2")));
+        history.navigate(reader("1"));
+        history.navigate(Route::Settings);
+        history.back();
+        assert!(history.replace_chapter(chapter("2")));
+        assert!(!history.can_go_forward());
+        assert!(history.replace_chapter(chapter("3")));
+        assert_eq!(history.current(), &reader("3"));
+        history.back();
+        assert_eq!(history.current(), &detail);
+        history.forward();
+        assert_eq!(history.current(), &reader("3"));
     }
 
     #[test]

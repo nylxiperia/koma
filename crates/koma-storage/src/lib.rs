@@ -6,6 +6,7 @@
 
 mod archive;
 pub mod config_store;
+mod disk_cache;
 pub mod downloads;
 pub mod error;
 pub mod library_db;
@@ -14,6 +15,7 @@ pub mod natural;
 pub mod paths;
 
 pub use config_store::ConfigStore;
+pub use disk_cache::{DiskCache, DiskCacheStats};
 pub use error::{StorageError, StorageResult};
 pub use library_db::{FavoriteImageMeta, LibraryDb};
 pub use local_source::{

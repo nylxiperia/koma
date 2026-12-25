@@ -5,7 +5,7 @@ use gpui::{
     div, prelude::*, px,
 };
 
-use super::{button, popover};
+use super::{CONTROL_HEIGHT, button, popover};
 use crate::{theme::ThemePalette, views::AppShell};
 
 type Action = dyn Fn(&mut AppShell, &mut Window, &mut Context<AppShell>);
@@ -121,9 +121,10 @@ impl ContextMenu {
                                 cx.notify();
                             }),
                         )
-                        .h(px(28.))
+                        .w_full()
+                        .h(CONTROL_HEIGHT)
                         .px(px(10.))
-                        .rounded(px(6.))
+                        .rounded_full()
                         .whitespace_nowrap()
                         .child(*label)
                         .into_any_element()

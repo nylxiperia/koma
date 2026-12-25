@@ -3,12 +3,19 @@ name = "koma-imaging"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
+avif-decode.workspace = true
 fast_image_resize.workspace = true
 image.workspace = true
+jxl.workspace = true
 moka.workspace = true
 thiserror.workspace = true
+webp.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["avif"] }

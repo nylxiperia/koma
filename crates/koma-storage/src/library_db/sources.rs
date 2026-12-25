@@ -52,6 +52,23 @@ pub(super) const SCHEMA_V4: &str = "
     FROM ranked WHERE installed_sources.source_key = ranked.source_key;
     PRAGMA user_version = 4;";
 
+// Keep the counter across uninstall so a reinstalled key never reuses old images.
+// A legacy installation has no verified catalog, even if its script URL is known.
+pub(super) const SCHEMA_V5: &str = "
+    CREATE TABLE source_epochs (
+        source_key TEXT PRIMARY KEY, generation INTEGER NOT NULL, catalog_url TEXT
+    );
+    PRAGMA user_version = 5;";
+
+fn bump_generation(db: &Connection, source: &str) -> rusqlite::Result<i64> {
+    db.query_row(
+        "INSERT INTO source_epochs(source_key,generation) VALUES (?,1)
+         ON CONFLICT(source_key) DO UPDATE SET generation=generation+1 RETURNING generation",
+        [source],
+        |row| row.get(0),
+    )
+}
+
 fn reading_mode(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReadingMode> {
     let code: String = row.get("reading_mode")?;
     ReadingMode::decode(&code).ok_or_else(|| {
@@ -107,12 +124,18 @@ impl LibraryDb {
     pub fn commit_source_install(
         &self,
         record: &InstalledSourceRecord,
+        catalog_url: Option<&str>,
         data: &HashMap<String, Option<Value>>,
         settings: &HashMap<String, Value>,
     ) -> StorageResult<()> {
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         Self::write_record(&tx, record)?;
+        let epoch = bump_generation(&tx, &record.id.0)?;
+        tx.execute(
+            "UPDATE source_epochs SET catalog_url=? WHERE source_key=?",
+            params![catalog_url, record.id.0],
+        )?;
         for (key, value) in data {
             write_data(&tx, &record.id.0, key, value.as_ref())?;
         }
@@ -120,6 +143,7 @@ impl LibraryDb {
             write_setting(&tx, &record.id.0, key, value)?;
         }
         tx.commit()?;
+        self.publish_epoch(&record.id.0, epoch);
         Ok(())
     }
 
@@ -158,10 +182,93 @@ impl LibraryDb {
     }
 
     pub fn remove_installed_source(&self, source_key: &str) -> StorageResult<bool> {
-        Ok(self.connection()?.execute(
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let removed = tx.execute(
             "DELETE FROM installed_sources WHERE source_key=?",
             [source_key],
-        )? != 0)
+        )?;
+        tx.execute("DELETE FROM source_kv WHERE source_key=?", [source_key])?;
+        let epoch = bump_generation(&tx, source_key)?;
+        tx.execute(
+            "UPDATE source_epochs SET catalog_url=NULL WHERE source_key=?",
+            [source_key],
+        )?;
+        tx.commit()?;
+        self.publish_epoch(source_key, epoch);
+        Ok(removed != 0)
+    }
+
+    pub fn source_catalog(&self, source: &str) -> StorageResult<Option<String>> {
+        Ok(self
+            .connection()?
+            .query_row(
+                "SELECT catalog_url FROM source_epochs WHERE source_key=?",
+                [source],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn cache_generation(&self, source: &str) -> StorageResult<i64> {
+        let db = self.connection()?;
+        let epoch = db
+            .query_row(
+                "SELECT generation FROM source_epochs WHERE source_key=?",
+                [source],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        self.publish_epoch(source, epoch);
+        Ok(epoch)
+    }
+
+    pub fn bump_cache_generation(&self, source: &str) -> StorageResult<()> {
+        let db = self.connection()?;
+        let epoch = bump_generation(&db, source)?;
+        self.publish_epoch(source, epoch);
+        Ok(())
+    }
+
+    /// Migrate only the value we actually read. Never recreate a key deleted
+    /// during logout or overwrite credentials from a concurrent login.
+    pub fn migrate_source_data(
+        &self,
+        source: &str,
+        key: &str,
+        original: &Value,
+        protected: &Value,
+    ) -> CoreResult<()> {
+        self.connection().and_then(|db| {
+            db.execute(
+                "UPDATE source_kv SET value_json=? WHERE source_key=? AND data_key=? AND value_json=?",
+                params![serde_json::to_string(protected)?, source, key, serde_json::to_string(original)?],
+            )?;
+            Ok(())
+        }).map_err(|error| CoreError::Storage(error.to_string()))
+    }
+
+    pub fn clear_source_auth(&self, source: &str) -> StorageResult<()> {
+        // Keep non-authentication state, including offline favorites and preferences.
+        const AUTH: &str = "source_key=? AND lower(replace(data_key, '_', '')) IN
+            ('account','token','refreshtoken','accesstoken','session','sessionid','cookies','cookie')";
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        tx.execute(&format!("DELETE FROM source_kv WHERE {AUTH}"), [source])?;
+        let remaining: bool = tx.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM source_kv WHERE {AUTH})"),
+            [source],
+            |row| row.get(0),
+        )?;
+        if remaining {
+            return Err(StorageError::SourceAuthNotCleared);
+        }
+        let epoch = bump_generation(&tx, source)?;
+        tx.commit()?;
+        self.publish_epoch(source, epoch);
+        Ok(())
     }
 
     pub fn reorder_installed_sources(&self, order: &[SourceId]) -> StorageResult<()> {
@@ -356,7 +463,14 @@ impl SourceStateStore for LibraryDb {
     }
     fn save_setting(&self, source: &str, key: &str, value: &Value) -> CoreResult<()> {
         self.connection()
-            .and_then(|db| write_setting(&db, source, key, value))
+            .and_then(|mut db| {
+                let tx = db.transaction()?;
+                write_setting(&tx, source, key, value)?;
+                let epoch = bump_generation(&tx, source)?;
+                tx.commit()?;
+                self.publish_epoch(source, epoch);
+                Ok(())
+            })
             .map_err(|err| CoreError::Storage(err.to_string()))
     }
 }
@@ -364,6 +478,68 @@ impl SourceStateStore for LibraryDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_epochs_follow_committed_changes_across_clones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db = LibraryDb::open(dir.path().join("db"), dir.path().join("images"))?;
+        let epochs = db.source_epochs();
+        let id = SourceId("demo".into());
+        assert_eq!(epochs.pin().get(&id).copied(), None);
+        assert_eq!(db.cache_generation("demo")?, 0);
+        assert_eq!(epochs.pin().get(&id).copied(), Some(0));
+        db.clone().save_setting("demo", "mode", &true.into())?;
+        assert_eq!(epochs.pin().get(&id).copied(), Some(1));
+        db.bump_cache_generation("demo")?;
+        assert_eq!(epochs.pin().get(&id).copied(), Some(2));
+        db.clear_source_auth("demo")?;
+        assert_eq!(epochs.pin().get(&id).copied(), Some(3));
+        db.remove_installed_source("demo")?;
+        assert_eq!(epochs.pin().get(&id).copied(), Some(4));
+        drop(db);
+        let reopened = LibraryDb::open(dir.path().join("db"), dir.path().join("images"))?;
+        assert_eq!(reopened.source_epochs().pin().get(&id).copied(), Some(4));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_migration_cannot_restore_a_cleared_token() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db = LibraryDb::open(dir.path().join("db"), dir.path().join("images"))?;
+        db.save_data("demo", "token", &true.into())?;
+        db.clear_source_auth("demo")?;
+        db.migrate_source_data("demo", "token", &true.into(), &false.into())?;
+        assert_eq!(db.load_data("demo", "token")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn local_cleanup_failure_is_reported_and_uninstall_rolls_back_atomically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db = LibraryDb::open(dir.path().join("db"), dir.path().join("images"))?;
+        db.connection()?.execute_batch(
+            "INSERT INTO installed_sources(source_key,name,version,script_file,added_at_unix)
+                VALUES ('demo','Demo','1','demo.js',1);
+             CREATE TEMP TRIGGER ignore_delete BEFORE DELETE ON source_kv
+                BEGIN SELECT RAISE(IGNORE); END;",
+        )?;
+        db.save_data("demo", "refreshToken", &true.into())?;
+        assert!(matches!(
+            db.clear_source_auth("demo"),
+            Err(StorageError::SourceAuthNotCleared)
+        ));
+        db.connection()?.execute_batch(
+            "DROP TRIGGER ignore_delete;
+             CREATE TEMP TRIGGER reject_delete BEFORE DELETE ON source_kv
+                BEGIN SELECT RAISE(ABORT, 'locked'); END;",
+        )?;
+        assert!(db.remove_installed_source("demo").is_err());
+        assert_eq!(db.list_installed_sources()?.len(), 1);
+        assert_eq!(db.load_data("demo", "refreshToken")?, Some(true.into()));
+        Ok(())
+    }
 
     #[test]
     fn install_rolls_back_record_and_data_if_a_setting_fails()
@@ -381,6 +557,7 @@ mod tests {
             sort_order: 0,
         };
         db.upsert_installed_source(&old)?;
+        let epoch = db.cache_generation("demo")?;
         db.save_data("demo", "account", &Value::from("original"))?;
         db.connection()?.execute_batch(
             "CREATE TEMP TRIGGER reject_setting BEFORE INSERT ON source_settings
@@ -393,7 +570,11 @@ mod tests {
         };
         let data = HashMap::from([("account".into(), None)]);
         let settings = HashMap::from([("base".into(), Value::from("new"))]);
-        assert!(db.commit_source_install(&new, &data, &settings).is_err());
+        assert!(
+            db.commit_source_install(&new, None, &data, &settings)
+                .is_err()
+        );
+        assert_eq!(db.source_epochs().pin().get(&old.id).copied(), Some(epoch));
         assert_eq!(db.list_installed_sources()?, [old]);
         assert_eq!(
             db.load_data("demo", "account")?,

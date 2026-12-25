@@ -41,6 +41,14 @@ function __setting([key, spec]) {
 
 function __metadata(s) {
     ComicSource.sources[s.key] = s;
+    const cookieFields = Array.isArray(s.account?.loginWithCookies?.fields)
+        ? s.account.loginWithCookies.fields.map(String)
+        : [];
+    const hasPasswordLogin = typeof s.account?.login === "function";
+    const hasCookieLogin =
+        !hasPasswordLogin &&
+        cookieFields.length > 0 &&
+        typeof s.account?.loginWithCookies?.validate === "function";
     return {
         descriptor: {
             id: s.key,
@@ -53,6 +61,16 @@ function __metadata(s) {
                 categories: !!s.category,
                 search: !!s.search,
                 downloadable: !!s.comic?.loadEp,
+                account_login: hasPasswordLogin,
+                account_cookies: hasCookieLogin,
+                account_webview: !!s.account?.loginWithWebview,
+                favorites:
+                    typeof s.favorites?.loadComics === "function" ||
+                    typeof s.favorites?.loadNext === "function",
+                favorites_multi_folder: !!s.favorites?.multiFolder,
+                favorites_can_add_folder: typeof s.favorites?.addFolder === "function",
+                favorites_can_delete_folder: typeof s.favorites?.deleteFolder === "function",
+                favorites_modifiable: typeof s.favorites?.addOrDelFavorite === "function",
             },
         },
         settings: __entries(s.settings).map(__setting),
@@ -61,6 +79,16 @@ function __metadata(s) {
             label: g.label ?? "",
             options: __choices(g.options),
         })),
+        account: {
+            has_password_login: hasPasswordLogin,
+            cookie_fields: hasCookieLogin ? cookieFields : [],
+            has_webview_login: !!s.account?.loginWithWebview,
+            has_logout: typeof s.account?.logout === "function",
+            register_url:
+                typeof s.account?.registerWebsite === "string"
+                    ? s.account.registerWebsite
+                    : null,
+        },
     };
 }
 
@@ -68,6 +96,20 @@ async function __initialize(s, strict) {
     const key = s.key;
     try {
         await s.init?.();
+        if (
+            typeof s.account?.login !== "function" &&
+            typeof s.account?.loginWithCookies?.validate === "function"
+        ) {
+            const saved = s.loadData("account");
+            if (Array.isArray(saved) && saved.length > 0) {
+                const ok = await s.account.loginWithCookies.validate(saved.map(String));
+                if (!ok) {
+                    s.deleteData("account");
+                    s.deleteData("token");
+                    __clear_all_cookies();
+                }
+            }
+        }
     } catch (e) {
         if (strict || e instanceof SourceStateError) throw e;
         console.warn("init", e);
@@ -75,25 +117,51 @@ async function __initialize(s, strict) {
     if (s.key !== key) throw new Error("source key changed during init");
 }
 
+function __clear_all_cookies() {
+    sendMessage({ method: "cookie", function: "clear_all" });
+}
+
 function __remote(url) {
     return { kind: "remote_url", source_id: __koma_source.key, url };
+}
+function __authors(c) {
+    const authorTags = Array.isArray(c.tags)
+        ? []
+        : __entries(c.tags)
+              .filter(([k]) => /^(作者|authors?|artists?)$/i.test(k))
+              .flatMap(([, v]) => v);
+    const raw = c.authors ?? c.author ?? authorTags;
+    return [raw].flat().filter(Boolean).map(String);
 }
 function __summary(c, id = c.id) {
     if (id == null || c.title == null) throw new Error("missing comic id or title");
     const tags = Array.isArray(c.tags) ? c.tags : __entries(c.tags).flatMap(([, values]) => values);
+    let subtitle = c.subtitle ?? c.subTitle ?? null;
+    if (subtitle != null) {
+        subtitle = String(subtitle).trim() || null;
+    }
+    if (!subtitle) {
+        const authors = __authors(c);
+        if (authors.length) subtitle = authors.join(" · ");
+    }
     return {
         id: { source_id: __koma_source.key, raw_id: String(id) },
         title: String(c.title),
-        subtitle: c.subtitle ?? c.subTitle ?? null,
+        subtitle,
         cover: c.cover ? __remote(c.cover) : null,
         tags: tags.filter((t) => t != null).map(String),
     };
 }
 function __paged(result, page) {
+    const rawMax = result.maxPage;
+    const max_page =
+        rawMax == null || !Number.isFinite(Number(rawMax))
+            ? null
+            : Math.max(1, Math.floor(Number(rawMax)));
     return {
         items: (result.comics ?? result).map((c) => __summary(c)),
         page,
-        max_page: result.maxPage ?? null,
+        max_page,
         next_cursor: result.next == null ? null : String(result.next),
     };
 }
@@ -186,7 +254,7 @@ async function __categories(s) {
 }
 
 async function __detail(s, id, implicitSingle) {
-    const info = await s.comic.loadInfo(id);
+    const info = await __with_relogin(s, () => s.comic.loadInfo(id));
     const chapters = [];
     function add(chapterId, title, group) {
         chapters.push({
@@ -204,16 +272,88 @@ async function __detail(s, id, implicitSingle) {
             for (const [chapter, title] of __entries(value)) add(chapter, title, String(key));
         } else add(key, value, null);
     }
-    const authorTags = __entries(info.tags)
-        .filter(([k]) => /^(作者|authors?|artists?)$/i.test(k))
-        .flatMap(([, v]) => v);
-    const authors = info.authors ?? info.author ?? authorTags;
+    const authors = __authors(info);
+    const summary = __summary(info, id);
     return {
-        summary: __summary(info, id),
+        summary,
         description: info.description ?? null,
-        authors: [authors].flat().filter(Boolean).map(String),
+        authors,
         chapters,
     };
+}
+
+let __auth_gen = 0;
+let __logout_in_progress = 0;
+let __relogin_promise = null;
+
+function __is_login_expired(err) {
+    const msg = String(err?.message ?? err ?? "").toLowerCase();
+    return msg.includes("login expired") || msg.includes("token is expired");
+}
+
+async function __relogin(s, gen) {
+    if (__logout_in_progress || gen !== __auth_gen) return false;
+    if (__relogin_promise) return __relogin_promise;
+    if (typeof s.account?.login !== "function") return false;
+    const saved = s.loadData("account");
+    if (!Array.isArray(saved) || saved.length < 2) return false;
+    // Defer invocation so even synchronous failures settle the published promise.
+    const p = Promise.resolve().then(async () => {
+        if (__logout_in_progress || gen !== __auth_gen) return false;
+        await s.account.login(String(saved[0]), String(saved[1]));
+        return !__logout_in_progress && gen === __auth_gen;
+    });
+    __relogin_promise = p;
+    const clear = () => {
+        if (__relogin_promise === p) __relogin_promise = null;
+    };
+    p.then(clear, clear);
+    return p;
+}
+
+async function __with_relogin(s, fn) {
+    const gen = __auth_gen;
+    try {
+        return await fn();
+    } catch (e) {
+        if (
+            __is_login_expired(e) &&
+            (await __relogin(s, gen)) &&
+            !__logout_in_progress && gen === __auth_gen
+        ) {
+            return await fn();
+        }
+        throw e;
+    }
+}
+
+async function __favorite_folders(s, comicId) {
+    if (!s.favorites?.multiFolder || typeof s.favorites?.loadFolders !== "function") {
+        return { folders: [], favorited: [] };
+    }
+    return __with_relogin(s, async () => {
+        const res = await s.favorites.loadFolders(comicId ?? null);
+        const folders = __entries(res?.folders).map(([id, name]) => ({
+            id: String(id),
+            name: String(name),
+        }));
+        const favorited = Array.isArray(res?.favorited) ? res.favorited.map(String) : [];
+        return { folders, favorited };
+    });
+}
+
+async function __favorite_comics(s, folderId, page, cursor) {
+    const fav = s.favorites;
+    if (!fav) throw new Error("source does not support favorites");
+    return __with_relogin(s, async () => {
+        if (typeof fav.loadComics === "function") {
+            return __paged(await fav.loadComics(page, folderId ?? null), page);
+        }
+        if (typeof fav.loadNext === "function") {
+            return __paged(await fav.loadNext(cursor ?? null, folderId ?? null), page);
+        }
+        throw new Error("missing favorites loader");
+    });
 }
 
 async function __image(s, url, comic, ep) {
@@ -260,7 +400,7 @@ async function __koma_call(op, args) {
         case "detail":
             return __detail(s, ...args);
         case "pages": {
-            const result = await s.comic.loadEp(...args);
+            const result = await __with_relogin(s, () => s.comic.loadEp(...args));
             return (result.images ?? result).map((url, index) => ({
                 index,
                 location: __remote(url),
@@ -273,6 +413,88 @@ async function __koma_call(op, args) {
         case "callback":
             await s.settings[args[0]].callback();
             return null;
+        case "login": {
+            if (typeof s.account?.login !== "function") {
+                throw new Error("source does not support password login");
+            }
+            const gen = ++__auth_gen;
+            await s.account.login(String(args[0]), String(args[1]));
+            if (gen !== __auth_gen) {
+                s.deleteData("account");
+                s.deleteData("token");
+                __clear_all_cookies();
+                throw new Error("login canceled by logout");
+            }
+            s.saveData("account", [String(args[0]), String(args[1])]);
+            return true;
+        }
+        case "login_cookies": {
+            const cfg = s.account?.loginWithCookies;
+            if (typeof cfg?.validate !== "function") {
+                throw new Error("source does not support cookie login");
+            }
+            const gen = ++__auth_gen;
+            const values = Array.isArray(args[0]) ? args[0].map(String) : [];
+            const ok = await cfg.validate(values);
+            if (!ok) {
+                __clear_all_cookies();
+                throw new Error("cookie validation failed");
+            }
+            if (gen !== __auth_gen) {
+                s.deleteData("account");
+                s.deleteData("token");
+                __clear_all_cookies();
+                throw new Error("login canceled by logout");
+            }
+            s.saveData("account", values);
+            return true;
+        }
+        case "logout": {
+            __logout_in_progress++;
+            __auth_gen++;
+            try {
+                if (__relogin_promise) {
+                    try {
+                        await __relogin_promise;
+                    } catch (_) {}
+                }
+                await s.account?.logout?.();
+            } finally {
+                __auth_gen++;
+                __logout_in_progress--;
+                s.deleteData("account");
+                s.deleteData("token");
+                __clear_all_cookies();
+            }
+            return null;
+        }
+        case "is_logged":
+            return !!s.isLogged;
+        case "favorite_folders":
+            return __favorite_folders(s, args[0]);
+        case "favorite_comics":
+            return __favorite_comics(s, args[0], args[1], args[2]);
+        case "add_favorite_folder":
+        case "delete_favorite_folder": {
+            const method = op === "add_favorite_folder" ? "addFolder" : "deleteFolder";
+            if (typeof s.favorites?.[method] !== "function") {
+                throw new Error("source does not support " + method);
+            }
+            return __with_relogin(s, async () => {
+                await s.favorites[method](args[0]);
+                return null;
+            });
+        }
+        case "add_or_del_favorite": {
+            if (typeof s.favorites?.addOrDelFavorite !== "function") {
+                throw new Error("source does not support remote favorites modification");
+            }
+            const [comicId, folderId, isAdding] = args;
+            return __with_relogin(s, async () => {
+                await s.favorites.addOrDelFavorite(comicId, folderId ?? null, !!isAdding, null);
+                return null;
+            });
+        }
         default:
             throw new Error("unknown source operation");
     }

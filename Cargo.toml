@@ -13,6 +13,7 @@ default-members = ["crates/koma-app"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/nylxiperia/koma"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -24,11 +25,20 @@ blake3 = "1.8"
 zip = { version = "9.10", default-features = false, features = ["deflate", "bzip2", "zstd"] }
 sevenz-rust2 = { version = "0.30", default-features = false, features = ["util", "bzip2", "deflate", "zstd", "ppmd", "aes256"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "rayon"] }
+webp = "0.3.1"
+avif-decode = { version = "3.0.0", default-features = false }
+jxl = "0.8.0"
 fast_image_resize = { version = "6.2", features = ["only_u8x4"] }
 moka = { version = "0.12", default-features = false, features = ["sync"] }
+papaya = "0.2"
 rusqlite = { version = "0.44", features = ["bundled"] }
-boa_engine = { version = "0.22", default-features = false }
+rquickjs = { version = "0.15", features = ["bindgen", "futures", "array-buffer", "classes", "macro"] }
+oxc_allocator = "0.164"
+oxc_ast = "0.164"
+oxc_parser = "0.164"
+oxc_span = "0.164"
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
+tokio-util = { version = "0.7", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "charset", "http2", "system-proxy", "cookies", "gzip", "brotli", "deflate"] }
 scraper = "0.29"
 url = "2.5"
@@ -75,6 +85,13 @@ cast_possible_truncation = "allow"
 cast_sign_loss = "allow"
 
 # Keep debug builds snappy for our own crates while running GPUI & heavy deps at full speed.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
 [profile.dev.package.gpui]
 opt-level = 3
 
@@ -102,6 +119,24 @@ opt-level = 3
 [profile.dev.package.zune-jpeg]
 opt-level = 3
 
+[profile.dev.package.webp]
+opt-level = 3
+
+[profile.dev.package.libwebp-sys]
+opt-level = 3
+
+[profile.dev.package.avif-decode]
+opt-level = 3
+
+[profile.dev.package.rav1d]
+opt-level = 3
+
+[profile.dev.package.yuv]
+opt-level = 3
+
+[profile.dev.package.jxl]
+opt-level = 3
+
 [profile.dev.package.fast_image_resize]
 opt-level = 3
 
@@ -117,11 +152,11 @@ opt-level = 3
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
 
-[profile.dev.package.boa_engine]
+[profile.dev.package.rquickjs]
 opt-level = 3
 
-[profile.dev.package.boa_parser]
+[profile.dev.package.rquickjs-core]
 opt-level = 3
 
-[profile.dev.package.boa_gc]
+[profile.dev.package.rquickjs-sys]
 opt-level = 3

@@ -1,4 +1,7 @@
 //! Synchronous entry points for background jobs. No registry lock spans a JS call.
+#[cfg(windows)]
+mod cred;
+
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
@@ -12,11 +15,12 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use koma_core::{
-    ChapterId, ComicDetail, ComicId, CoreResult, ExplorePageSpec, InstalledSourceRecord, PageRef,
-    SearchOptionGroup, SourceCatalogEntry, SourceDescriptor, SourceId, SourceSettingSpec,
+    ChapterId, ComicDetail, ComicId, ComicSummary, CoreResult, ExplorePageSpec,
+    FavoriteFoldersResult, InstalledSourceRecord, PageRef, SearchOptionGroup, SourceAccountSpec,
+    SourceCatalogEntry, SourceDescriptor, SourceId, SourcePageResult, SourceSettingSpec,
     SourceStateStore,
 };
-use koma_source_js::{HttpClient, VeneraSource, fetch_source_script, fetch_venera_catalog};
+use koma_source_js::{HttpClient, VENERA_OFFICIAL_INDEX_URL, VeneraSource, fetch_source_script};
 use koma_storage::LibraryDb;
 use serde_json::Value;
 use tokio::runtime::Runtime;
@@ -27,7 +31,20 @@ pub struct SourceManager {
     http: Arc<HttpClient>,
     db: Arc<LibraryDb>,
     sources_dir: PathBuf,
-    registry: Arc<Mutex<HashMap<SourceId, VeneraSource>>>,
+    source_epochs: Arc<papaya::HashMap<SourceId, i64>>,
+    registry: Arc<Mutex<HashMap<SourceId, LoadedSource>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LoadedSource {
+    pub source: VeneraSource,
+    pub epoch: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountStatus {
+    pub logged_in: bool,
+    pub username: Option<String>,
 }
 
 pub struct SourceInfo {
@@ -35,6 +52,8 @@ pub struct SourceInfo {
     pub settings: Vec<SourceSettingSpec>,
     pub pages: Vec<ExplorePageSpec>,
     pub search: Vec<SearchOptionGroup>,
+    pub account: SourceAccountSpec,
+    pub account_status: AccountStatus,
 }
 
 pub enum Change {
@@ -42,6 +61,7 @@ pub enum Change {
     Replace {
         source_id: SourceId,
         script: String,
+        catalog: Option<Box<SourceCatalogEntry>>,
     },
     Install {
         entry: SourceCatalogEntry,
@@ -58,8 +78,9 @@ pub enum ImportOutcome {
         incoming_version: String,
         source_id: SourceId,
         script: String,
+        catalog: Option<Box<SourceCatalogEntry>>,
     },
-    Loaded(InstalledSourceRecord, SourceInfo),
+    Loaded(InstalledSourceRecord, Box<SourceInfo>),
     Disabled(InstalledSourceRecord),
     Removed(SourceId),
 }
@@ -67,61 +88,58 @@ pub enum ImportOutcome {
 #[derive(Clone, Copy)]
 enum Origin<'a> {
     Local,
-    Confirmed(&'a SourceId),
+    Confirmed(&'a SourceId, Option<&'a SourceCatalogEntry>),
     Catalog(&'a SourceCatalogEntry),
 }
 
-const COPY_MANGA: &str = "copy_manga";
-const DEVICE_KEYS: [&str; 3] = ["_deviceinfo", "_device", "_pseudoid"];
-
-fn clear_device_data(id: &SourceId, store: &dyn SourceStateStore) -> CoreResult<()> {
-    if id.0 == COPY_MANGA {
-        for key in DEVICE_KEYS {
-            store.delete_data(COPY_MANGA, key)?;
-        }
-    }
-    Ok(())
-}
-
-fn visible_settings(source: &VeneraSource) -> Vec<SourceSettingSpec> {
-    let mut settings = source.settings_schema();
-    if source.descriptor().id.0 == COPY_MANGA {
-        settings.retain(|s| {
-            !matches!(
-                s.key.as_str(),
-                "clear_device_info" | "auto_clear_device_info"
-            )
-        });
-    }
-    settings
-}
-
-struct SourceStore(Arc<dyn SourceStateStore>);
+struct SourceStore(Arc<LibraryDb>);
 
 impl SourceStateStore for SourceStore {
     fn load_data(&self, source: &str, key: &str) -> CoreResult<Option<Value>> {
-        // Concurrent header builders must never see another request's device.
-        if source == COPY_MANGA && DEVICE_KEYS.contains(&key) {
-            return Ok(None);
+        let value = self.0.load_data(source, key)?;
+        #[cfg(windows)]
+        if let Some(raw) = &value {
+            if cred::wrapped(raw) {
+                return match cred::unprotect(raw) {
+                    Ok(plain) => Ok(Some(plain)),
+                    Err(error) => {
+                        eprintln!(
+                            "Cannot decrypt stored data for {source}, treating as missing: {error}"
+                        );
+                        Ok(None)
+                    }
+                };
+            }
+            let migrated = cred::protect(raw)
+                .and_then(|protected| self.0.migrate_source_data(source, key, raw, &protected));
+            if let Err(error) = migrated {
+                eprintln!("Migrating stored data for {source}: {error}");
+            }
         }
-        self.0.load_data(source, key)
+        Ok(value)
     }
 
     fn save_data(&self, source: &str, key: &str, value: &Value) -> CoreResult<()> {
-        if source == COPY_MANGA && DEVICE_KEYS.contains(&key) {
-            return Ok(());
-        }
+        #[cfg(windows)]
+        let protected = cred::protect(value)?;
+        #[cfg(windows)]
+        let value = &protected;
         self.0.save_data(source, key, value)
     }
 
     fn delete_data(&self, source: &str, key: &str) -> CoreResult<()> {
+        // Cookie validation can log out during initialization, before a
+        // runtime is published. Retire authenticated images before the delete
+        // so even an interrupted startup cannot reuse that namespace.
+        if key == "account" {
+            self.0
+                .bump_cache_generation(source)
+                .map_err(|e| koma_core::CoreError::Storage(e.to_string()))?;
+        }
         self.0.delete_data(source, key)
     }
 
     fn load_setting(&self, source: &str, key: &str) -> CoreResult<Option<Value>> {
-        if source == COPY_MANGA && key == "auto_clear_device_info" {
-            return Ok(Some(Value::Bool(true)));
-        }
         self.0.load_setting(source, key)
     }
 
@@ -132,7 +150,7 @@ impl SourceStateStore for SourceStore {
 
 #[derive(Default)]
 struct Staged {
-    // A tombstone hides the live value until the transaction commits.
+    // A tombstone records an explicit deletion for commit.
     data: HashMap<String, Option<Value>>,
     settings: HashMap<String, Value>,
 }
@@ -140,56 +158,79 @@ struct Staged {
 // The JS bridge binds each worker to one trusted source key. Keep its store
 // alive across publication so init runs once, including any timers it started.
 struct SwitchableSourceStore {
-    live: Arc<LibraryDb>,
-    staged: RwLock<Option<Staged>>,
+    phase: RwLock<StorePhase>,
+}
+
+enum StorePhase {
+    Isolated(Staged),
+    Live(SourceStore),
 }
 
 impl SwitchableSourceStore {
-    fn new(live: Arc<LibraryDb>) -> Self {
+    fn new() -> Self {
         Self {
-            live,
-            staged: RwLock::new(Some(Staged::default())),
+            phase: RwLock::new(StorePhase::Isolated(Staged::default())),
         }
     }
 
-    fn commit_to_live(&self, record: &InstalledSourceRecord) -> Result<()> {
+    fn commit_to_live(
+        &self,
+        store: SourceStore,
+        record: &InstalledSourceRecord,
+        catalog: Option<&str>,
+    ) -> Result<()> {
         let mut phase = self
-            .staged
+            .phase
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let staged = phase.as_ref().context("漫画源已提交。")?;
-        self.live
-            .commit_source_install(record, &staged.data, &staged.settings)?;
-        *phase = None;
+        let StorePhase::Isolated(staged) = &*phase else {
+            anyhow::bail!("漫画源已提交。");
+        };
+        #[cfg(windows)]
+        let data = staged
+            .data
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), v.as_ref().map(cred::protect).transpose()?)))
+            .collect::<CoreResult<HashMap<_, _>>>()?;
+        #[cfg(not(windows))]
+        let data = &staged.data;
+        #[cfg(windows)]
+        let data = &data;
+        store
+            .0
+            .commit_source_install(record, catalog, data, &staged.settings)?;
+        *phase = StorePhase::Live(store);
         Ok(())
     }
 
     fn write_data(&self, source: &str, key: &str, value: Option<&Value>) -> CoreResult<()> {
-        let mut phase = self
-            .staged
+        match &mut *self
+            .phase
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(staged) = phase.as_mut() {
-            staged.data.insert(key.to_owned(), value.cloned());
-            Ok(())
-        } else if let Some(value) = value {
-            self.live.save_data(source, key, value)
-        } else {
-            self.live.delete_data(source, key)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            StorePhase::Isolated(staged) => {
+                staged.data.insert(key.to_owned(), value.cloned());
+                Ok(())
+            }
+            StorePhase::Live(store) => match value {
+                Some(value) => store.save_data(source, key, value),
+                None => store.delete_data(source, key),
+            },
         }
     }
 }
 
 impl SourceStateStore for SwitchableSourceStore {
     fn load_data(&self, source: &str, key: &str) -> CoreResult<Option<Value>> {
-        let phase = self
-            .staged
+        match &*self
+            .phase
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(value) = phase.as_ref().and_then(|s| s.data.get(key)) {
-            return Ok(value.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            StorePhase::Isolated(staged) => Ok(staged.data.get(key).cloned().flatten()),
+            StorePhase::Live(store) => store.load_data(source, key),
         }
-        self.live.load_data(source, key)
     }
 
     fn save_data(&self, source: &str, key: &str, value: &Value) -> CoreResult<()> {
@@ -201,26 +242,27 @@ impl SourceStateStore for SwitchableSourceStore {
     }
 
     fn load_setting(&self, source: &str, key: &str) -> CoreResult<Option<Value>> {
-        let phase = self
-            .staged
+        match &*self
+            .phase
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(value) = phase.as_ref().and_then(|s| s.settings.get(key)) {
-            return Ok(Some(value.clone()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            StorePhase::Isolated(staged) => Ok(staged.settings.get(key).cloned()),
+            StorePhase::Live(store) => store.load_setting(source, key),
         }
-        self.live.load_setting(source, key)
     }
 
     fn save_setting(&self, source: &str, key: &str, value: &Value) -> CoreResult<()> {
-        let mut phase = self
-            .staged
+        match &mut *self
+            .phase
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(staged) = phase.as_mut() {
-            staged.settings.insert(key.to_owned(), value.clone());
-            Ok(())
-        } else {
-            self.live.save_setting(source, key, value)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            StorePhase::Isolated(staged) => {
+                staged.settings.insert(key.to_owned(), value.clone());
+                Ok(())
+            }
+            StorePhase::Live(store) => store.save_setting(source, key, value),
         }
     }
 }
@@ -325,6 +367,7 @@ impl SourceManager {
         Ok(Self {
             runtime: Arc::new(Runtime::new()?),
             http: Arc::new(HttpClient::new()?),
+            source_epochs: db.source_epochs(),
             db: Arc::new(db),
             sources_dir: sources_dir.canonicalize()?,
             registry: Arc::default(),
@@ -400,6 +443,10 @@ impl SourceManager {
     }
 
     pub fn source(&self, id: &SourceId) -> Result<VeneraSource> {
+        Ok(self.source_and_epoch(id)?.source)
+    }
+
+    pub(crate) fn source_and_epoch(&self, id: &SourceId) -> Result<LoadedSource> {
         self.registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -409,19 +456,57 @@ impl SourceManager {
     }
 
     fn publish(&self, source: VeneraSource) -> SourceInfo {
+        let descriptor = source.descriptor();
+        let account = source.account_spec();
+        let account_status =
+            self.account_status_from_db(&descriptor.id, account.has_password_login);
         let info = SourceInfo {
-            descriptor: source.descriptor(),
-            settings: visible_settings(&source),
+            descriptor,
+            settings: source.settings_schema(),
             pages: source.explore_pages(),
             search: source.search_options(),
+            account,
+            account_status,
         };
+        let epoch = self.cache_generation(&info.descriptor.id);
         let previous = self
             .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(info.descriptor.id.clone(), source);
+            .insert(info.descriptor.id.clone(), LoadedSource { source, epoch });
         drop(previous);
         info
+    }
+
+    fn account_status_from_db(&self, id: &SourceId, has_password_login: bool) -> AccountStatus {
+        let store = self.store();
+        let load = |key| {
+            store.load_data(&id.0, key).unwrap_or_else(|error| {
+                eprintln!("Reading source {key}: {error}");
+                None
+            })
+        };
+        let account = load("account");
+        let token = load("token");
+        let present = |v: &Option<Value>| {
+            v.as_ref()
+                .is_some_and(|v| !v.is_null() && v != "" && v != false)
+        };
+        let username = has_password_login
+            .then(|| {
+                account
+                    .as_ref()
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten();
+        AccountStatus {
+            logged_in: present(&account) || present(&token),
+            username,
+        }
     }
 
     fn unload(&self, id: &SourceId) {
@@ -434,11 +519,10 @@ impl SourceManager {
     }
 
     fn start(&self, id: &SourceId, script: String) -> Result<VeneraSource> {
-        clear_device_data(id, self.db.as_ref())?;
         Ok(self.runtime.block_on(VeneraSource::load_from_script(
             id.clone(),
             script,
-            Arc::new(SourceStore(self.db.clone())),
+            Arc::new(self.store()),
             self.http.clone(),
         ))?)
     }
@@ -452,8 +536,11 @@ impl SourceManager {
         Ok(self.publish(self.read(record)?))
     }
 
-    pub fn catalog(&self) -> Result<Vec<SourceCatalogEntry>> {
-        Ok(self.runtime.block_on(fetch_venera_catalog(&self.http))?)
+    pub fn catalog(&self, url: Option<&str>) -> Result<Vec<SourceCatalogEntry>> {
+        Ok(self.runtime.block_on(
+            self.http
+                .fetch_catalog(url.unwrap_or(VENERA_OFFICIAL_INDEX_URL)),
+        )?)
     }
 
     // The shell serializes mutations while allowing independent source restores.
@@ -478,9 +565,17 @@ impl SourceManager {
                     pending,
                 )
             }
-            Change::Replace { source_id, script } => {
-                self.install(script, Origin::Confirmed(&source_id), true, now, pending)
-            }
+            Change::Replace {
+                source_id,
+                script,
+                catalog,
+            } => self.install(
+                script,
+                Origin::Confirmed(&source_id, catalog.as_deref()),
+                true,
+                now,
+                pending,
+            ),
             Change::Install { entry, overwrite } => {
                 let script = self
                     .runtime
@@ -496,7 +591,10 @@ impl SourceManager {
                             .set_installed_source_enabled(&record.id.0, record.enabled)?,
                         "漫画源已移除。"
                     );
-                    Ok(ImportOutcome::Loaded(record, self.publish(source)))
+                    Ok(ImportOutcome::Loaded(
+                        record,
+                        Box::new(self.publish(source)),
+                    ))
                 } else {
                     ensure!(
                         self.db
@@ -539,38 +637,46 @@ impl SourceManager {
         let script_file = script_filename(&meta.id.0)?;
         let records = self.installed()?;
         let previous = records.iter().find(|r| r.id == meta.id);
-        let source_url = match origin {
-            Origin::Local => {
-                if let Some(existing) = previous {
-                    return Ok(ImportOutcome::NeedsReplaceConfirmation {
-                        existing_name: existing.name.clone(),
-                        incoming_name: meta.name,
-                        incoming_version: meta.version,
-                        source_id: meta.id,
-                        script,
-                    });
-                }
-                None
-            }
-            Origin::Confirmed(id) => {
+        let catalog = match origin {
+            Origin::Local => None,
+            Origin::Confirmed(id, catalog) => {
                 ensure!(
                     id == &meta.id && previous.is_some(),
                     "待替换的漫画源已更改。"
                 );
-                None
+                catalog
             }
-            Origin::Catalog(entry) => {
-                ensure!(entry.key == meta.id.0, "脚本标识与仓库记录不符。");
-                ensure!(entry.version == meta.version, "脚本版本与仓库记录不符。");
-                if let Some(installed) = previous {
-                    ensure!(
-                        newer_version(&meta.version, &installed.version),
-                        "脚本版本未更新。"
-                    );
-                }
-                Some(entry.download_url.clone())
-            }
+            Origin::Catalog(entry) => Some(entry),
         };
+        if let Some(entry) = catalog {
+            ensure!(entry.key == meta.id.0, "脚本标识与仓库记录不符。");
+            ensure!(
+                koma_core::AppConfig::catalog_url(&entry.catalog_url).is_some(),
+                "仓库地址无效。"
+            );
+            ensure!(!meta.version.trim().is_empty(), "脚本缺少版本号。");
+            if let Some(installed) = previous {
+                ensure!(
+                    newer_version(&meta.version, &installed.version),
+                    "脚本版本未更新。"
+                );
+            }
+        }
+        if let Some(existing) = previous
+            && !matches!(origin, Origin::Confirmed(..))
+            && (catalog.is_none()
+                || self.db.source_catalog(&meta.id.0)?.as_deref()
+                    != catalog.map(|entry| entry.catalog_url.as_str()))
+        {
+            return Ok(ImportOutcome::NeedsReplaceConfirmation {
+                existing_name: existing.name.clone(),
+                incoming_name: meta.name,
+                incoming_version: meta.version,
+                source_id: meta.id,
+                script,
+                catalog: catalog.cloned().map(Box::new),
+            });
+        }
         ensure!(
             overwrite == previous.is_some(),
             "已安装的漫画源已更改，请重试。"
@@ -584,7 +690,7 @@ impl SourceManager {
             id: meta.id,
             name: meta.name,
             version: meta.version,
-            source_url,
+            source_url: catalog.map(|entry| entry.download_url.clone()),
             enabled: previous.is_none_or(|r| r.enabled),
             added_at_unix: previous.map_or(now, |r| r.added_at_unix),
             sort_order: match previous {
@@ -597,13 +703,11 @@ impl SourceManager {
             },
         };
         let previous_path = previous.map(|r| self.managed_path(r)).transpose()?;
-        let store = Arc::new(SwitchableSourceStore::new(self.db.clone()));
-        // Stage deletions too, so a rejected candidate cannot alter the installed source.
-        clear_device_data(&record.id, store.as_ref())?;
+        let store = Arc::new(SwitchableSourceStore::new());
         let candidate = self.runtime.block_on(VeneraSource::load_candidate(
             record.id.clone(),
             script.clone(),
-            Arc::new(SourceStore(store.clone())),
+            store.clone(),
             self.http.clone(),
         ))?;
         ensure!(
@@ -612,7 +716,11 @@ impl SourceManager {
         );
 
         let path = self.write_candidate(&mut record, &records, script.as_bytes())?;
-        if let Err(error) = store.commit_to_live(&record) {
+        if let Err(error) = store.commit_to_live(
+            self.store(),
+            &record,
+            catalog.map(|entry| entry.catalog_url.as_str()),
+        ) {
             remove_script(&path);
             return Err(error);
         }
@@ -620,15 +728,45 @@ impl SourceManager {
             remove_script(&path);
         }
         if record.enabled {
-            Ok(ImportOutcome::Loaded(record, self.publish(candidate)))
+            Ok(ImportOutcome::Loaded(
+                record,
+                Box::new(self.publish(candidate)),
+            ))
         } else {
             self.unload(&record.id);
             Ok(ImportOutcome::Disabled(record))
         }
     }
 
+    fn store(&self) -> SourceStore {
+        SourceStore(self.db.clone())
+    }
+
+    pub fn cache_generation(&self, id: &SourceId) -> i64 {
+        self.source_epochs
+            .pin()
+            .get(id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    // Source mutations are serialized by the shell. Publish an updated
+    // namespace only for the runtime that handled this mutation.
+    fn refresh_epoch(&self, id: &SourceId, previous: i64) {
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(loaded) = registry.get_mut(id)
+            && loaded.epoch == previous
+        {
+            loaded.epoch = self.cache_generation(id);
+        }
+    }
+
     pub fn settings(&self, id: &SourceId) -> Result<HashMap<String, Value>> {
-        visible_settings(&self.source(id)?)
+        self.source(id)?
+            .settings_schema()
             .into_iter()
             .map(|spec| {
                 let value = self
@@ -641,12 +779,108 @@ impl SourceManager {
     }
 
     pub fn set(&self, id: &SourceId, key: &str, value: Option<&Value>) -> Result<()> {
+        let loaded = self.source_and_epoch(id)?;
         if let Some(value) = value {
-            self.db.save_setting(&id.0, key, value)?;
+            self.store().save_setting(&id.0, key, value)?;
         } else {
             self.runtime
-                .block_on(self.source(id)?.run_setting_callback(key))?;
+                .block_on(loaded.source.run_setting_callback(key))?;
+            self.db.bump_cache_generation(&id.0)?;
         }
+        self.refresh_epoch(id, loaded.epoch);
+        Ok(())
+    }
+
+    pub fn login(&self, id: &SourceId, account: &str, password: &str) -> Result<AccountStatus> {
+        let LoadedSource { source, epoch } = self.source_and_epoch(id)?;
+        let spec = source.account_spec();
+        self.runtime.block_on(source.login(account, password))?;
+        self.db.bump_cache_generation(&id.0)?;
+        self.refresh_epoch(id, epoch);
+        Ok(self.account_status_from_db(id, spec.has_password_login))
+    }
+
+    pub fn login_with_cookies(&self, id: &SourceId, values: Vec<String>) -> Result<AccountStatus> {
+        let LoadedSource { source, epoch } = self.source_and_epoch(id)?;
+        let spec = source.account_spec();
+        self.runtime.block_on(source.login_with_cookies(values))?;
+        self.db.bump_cache_generation(&id.0)?;
+        self.refresh_epoch(id, epoch);
+        Ok(self.account_status_from_db(id, spec.has_password_login))
+    }
+
+    pub fn logout(&self, id: &SourceId) -> Result<(AccountStatus, Option<String>)> {
+        let loaded = self.source_and_epoch(id);
+        let epoch = loaded.as_ref().ok().map(|loaded| loaded.epoch);
+        let remote_err = match loaded {
+            Ok(LoadedSource { source, .. }) => {
+                let result = self.runtime.block_on(source.logout());
+                source.clear_cookies();
+                result.err().map(|error| error.to_string())
+            }
+            Err(error) => Some(error.to_string()),
+        };
+        self.db
+            .clear_source_auth(&id.0)
+            .context("无法清除本地登录态。")?;
+        if let Some(epoch) = epoch {
+            self.refresh_epoch(id, epoch);
+        }
+        Ok((AccountStatus::default(), remote_err))
+    }
+
+    pub fn add_favorite_folder(&self, id: &SourceId, name: &str) -> Result<()> {
+        Ok(self
+            .runtime
+            .block_on(self.source(id)?.add_favorite_folder(name))?)
+    }
+
+    pub fn delete_favorite_folder(&self, id: &SourceId, folder_id: &str) -> Result<()> {
+        Ok(self
+            .runtime
+            .block_on(self.source(id)?.delete_favorite_folder(folder_id))?)
+    }
+
+    pub fn favorite_folders(
+        &self,
+        id: &SourceId,
+        comic_id: Option<&str>,
+    ) -> Result<FavoriteFoldersResult> {
+        Ok(self
+            .runtime
+            .block_on(self.source(id)?.load_favorite_folders(comic_id))?)
+    }
+
+    pub fn favorite_comics(
+        &self,
+        id: &SourceId,
+        folder_id: Option<&str>,
+        page: u32,
+        cursor: Option<String>,
+    ) -> Result<SourcePageResult<ComicSummary>> {
+        let result = self.runtime.block_on(
+            self.source(id)?
+                .load_favorite_comics(folder_id, page, cursor),
+        )?;
+        ensure!(
+            result.items.iter().all(|c| Self::valid_summary(c, id)),
+            "收藏漫画来源无效。"
+        );
+        Ok(result)
+    }
+
+    pub fn add_or_del_favorite(
+        &self,
+        id: &SourceId,
+        comic_raw_id: &str,
+        folder_id: Option<&str>,
+        is_adding: bool,
+    ) -> Result<()> {
+        self.runtime.block_on(self.source(id)?.add_or_del_favorite(
+            comic_raw_id,
+            folder_id,
+            is_adding,
+        ))?;
         Ok(())
     }
 
@@ -728,7 +962,7 @@ mod tests {
             let mut request = String::new();
             BufReader::new(&mut socket).read_line(&mut request).await?;
             let body = match request.split_whitespace().nth(1) {
-                Some("/venera-app/venera-configs/main/index.json") => {
+                Some("/venera-app/venera-configs/main/index.json" | "/custom/index.json") => {
                     r#"[{"name":"Demo","key":"demo","version":"2","fileName":"demo.js"}]"#
                 }
                 Some("/venera-app/venera-configs/main/demo.js") => SCRIPT,
@@ -764,7 +998,9 @@ mod tests {
         let id = SourceId("demo".into());
         assert_eq!(manager.settings(&id)?["base"], "default");
         manager.set(&id, "base", Some(&Value::from("edited")))?;
-        let entry = manager.catalog()?.pop().context("catalog entry")?;
+        let custom = manager.catalog(Some("https://demo/custom/index.json"))?;
+        assert_eq!(custom[0].download_url, "https://demo/custom/demo.js");
+        let entry = manager.catalog(None)?.pop().context("catalog entry")?;
         let mut wrong = entry.clone();
         wrong.key = "other".into();
         assert!(
@@ -780,7 +1016,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(manager.installed()?[0].version, "1");
-        manager.change(
+        let prompt = manager.change(
             Change::Install {
                 entry,
                 overwrite: true,
@@ -788,6 +1024,12 @@ mod tests {
             2,
             &pending,
         )?;
+        assert_eq!(manager.installed()?[0].version, "1");
+        confirm_catalog(&manager, prompt)?;
+        assert_eq!(
+            manager.db.source_catalog("demo")?.as_deref(),
+            Some(VENERA_OFFICIAL_INDEX_URL)
+        );
         let record = manager.installed()?.pop().context("installed source")?;
         assert_eq!(record.version, "2");
         let installed_path = dir.join(&record.script_file);
@@ -803,7 +1045,7 @@ mod tests {
         let pages = manager
             .runtime
             .block_on(manager.load_chapter_pages(&comic, chapter))?;
-        let reader = MediaWindow::new(16, Some(manager.clone())).page_reader();
+        let reader = MediaWindow::new(16, Some(manager.clone()), None).page_reader();
         let url = &pages[0].location;
         assert_eq!(detail.summary.cover.as_ref(), Some(url));
         assert_eq!(
@@ -859,6 +1101,145 @@ mod tests {
     }
 
     #[test]
+    fn source_credentials_round_trip_through_store_and_account_status() -> Result<()> {
+        with_installed(|manager, record, _| {
+            let id = &record.id;
+            let store = manager.store();
+            for (key, value, secret) in [
+                (
+                    "account",
+                    serde_json::json!(["读者", "secret-password"]),
+                    "secret-password",
+                ),
+                ("token", Value::from("demo-token"), "demo-token"),
+            ] {
+                store.save_data(&id.0, key, &value)?;
+                let raw = manager
+                    .db
+                    .load_data(&id.0, key)?
+                    .context("stored credential")?;
+                if cfg!(windows) {
+                    let payload = raw["__koma_dpapi_v1"].as_str().context("DPAPI wrapper")?;
+                    assert_ne!(payload, "");
+                    assert!(!raw.to_string().contains(secret));
+                } else {
+                    assert_eq!(raw, value);
+                }
+                assert_eq!(store.load_data(&id.0, key)?, Some(value));
+                #[cfg(windows)]
+                assert!(
+                    manager
+                        .db
+                        .load_data(&id.0, key)?
+                        .is_some_and(|raw| cred::wrapped(&raw))
+                );
+                let status = manager.account_status_from_db(id, true);
+                assert!(status.logged_in);
+                assert_eq!(
+                    status.username.as_deref(),
+                    (key == "account").then_some("读者")
+                );
+                store.delete_data(&id.0, key)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn legacy_plaintext_credentials_remain_readable() -> Result<()> {
+        with_installed(|manager, record, _| {
+            let id = &record.id;
+            let store = manager.store();
+            for (key, value) in [
+                ("account", serde_json::json!(["legacy", "password"])),
+                ("token", Value::from("old-token")),
+            ] {
+                manager.db.save_data(&id.0, key, &value)?;
+                assert_eq!(store.load_data(&id.0, key)?, Some(value));
+                #[cfg(windows)]
+                assert!(
+                    manager
+                        .db
+                        .load_data(&id.0, key)?
+                        .is_some_and(|raw| cred::wrapped(&raw))
+                );
+                let status = manager.account_status_from_db(id, true);
+                assert!(status.logged_in);
+                assert_eq!(
+                    status.username.as_deref(),
+                    (key == "account").then_some("legacy")
+                );
+                store.delete_data(&id.0, key)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn custom_keys_migrate_and_unreadable_dpapi_data_is_missing() -> Result<()> {
+        with_installed(|manager, record, _| {
+            let store = manager.store();
+            for key in ["refresh_token", "cookies", "session", "custom"] {
+                manager.db.save_data("demo", key, &Value::from("legacy"))?;
+                assert_eq!(store.load_data("demo", key)?, Some(Value::from("legacy")));
+                assert!(
+                    manager
+                        .db
+                        .load_data("demo", key)?
+                        .is_some_and(|v| cred::wrapped(&v))
+                );
+            }
+            manager.db.save_data(
+                "demo",
+                "token",
+                &serde_json::json!({"__koma_dpapi_v1":"AQID"}),
+            )?;
+            assert_eq!(store.load_data("demo", "token")?, None);
+            assert!(!manager.restore(&record)?.account_status.logged_in);
+            store.save_data("demo", "token", &Value::from("fresh"))?;
+            assert_eq!(
+                store.load_data("demo", "token")?,
+                Some(Value::from("fresh"))
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn catalog_changes_require_confirmation_and_preserve_original_until_commit() -> Result<()> {
+        with_installed(|manager, record, _| {
+            let entry = catalog_entry("3");
+            let update = |entry: &SourceCatalogEntry, version: &str| {
+                manager.install(
+                    SCRIPT.replace("version=\"2\"", &format!("version=\"{version}\"")),
+                    Origin::Catalog(entry),
+                    true,
+                    2,
+                    &HashSet::new(),
+                )
+            };
+            let old = manager.source_and_epoch(&record.id)?;
+            let initial = manager.cache_generation(&record.id);
+            confirm_catalog(manager, update(&entry, "3")?)?;
+            assert_eq!(old.epoch, initial);
+            assert_eq!(old.source.descriptor().version, "2");
+            let new = manager.source_and_epoch(&record.id)?;
+            assert!(new.epoch > initial);
+            assert_eq!(new.source.descriptor().version, "3");
+            assert!(matches!(update(&entry, "4")?, ImportOutcome::Loaded(..)));
+            let mut other = entry.clone();
+            other.catalog_url = "https://demo/other/index.json".into();
+            let prompt = update(&other, "5")?;
+            assert_eq!(manager.installed()?[0].version, "4");
+            assert_eq!(manager.db.source_catalog("demo")?, Some(entry.catalog_url));
+            confirm_catalog(manager, prompt)?;
+            assert_eq!(manager.db.source_catalog("demo")?, Some(other.catalog_url));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn new_sources_append_and_replacements_keep_their_position() -> Result<()> {
         with_installed(|manager, first, path| {
             let pending = HashSet::new();
@@ -874,6 +1255,7 @@ mod tests {
             assert_eq!(sorted[0].id, second);
             manager.change(
                 Change::Replace {
+                    catalog: None,
                     source_id: first.id.clone(),
                     script: SCRIPT.into(),
                 },
@@ -889,102 +1271,26 @@ mod tests {
         })
     }
 
-    #[test]
-    fn copy_manga_device_keys_never_reach_staged_or_live_storage() -> Result<()> {
-        with_installed(|manager, _, _| {
-            let db = &manager.db;
-            let staged = Arc::new(SwitchableSourceStore::new(db.clone()));
-            for inner in [staged as Arc<dyn SourceStateStore>, db.clone()] {
-                let store = SourceStore(inner.clone());
-                for key in DEVICE_KEYS {
-                    for value in ["first", "concurrent"] {
-                        store.save_data(COPY_MANGA, key, &value.into())?;
-                        assert_eq!(store.load_data(COPY_MANGA, key)?, None);
-                        assert_eq!(inner.load_data(COPY_MANGA, key)?, None);
-                        assert_eq!(db.load_data(COPY_MANGA, key)?, None);
-                    }
-                    inner.save_data(COPY_MANGA, key, &"legacy".into())?;
-                    assert_eq!(store.load_data(COPY_MANGA, key)?, None);
-                    store.delete_data(COPY_MANGA, key)?;
-                }
-                store.save_data(COPY_MANGA, "account", &true.into())?;
-                assert_eq!(store.load_data(COPY_MANGA, "account")?, Some(true.into()));
-            }
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn copy_manga_install_and_restore_use_fresh_devices_and_hide_controls() -> Result<()> {
-        with_installed(|manager, _, _| {
-            let db = &manager.db;
-            let seed = || -> CoreResult<()> {
-                db.save_setting(COPY_MANGA, "auto_clear_device_info", &false.into())?;
-                for key in DEVICE_KEYS {
-                    db.save_data(COPY_MANGA, key, &"old".into())?;
-                }
-                Ok(())
-            };
-            let check = |info: SourceInfo| -> Result<()> {
-                assert_eq!(info.settings.len(), 1);
-                assert_eq!(info.settings[0].key, "base");
-                assert_eq!(
-                    manager.settings(&info.descriptor.id)?,
-                    HashMap::from([("base".into(), "ok".into())])
-                );
-                for key in DEVICE_KEYS {
-                    assert_eq!(db.load_data(COPY_MANGA, key)?, None);
-                }
-                let comic = ComicId {
-                    source_id: info.descriptor.id,
-                    raw_id: "1".into(),
-                };
-                assert_eq!(manager.detail(&comic)?.summary.title, "fresh");
-                Ok(())
-            };
-            let script = r#"class Copy extends ComicSource {
-                key="copy_manga"
-                name="Copy"
-                version="1"
-                settings={
-                    auto_clear_device_info:{type:"switch",default:false},
-                    clear_device_info:{type:"callback",callback:()=>{}},
-                    base:{type:"input",default:"ok"}
-                }
-                init(){
-                    if(this.loadSetting("auto_clear_device_info") !== true) throw "auto clear off";
-                    for(const k of ["_deviceinfo","_device","_pseudoid"])
-                        if(this.loadData(k) != null) throw "stale device";
-                    if(!this.loadData("installed")) this.saveData("_device", "init");
-                    this.saveData("installed", true);
-                }
-                comic={loadInfo:async ()=>{
-                    await Promise.all([1,2,3].map(async request=>{
-                        for(const k of ["_deviceinfo","_device","_pseudoid"]) {
-                            if(this.loadData(k) != null) throw "shared device";
-                            this.saveData(k, request);
-                        }
-                        await Promise.resolve();
-                        for(const k of ["_deviceinfo","_device","_pseudoid"]) this.deleteData(k);
-                    }));
-                    return {title:this.loadSetting("auto_clear_device_info") === true ? "fresh" : "stale",
-                            cover:"https://demo/shared", chapters:{One:{ep:"chapter"}}};
-                }}
-            }"#;
-            seed()?;
-            db.save_data("demo", "_device", &"other".into())?;
-            let ImportOutcome::Loaded(record, info) =
-                manager.install(script.into(), Origin::Local, false, 1, &HashSet::new())?
-            else {
-                anyhow::bail!("missing source")
-            };
-            check(info)?;
-            manager.unload(&record.id);
-            seed()?;
-            check(manager.restore(&record)?)?;
-            assert_eq!(db.load_data("demo", "_device")?, Some("other".into()));
-            Ok(())
-        })
+    fn confirm_catalog(manager: &SourceManager, prompt: ImportOutcome) -> Result<ImportOutcome> {
+        let ImportOutcome::NeedsReplaceConfirmation {
+            source_id,
+            script,
+            catalog,
+            ..
+        } = prompt
+        else {
+            anyhow::bail!("missing catalog replacement prompt");
+        };
+        ensure!(catalog.is_some());
+        manager.change(
+            Change::Replace {
+                source_id,
+                script,
+                catalog,
+            },
+            3,
+            &HashSet::new(),
+        )
     }
 
     fn catalog_entry(version: &str) -> SourceCatalogEntry {
@@ -995,6 +1301,7 @@ mod tests {
             file_name: "demo.js".into(),
             description: None,
             download_url: "https://demo/demo.js".into(),
+            catalog_url: "https://demo/index.json".into(),
         }
     }
 
@@ -1015,6 +1322,7 @@ mod tests {
                 incoming_version,
                 source_id,
                 script,
+                catalog,
             } = outcome
             else {
                 anyhow::bail!("missing replacement prompt")
@@ -1030,7 +1338,15 @@ mod tests {
             // Even if the file changes, only the inspected bytes may run.
             fs::write(path, SCRIPT)?;
             let err = manager
-                .change(Change::Replace { source_id, script }, 3, &HashSet::new())
+                .change(
+                    Change::Replace {
+                        source_id,
+                        script,
+                        catalog,
+                    },
+                    3,
+                    &HashSet::new(),
+                )
                 .err()
                 .context("confirmed candidate should fail in init")?;
             assert!(err.to_string().contains("incoming init ran"), "{err}");
@@ -1050,7 +1366,8 @@ mod tests {
                 name="New"
                 version="3"
                 init() {
-                    if (this.loadSetting("base") !== "original") throw "bad fallback";
+                    if (this.loadSetting("base") === "original" || this.loadData("token") != null ||
+                        this.loadData("account") != null) throw "leaked live state";
                     this.saveSetting("base", "replaced");
                     this.saveData("account", "new");
                     this.saveData("extra", true);
@@ -1064,6 +1381,7 @@ mod tests {
             let error = manager
                 .change(
                     Change::Replace {
+                        catalog: None,
                         source_id: record.id.clone(),
                         script: script.into(),
                     },
@@ -1102,6 +1420,7 @@ mod tests {
             );
             manager.change(
                 Change::Replace {
+                    catalog: None,
                     source_id: record.id.clone(),
                     script,
                 },
@@ -1109,7 +1428,7 @@ mod tests {
                 &HashSet::new(),
             )?;
             assert_eq!(
-                manager.db.load_data("demo", "starts")?,
+                manager.store().load_data("demo", "starts")?,
                 Some(Value::from(1))
             );
             assert_eq!(manager.db.load_data("demo", "token")?, None);
@@ -1133,7 +1452,10 @@ mod tests {
                 3,
                 &HashSet::new(),
             )?;
-            assert!(matches!(result, ImportOutcome::Disabled(_)));
+            assert!(matches!(
+                confirm_catalog(manager, result)?,
+                ImportOutcome::Disabled(_)
+            ));
             let updated = manager.installed()?.pop().context("updated record")?;
             assert!(!updated.enabled);
             assert_eq!(updated.version, "3");
@@ -1144,9 +1466,9 @@ mod tests {
     }
 
     #[test]
-    fn catalog_rejects_mismatched_equal_and_older_versions() -> Result<()> {
+    fn catalog_allows_lagging_index_version_and_rejects_downgrades() -> Result<()> {
         with_installed(|manager, record, _| {
-            for (advertised, actual) in [("4", "3"), ("3", "1"), ("2", "2"), ("1", "1")] {
+            for (advertised, actual) in [("3", "1"), ("2", "2"), ("1", "1"), ("3", " ")] {
                 let script = SCRIPT.replace("version=\"2\"", &format!("version=\"{actual}\""));
                 assert!(
                     manager
@@ -1157,12 +1479,205 @@ mod tests {
                             2,
                             &HashSet::new()
                         )
-                        .is_err()
+                        .is_err(),
+                    "advertised={advertised} actual={actual}"
                 );
                 assert_eq!(manager.installed()?, std::slice::from_ref(&record));
                 assert_eq!(fs::read_to_string(manager.managed_path(&record)?)?, SCRIPT);
                 assert_eq!(manager.source(&record.id)?.descriptor().version, "2");
             }
+            // Upstream index.json may lag behind the script's own newer version (e.g. manwaba 1.0.2 vs 1.0.3).
+            let newer = SCRIPT.replace("version=\"2\"", "version=\"3\"");
+            let prompt = manager.install(
+                newer.clone(),
+                Origin::Catalog(&catalog_entry("2.5")),
+                true,
+                3,
+                &HashSet::new(),
+            )?;
+            confirm_catalog(manager, prompt)?;
+            let updated = manager.installed()?.pop().context("updated")?;
+            assert_eq!(updated.version, "3");
+            assert_eq!(fs::read_to_string(manager.managed_path(&updated)?)?, newer);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn expired_startup_cookies_retire_authenticated_images() -> Result<()> {
+        with_installed(|manager, record, _| {
+            let script = SCRIPT.replace(
+                "class Demo extends ComicSource {",
+                r#"class Demo extends ComicSource {
+                account = { loginWithCookies: { fields: ["session"], validate: () => false } }
+            "#,
+            );
+            fs::write(manager.managed_path(&record)?, script)?;
+            manager
+                .store()
+                .save_data("demo", "account", &serde_json::json!(["expired"]))?;
+            manager
+                .store()
+                .save_data("demo", "token", &Value::from("old"))?;
+            let before = manager.cache_generation(&record.id);
+            assert!(!manager.restore(&record)?.account_status.logged_in);
+            assert!(manager.source_and_epoch(&record.id)?.epoch > before);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn remote_logout_failure_still_clears_local_credentials_and_changes_epoch() -> Result<()> {
+        with_installed(|manager, record, _| {
+            let id = record.id;
+            let store = manager.store();
+            let script = SCRIPT.replace(
+                "class Demo extends ComicSource {",
+                r#"class Demo extends ComicSource {
+                account = {
+                    login: () => { this.saveData("refresh_token", "secret"); },
+                    logout: () => { throw "remote unavailable"; }
+                }"#,
+            );
+            manager.change(
+                Change::Replace {
+                    source_id: id.clone(),
+                    script,
+                    catalog: None,
+                },
+                2,
+                &HashSet::new(),
+            )?;
+            let before = manager.cache_generation(&id);
+            manager.login(&id, "alice", "password")?;
+            let login = manager.cache_generation(&id);
+            assert!(login > before);
+            assert!(store.load_data("demo", "refresh_token")?.is_some());
+            store.save_data("demo", "session", &Value::from("private"))?;
+            store.save_data("demo", "unrelated", &Value::from(true))?;
+            let (status, remote_error) = manager.logout(&id)?;
+            assert!(!status.logged_in);
+            assert!(remote_error.is_some());
+            assert!(manager.cache_generation(&id) > login);
+            for key in ["account", "refresh_token", "session"] {
+                assert_eq!(manager.db.load_data("demo", key)?, None);
+            }
+            assert_eq!(
+                store.load_data("demo", "unrelated")?,
+                Some(Value::from(true))
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn account_login_relogin_and_remote_favorites_sync() -> Result<()> {
+        with_installed(|manager, _, _| {
+            let script = r#"class SyncSource extends ComicSource {
+                key = "sync"
+                name = "Sync"
+                version = "1.0.0"
+                account = {
+                    login: async (user, pwd) => {
+                        if (user !== "alice" || pwd !== "secret") throw "bad credentials";
+                        this.saveData("token", "fresh-token");
+                        return "ok";
+                    },
+                    logout: () => {
+                        this.deleteData("token");
+                    }
+                }
+                favorites = {
+                    multiFolder: true,
+                    addFolder: async (name) => {
+                        if (this.loadData("token") === "expired") throw "Login expired";
+                        this.saveData("folder", name);
+                    },
+                    deleteFolder: async (id) => {
+                        if (this.loadData("token") === "expired") throw "Login expired";
+                        if (id !== "f3" || this.loadData("folder") !== "新建") throw "wrong folder";
+                        this.deleteData("folder");
+                    },
+                    loadFolders: async (comicId) => {
+                        if (this.loadData("token") === "expired") throw "Login expired";
+                        return {
+                            folders: { f1: "默认收藏", f2: "待看" },
+                            favorited: comicId === "c1" ? ["f1"] : []
+                        };
+                    },
+                    loadComics: async (page, folder) => {
+                        if (this.loadData("token") === "expired") throw "Login expired";
+                        const list = this.loadData("favs_" + folder) ?? [];
+                        return { comics: list, maxPage: 1 };
+                    },
+                    addOrDelFavorite: async (comicId, folderId, isAdding) => {
+                        if (this.loadData("token") === "expired") throw "Login expired";
+                        const key = "favs_" + folderId;
+                        let list = this.loadData(key) ?? [];
+                        if (isAdding) list.push({ id: comicId, title: "Title " + comicId, subTitle: "Author" });
+                        else list = list.filter(c => c.id !== comicId);
+                        this.saveData(key, list);
+                        return "ok";
+                    }
+                }
+                comic = {
+                    loadInfo: async (id) => ({
+                        title: "Title " + id,
+                        tags: { "作者": ["むちまろ"] },
+                        chapters: { One: { ep1: "第1话" } }
+                    }),
+                    loadEp: async () => ({ images: [] })
+                }
+            }"#;
+            let ImportOutcome::Loaded(_, info) =
+                manager.install(script.into(), Origin::Local, false, 1, &HashSet::new())?
+            else {
+                anyhow::bail!("missing sync source");
+            };
+            let id = SourceId("sync".into());
+            assert!(info.descriptor.capabilities.account_login);
+            assert!(info.descriptor.capabilities.favorites);
+            assert!(info.descriptor.capabilities.favorites_multi_folder);
+            assert!(!info.account_status.logged_in);
+
+            let detail = manager.detail(&ComicId {
+                source_id: id.clone(),
+                raw_id: "c1".into(),
+            })?;
+            assert_eq!(detail.summary.subtitle.as_deref(), Some("むちまろ"));
+
+            let status = manager.login(&id, "alice", "secret")?;
+            assert!(status.logged_in);
+            assert_eq!(status.username.as_deref(), Some("alice"));
+
+            assert!(info.descriptor.capabilities.favorites_can_add_folder);
+            assert!(info.descriptor.capabilities.favorites_can_delete_folder);
+            manager
+                .store()
+                .save_data("sync", "token", &Value::from("expired"))?;
+            manager.add_favorite_folder(&id, "新建")?;
+            manager
+                .store()
+                .save_data("sync", "token", &Value::from("expired"))?;
+            manager.delete_favorite_folder(&id, "f3")?;
+            assert!(manager.store().load_data("sync", "folder")?.is_none());
+            manager.add_or_del_favorite(&id, "c1", Some("f1"), true)?;
+            // Simulate token expiry and confirm automatic re-login retries transparently.
+            manager
+                .db
+                .save_data("sync", "token", &Value::from("expired"))?;
+            let folders = manager.favorite_folders(&id, Some("c1"))?;
+            assert_eq!(folders.folders.len(), 2);
+            assert_eq!(folders.favorited, vec!["f1"]);
+
+            let page = manager.favorite_comics(&id, Some("f1"), 1, None)?;
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].subtitle.as_deref(), Some("Author"));
+
+            let (status, remote_err) = manager.logout(&id)?;
+            assert_eq!(remote_err, None);
+            assert!(!status.logged_in);
+            assert_eq!(status.username, None);
             Ok(())
         })
     }

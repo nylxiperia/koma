@@ -216,6 +216,28 @@ pub struct SearchOptionGroup {
     pub options: Vec<OptionChoice>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SourceAccountSpec {
+    pub has_password_login: bool,
+    #[serde(default)]
+    pub cookie_fields: Vec<String>,
+    pub has_webview_login: bool,
+    pub has_logout: bool,
+    pub register_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FavoriteFolder {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FavoriteFoldersResult {
+    pub folders: Vec<FavoriteFolder>,
+    pub favorited: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceSettingKind {
     Select { options: Vec<OptionChoice> },
@@ -240,6 +262,8 @@ pub struct SourceCatalogEntry {
     pub version: String,
     pub description: Option<String>,
     pub download_url: String,
+    #[serde(default)]
+    pub catalog_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -8,7 +8,7 @@ use crate::{
     downloads::DownloadManager,
     router::Route,
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
-    ui::{ContextMenu, ContextMenuExt},
+    ui::{ContextMenu, ContextMenuExt, scrollbar},
 };
 
 impl ContextMenu {
@@ -73,9 +73,14 @@ impl AppShell {
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let viewport = div().id("downloads").size_full();
+        let viewport = div().size_full();
         let Some(manager) = self.downloads.as_ref().filter(|m| !m.tasks().is_empty()) else {
-            return viewport;
+            return viewport
+                .pl(pages::PAGE_PAD_LEFT)
+                .pr(pages::PAGE_PAD_RIGHT)
+                .pt(pages::PAGE_PAD_TOP)
+                .text_color(palette.muted)
+                .child("暂无下载任务");
         };
         let tasks = manager.tasks();
         let pause = tasks
@@ -98,13 +103,8 @@ impl AppShell {
                 }),
             )
         };
-        let controls = div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
+        let controls = pages::header_row()
             .w_full()
-            .max_w(px(720.))
-            .gap(px(6.))
             .when(pause, |el| {
                 el.child(action("全部暂停", DownloadManager::pause_all))
             })
@@ -124,14 +124,19 @@ impl AppShell {
             });
             groups[*index].push((i, task));
         }
-        viewport
+        let list = div()
+            .id("downloads")
+            .size_full()
+            .track_scroll(&self.downloads_scroll)
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .items_center()
-            .px(px(36.))
-            .py(px(40.))
-            .gap(px(36.))
+            .items_start()
+            .pl(pages::PAGE_PAD_LEFT)
+            .pr(pages::PAGE_PAD_RIGHT)
+            .pt(pages::PAGE_PAD_TOP)
+            .pb(px(20.))
+            .gap(px(28.))
             .when(pause || resume, |el| el.child(controls))
             .children(groups.into_iter().enumerate().map(|(index, rows)| {
                 let first = rows[0].1;
@@ -162,7 +167,6 @@ impl AppShell {
                     .flex_none()
                     .flex_col()
                     .w_full()
-                    .max_w(px(720.))
                     .gap(px(14.))
                     .child(heading)
                     .child(
@@ -176,7 +180,12 @@ impl AppShell {
                                     .map(|(i, task)| self.download_row(i, task, palette, cx)),
                             ),
                     )
-            }))
+            }));
+        viewport.child(list).child(scrollbar(
+            "downloads-scrollbar",
+            &self.downloads_scroll,
+            palette,
+        ))
     }
 
     fn download_row(
@@ -267,15 +276,7 @@ impl AppShell {
                         .h(px(2.))
                         .w_full()
                         .bg(palette.surface)
-                        .child(div().h_full().w(relative(fraction)).bg(palette.ink)),
-                )
-            })
-            .when(task.status == Status::Failed, |el| {
-                el.child(
-                    div()
-                        .text_size(rems(TEXT_CONTROL))
-                        .text_color(palette.muted)
-                        .children(task.error.clone()),
+                        .child(div().h_full().w(relative(fraction)).bg(palette.accent)),
                 )
             })
     }

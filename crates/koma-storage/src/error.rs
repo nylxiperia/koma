@@ -16,6 +16,9 @@ pub enum StorageError {
     #[error("unsupported library schema version: {0}")]
     UnsupportedSchema(i64),
 
+    #[error("local source credentials remain after logout")]
+    SourceAuthNotCleared,
+
     #[error("source order must contain every installed source exactly once")]
     InvalidSourceOrder,
 

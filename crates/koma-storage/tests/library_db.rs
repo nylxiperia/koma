@@ -60,7 +60,7 @@ fn open_creates_wal_schema_once_and_preserves_rows() -> TestResult {
     let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     assert_eq!(mode, "wal");
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     for name in [
         "idx_favorite_comics_added",
         "idx_reading_progress_updated",
@@ -93,14 +93,14 @@ fn failed_migration_rolls_back_and_newer_schemas_are_preserved() -> TestResult {
         |r| r.get(0),
     )?;
     assert_eq!(tables, 1);
-    conn.execute_batch("PRAGMA user_version = 5;")?;
+    conn.execute_batch("PRAGMA user_version = 6;")?;
     assert!(matches!(
         open(&paths),
-        Err(StorageError::UnsupportedSchema(5))
+        Err(StorageError::UnsupportedSchema(6))
     ));
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        5
+        6
     );
     Ok(())
 }
@@ -213,7 +213,7 @@ fn images_deduplicate_persist_repair_and_link_back_to_the_page() -> TestResult {
     let bytes = b"\x89PNG\r\n\x1a\n\x00encoded page";
     let meta = FavoriteImageMeta {
         source_comic_id: Some(comic.clone()),
-        source_comic_title: Some("comic".into()),
+        source_comic_title: Some("comic?卷".into()),
         source_chapter_id: Some(chapter.clone()),
         source_page_index: Some(42),
         width: 1234,
@@ -226,7 +226,7 @@ fn images_deduplicate_persist_repair_and_link_back_to_the_page() -> TestResult {
     ));
     let image = db.save_favorite_image(bytes, Some("../../evil"), meta.clone())?;
     assert_eq!(image.id.0, content_hash_hex(bytes));
-    let path = fs::canonicalize(&dir)?.join(format!("{}.png", image.id.0));
+    let path = fs::canonicalize(&dir)?.join(format!("comic_卷-p43-{}.png", &image.id.0[..8]));
     assert_eq!(Path::new(&image.local_file_path), path);
     assert_eq!(fs::read(&path)?, bytes);
     assert_eq!(image.source_comic_title, meta.source_comic_title);
@@ -275,6 +275,36 @@ fn images_deduplicate_persist_repair_and_link_back_to_the_page() -> TestResult {
 }
 
 #[test]
+fn gallery_collision_falls_back_to_legacy_path_and_keeps_existing_file() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::under_root(tmp.path());
+    let db = open(&paths)?;
+    let bytes = b"new page";
+    let hash = content_hash_hex(bytes);
+    let dir = paths.favorite_images_dir();
+    let human = dir.join(format!("Book-p1-{}.png", &hash[..8]));
+    fs::write(&human, b"other image")?;
+    let meta = FavoriteImageMeta {
+        source_comic_title: Some("Book".into()),
+        source_page_index: Some(0),
+        ..FavoriteImageMeta::default()
+    };
+    let image = db.save_favorite_image(bytes, Some("png"), meta.clone())?;
+    assert_eq!(
+        Path::new(&image.local_file_path),
+        fs::canonicalize(&dir)?.join(format!("{hash}.png"))
+    );
+    drop(db);
+    fs::remove_file(&image.local_file_path)?;
+    let db = open(&paths)?;
+    assert_eq!(db.save_favorite_image(bytes, None, meta)?, image);
+    assert_eq!(fs::read(&image.local_file_path)?, bytes);
+    assert!(db.remove_favorite_image(&image.id)?);
+    assert_eq!(fs::read(human)?, b"other image");
+    Ok(())
+}
+
+#[test]
 fn images_without_source_sort_by_time_then_hash_and_tolerate_missing_files() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let paths = AppPaths::under_root(tmp.path());
@@ -305,7 +335,9 @@ fn redirected_row_cannot_remove_or_recreate_an_external_file() -> TestResult {
     let db = open(&paths)?;
     let bytes = b"page";
     let image = db.save_favorite_image(bytes, Some("png"), FavoriteImageMeta::default())?;
-    let outside = tmp.path().join(format!("{}.png", image.id.0));
+    let outside = tmp
+        .path()
+        .join(format!("comic_卷-p43-{}.png", &image.id.0[..8]));
     let connection = Connection::open(paths.library_db())?;
     connection.execute(
         "UPDATE favorite_images SET local_file_path = ?1 WHERE id = ?2",
@@ -396,7 +428,7 @@ fn migrate_v1_preserves_library_and_adds_source_state() -> TestResult {
     let saved = comic("local", "Old", 2);
     open(&paths)?.add_favorite_comic(&saved)?;
     Connection::open(paths.library_db())?.execute_batch(
-        "DROP TABLE installed_sources; DROP TABLE source_settings; DROP TABLE source_kv;
+        "DROP TABLE source_epochs; DROP TABLE installed_sources; DROP TABLE source_settings; DROP TABLE source_kv;
          DROP TABLE download_tasks; DROP TABLE comic_reading_modes; PRAGMA user_version=1;",
     )?;
     // A conflict late in the migration must roll back earlier v2 tables.
@@ -492,7 +524,19 @@ fn installed_sources_and_download_tasks_round_trip() -> TestResult {
     let db = open(&paths)?;
     assert_eq!(db.list_installed_sources()?, [source]);
     assert_eq!(db.list_download_tasks()?, std::slice::from_ref(&task));
+    db.save_data("a", "private_key", &true.into())?;
+    db.save_data("b", "private_key", &true.into())?;
+    db.save_setting("a", "quality", &true.into())?;
+    let epoch = db.cache_generation("a")?;
+    assert!(epoch > 0);
+    drop(db);
+    let db = open(&paths)?;
+    assert_eq!(db.cache_generation("a")?, epoch);
     assert!(db.remove_installed_source("a")?);
+    assert!(db.cache_generation("a")? > epoch);
+    assert_eq!(db.cache_generation("b")?, 0);
+    assert_eq!(db.load_data("a", "private_key")?, None);
+    assert_eq!(db.load_data("b", "private_key")?, Some(true.into()));
     assert!(!db.remove_installed_source("a")?);
     assert!(!db.remove_download_task(&comic_id("b"), &task.chapter_id)?);
     assert!(db.remove_download_task(&task.comic_id, &task.chapter_id)?);
@@ -509,7 +553,7 @@ fn v3_conflict_rolls_back_intermediate_v2_tables() -> TestResult {
     let conn = Connection::open(paths.library_db())?;
     // Leave a conflicting v3 table so the migration fails after all v2 steps.
     conn.execute_batch(
-        "DROP TABLE installed_sources; DROP TABLE source_settings; DROP TABLE source_kv;
+        "DROP TABLE source_epochs; DROP TABLE installed_sources; DROP TABLE source_settings; DROP TABLE source_kv;
          DROP TABLE download_tasks; PRAGMA user_version=1;",
     )?;
     assert!(matches!(open(&paths), Err(StorageError::Database(_))));
@@ -525,13 +569,49 @@ fn v3_conflict_rolls_back_intermediate_v2_tables() -> TestResult {
 }
 
 #[test]
+fn migrate_v4_does_not_infer_catalog_trust_from_a_download_url() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::under_root(tmp.path());
+    drop(open(&paths)?);
+    let conn = Connection::open(paths.library_db())?;
+    conn.execute_batch(
+        "DROP TABLE source_epochs;
+         INSERT INTO installed_sources VALUES
+            ('demo','Demo','1','demo.js','https://example.org/demo.js',1,8,0);
+         PRAGMA user_version=4;",
+    )?;
+    let db = open(&paths)?;
+    let records = db.list_installed_sources()?;
+    assert_eq!(
+        records[0].source_url.as_deref(),
+        Some("https://example.org/demo.js")
+    );
+    assert_eq!(db.source_catalog("demo")?, None);
+    assert_eq!(db.cache_generation("demo")?, 0);
+    db.commit_source_install(
+        &records[0],
+        Some("https://example.org/index.json"),
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::new(),
+    )?;
+    drop(db);
+    let db = open(&paths)?;
+    assert_eq!(
+        db.source_catalog("demo")?.as_deref(),
+        Some("https://example.org/index.json")
+    );
+    assert_eq!(db.cache_generation("demo")?, 1);
+    Ok(())
+}
+
+#[test]
 fn migrate_v3_preserves_source_order_and_reorders_atomically() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let paths = AppPaths::under_root(tmp.path());
     drop(open(&paths)?);
     let conn = Connection::open(paths.library_db())?;
     conn.execute_batch(
-        "ALTER TABLE installed_sources DROP COLUMN sort_order;
+        "DROP TABLE source_epochs; ALTER TABLE installed_sources DROP COLUMN sort_order;
          INSERT INTO installed_sources VALUES
             ('c','C','1','c.js',NULL,1,8),
             ('a','A','1','a.js',NULL,1,3),
@@ -545,7 +625,7 @@ fn migrate_v3_preserves_source_order_and_reorders_atomically() -> TestResult {
     assert_eq!(version()?, 3);
     conn.execute_batch("DROP TRIGGER fail_rank;")?;
     let db = open(&paths)?;
-    assert_eq!(version()?, 4);
+    assert_eq!(version()?, 5);
     let original = db.list_installed_sources()?;
     let positions = |rows: &[InstalledSourceRecord]| {
         rows.iter()
@@ -585,12 +665,12 @@ fn migrate_v2_preserves_source_state_and_stores_modes_per_comic() -> TestResult 
     let conn = Connection::open(paths.library_db())?;
     conn.execute_batch(
         "DROP TABLE comic_reading_modes;
-        ALTER TABLE installed_sources DROP COLUMN sort_order; PRAGMA user_version=2;",
+        DROP TABLE source_epochs; ALTER TABLE installed_sources DROP COLUMN sort_order; PRAGMA user_version=2;",
     )?;
     let db = open(&paths)?;
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        4
+        5
     );
     assert_eq!(db.load_data("demo", "key")?, Some(true.into()));
     let local = comic_id("local");

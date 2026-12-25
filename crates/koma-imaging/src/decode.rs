@@ -1,6 +1,13 @@
 use std::io::Cursor;
 
+use jxl::api::{
+    AlphaMode, Event, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
+    JxlPixelFormat, JxlSignature, check_signature,
+};
+
 use crate::{ImagingError, ImagingResult};
+
+const MAX_PIXELS: u64 = 200_000_000;
 
 /// Tightly packed, straight-alpha BGRA8 pixels in row-major order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,13 +25,244 @@ impl DecodedImage {
 
 pub(crate) fn pixel_count(width: u32, height: u32) -> ImagingResult<usize> {
     let count = u64::from(width) * u64::from(height);
-    if !(1..=200_000_000).contains(&count) {
+    if !(1..=MAX_PIXELS).contains(&count) {
         return Err(ImagingError::InvalidDimensions(width, height));
     }
-    Ok(count as usize)
+    usize::try_from(count).map_err(|_| ImagingError::InvalidDimensions(width, height))
 }
 
-pub fn decode_bgra8(bytes: &[u8]) -> ImagingResult<DecodedImage> {
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+}
+
+fn is_avif(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let header_end = if box_len >= 12 {
+        box_len.min(bytes.len())
+    } else {
+        bytes.len().min(64)
+    };
+    let major = &bytes[8..12];
+    if matches!(major, b"avif" | b"avis") {
+        return true;
+    }
+    if matches!(major, b"mif1" | b"msf1" | b"miaf") && header_end >= 16 {
+        return bytes[16..header_end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|brand| matches!(brand, b"avif" | b"avis"));
+    }
+    false
+}
+
+fn is_jxl(bytes: &[u8]) -> bool {
+    matches!(
+        check_signature(bytes),
+        JxlSignature::Codestream | JxlSignature::Container
+    )
+}
+
+fn decode_webp_static(bytes: &[u8]) -> ImagingResult<Option<DecodedImage>> {
+    let features = webp::BitstreamFeatures::new(bytes)
+        .ok_or_else(|| ImagingError::DecodeFailed("invalid WebP header".into()))?;
+    let width = features.width();
+    let height = features.height();
+    let pixels = pixel_count(width, height)?;
+    if features.has_animation() {
+        // Fall back to `image` (`image-webp`) for animated WebP streams.
+        return Ok(None);
+    }
+
+    let decoded = webp::Decoder::new(bytes)
+        .decode()
+        .ok_or_else(|| ImagingError::DecodeFailed("libwebp decode failed".into()))?;
+    let raw: &[u8] = &decoded;
+    let mut bgra8 = Vec::with_capacity(pixels * 4);
+    if decoded.is_alpha() {
+        for &[r, g, b, a] in raw.as_chunks::<4>().0 {
+            bgra8.extend_from_slice(&[b, g, r, a]);
+        }
+    } else {
+        for &[r, g, b] in raw.as_chunks::<3>().0 {
+            bgra8.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    if bgra8.len() != pixels * 4 {
+        return Err(ImagingError::DecodeFailed(
+            "unexpected WebP decoded buffer length".into(),
+        ));
+    }
+    Ok(Some(DecodedImage {
+        width,
+        height,
+        bgra8,
+    }))
+}
+
+fn decode_avif(bytes: &[u8]) -> ImagingResult<DecodedImage> {
+    let decoder = avif_decode::Decoder::from_avif(bytes)
+        .map_err(|err| ImagingError::DecodeFailed(err.to_string()))?;
+    let image = decoder
+        .to_image()
+        .map_err(|err| ImagingError::DecodeFailed(err.to_string()))?;
+
+    let (width, height, bgra8) = match image {
+        avif_decode::Image::Rgba8(img) => {
+            let (w, h) = (
+                u32::try_from(img.width()).map_err(|_| ImagingError::InvalidDimensions(0, 0))?,
+                u32::try_from(img.height()).map_err(|_| ImagingError::InvalidDimensions(0, 0))?,
+            );
+            let pixels = pixel_count(w, h)?;
+            let mut out = Vec::with_capacity(pixels * 4);
+            for px in img.buf() {
+                out.extend_from_slice(&[px.b, px.g, px.r, px.a]);
+            }
+            (w, h, out)
+        }
+        avif_decode::Image::Rgb8(img) => {
+            let (w, h) = (
+                u32::try_from(img.width()).map_err(|_| ImagingError::InvalidDimensions(0, 0))?,
+                u32::try_from(img.height()).map_err(|_| ImagingError::InvalidDimensions(0, 0))?,
+            );
+            let pixels = pixel_count(w, h)?;
+            let mut out = Vec::with_capacity(pixels * 4);
+            for px in img.buf() {
+                out.extend_from_slice(&[px.b, px.g, px.r, 255]);
+            }
+            (w, h, out)
+        }
+        avif_decode::Image::Rgba16(img) => {
+            let (w, h) = (
+                u32::try_from(img.width()).map_err(|_| ImagingError::InvalidDimensions(0, 0))?,
+                u32::try_from(img.height()).map_err(|_| ImagingError::InvalidDimensions(0, 0))?,
+            );
+            let pixels = pixel_count(w, h)?;
+            let mut out = Vec::with_capacity(pixels * 4);
+            for px in img.buf() {
+                out.extend_from_slice(&[
+                    (px.b >> 8) as u8,
+                    (px.g >> 8) as u8,
+                    (px.r >> 8) as u8,
+                    (px.a >> 8) as u8,
+                ]);
+            }
+            (w, h, out)
+        }
+        avif_decode::Image::Rgb16(img) => {
+            let (w, h) = (
+                u32::try_from(img.width()).map_err(|_| ImagingError::InvalidDimensions(0, 0))?,
+                u32::try_from(img.height()).map_err(|_| ImagingError::InvalidDimensions(0, 0))?,
+            );
+            let pixels = pixel_count(w, h)?;
+            let mut out = Vec::with_capacity(pixels * 4);
+            for px in img.buf() {
+                out.extend_from_slice(&[
+                    (px.b >> 8) as u8,
+                    (px.g >> 8) as u8,
+                    (px.r >> 8) as u8,
+                    255,
+                ]);
+            }
+            (w, h, out)
+        }
+        avif_decode::Image::Gray8(img) => {
+            let (w, h) = (
+                u32::try_from(img.width()).map_err(|_| ImagingError::InvalidDimensions(0, 0))?,
+                u32::try_from(img.height()).map_err(|_| ImagingError::InvalidDimensions(0, 0))?,
+            );
+            let pixels = pixel_count(w, h)?;
+            let mut out = Vec::with_capacity(pixels * 4);
+            for px in img.buf() {
+                let g = px.value();
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            (w, h, out)
+        }
+        avif_decode::Image::Gray16(img) => {
+            let (w, h) = (
+                u32::try_from(img.width()).map_err(|_| ImagingError::InvalidDimensions(0, 0))?,
+                u32::try_from(img.height()).map_err(|_| ImagingError::InvalidDimensions(0, 0))?,
+            );
+            let pixels = pixel_count(w, h)?;
+            let mut out = Vec::with_capacity(pixels * 4);
+            for px in img.buf() {
+                let g = (px.value() >> 8) as u8;
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            (w, h, out)
+        }
+    };
+
+    Ok(DecodedImage {
+        width,
+        height,
+        bgra8,
+    })
+}
+
+fn decode_jxl(bytes: &[u8]) -> ImagingResult<DecodedImage> {
+    let mut options = JxlDecoderOptions::default();
+    options.alpha_mode = AlphaMode::Unpremultiplied;
+    options.sample_limit = usize::try_from(MAX_PIXELS.saturating_mul(4)).ok();
+    let mut decoder = JxlDecoder::new(options);
+    let mut input = bytes;
+
+    let mut dimensions: Option<(u32, u32)> = None;
+    let mut bgra8: Vec<u8> = Vec::new();
+
+    loop {
+        let event = if let Some((width, height)) = dimensions {
+            let stride = (width as usize) * 4;
+            let mut out = [JxlOutputBuffer::new(&mut bgra8, height as usize, stride)];
+            decoder.process(&mut input, Some(&mut out), None)
+        } else {
+            decoder.process(&mut input, None, None)
+        }
+        .map_err(|err| ImagingError::DecodeFailed(err.to_string()))?;
+
+        match event {
+            Event::BasicInfo => {
+                let info = decoder
+                    .basic_info()
+                    .ok_or_else(|| ImagingError::DecodeFailed("missing JXL basic info".into()))?;
+                let width = u32::try_from(info.size.0)
+                    .map_err(|_| ImagingError::InvalidDimensions(0, 0))?;
+                let height = u32::try_from(info.size.1)
+                    .map_err(|_| ImagingError::InvalidDimensions(0, 0))?;
+                let pixels = pixel_count(width, height)?;
+                let format = JxlPixelFormat {
+                    color_type: JxlColorType::Bgra,
+                    color_data_format: Some(JxlDataFormat::U8 { bit_depth: 8 }),
+                    extra_channel_format: vec![None; info.extra_channels.len()],
+                };
+                decoder
+                    .set_pixel_format(format)
+                    .map_err(|err| ImagingError::DecodeFailed(err.to_string()))?;
+                bgra8 = vec![0; pixels * 4];
+                dimensions = Some((width, height));
+            }
+            Event::FrameHeader => {}
+            Event::FrameComplete { .. } | Event::Complete => {
+                let (width, height) = dimensions
+                    .ok_or_else(|| ImagingError::DecodeFailed("JXL contained no image".into()))?;
+                return Ok(DecodedImage {
+                    width,
+                    height,
+                    bgra8,
+                });
+            }
+            Event::NeedMoreInput { .. } => {
+                return Err(ImagingError::DecodeFailed("truncated JXL stream".into()));
+            }
+        }
+    }
+}
+
+fn decode_with_image(bytes: &[u8]) -> ImagingResult<DecodedImage> {
     // Check the header before allowing the decoder to allocate the full bitmap.
     let (width, height) = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -47,9 +285,27 @@ pub fn decode_bgra8(bytes: &[u8]) -> ImagingResult<DecodedImage> {
     })
 }
 
+pub fn decode_bgra8(bytes: &[u8]) -> ImagingResult<DecodedImage> {
+    if is_webp(bytes)
+        && let Some(decoded) = decode_webp_static(bytes)?
+    {
+        return Ok(decoded);
+    }
+    if is_avif(bytes) {
+        return decode_avif(bytes);
+    }
+    if is_jxl(bytes) {
+        return decode_jxl(bytes);
+    }
+    decode_with_image(bytes)
+}
+
 #[cfg(test)]
 mod tests {
-    use image::{Rgb, RgbImage, codecs::jpeg::JpegEncoder};
+    use image::{
+        ExtendedColorType, ImageEncoder, Rgb, RgbImage, Rgba, RgbaImage,
+        codecs::{avif::AvifEncoder, jpeg::JpegEncoder},
+    };
 
     use super::*;
     use crate::tests::png;
@@ -60,6 +316,66 @@ mod tests {
         assert_eq!(red.bgra8, [0, 0, 255, 255]);
         let translucent = decode_bgra8(&png(2, 1, [12, 34, 56, 78])?)?;
         assert_eq!(translucent.bgra8, [56, 34, 12, 78].repeat(2));
+        Ok(())
+    }
+
+    #[test]
+    fn webp_static_uses_libwebp_and_preserves_straight_alpha()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let opaque = webp::Encoder::from_rgb(&[255, 0, 0, 0, 255, 0], 2, 1).encode_lossless();
+        let decoded = decode_bgra8(&opaque)?;
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.bgra8, [0, 0, 255, 255, 0, 255, 0, 255]);
+
+        let alpha = webp::Encoder::from_rgba(&[12, 34, 56, 78, 90, 12, 34, 200], 2, 1)
+            .encode_lossless();
+        let decoded_alpha = decode_bgra8(&alpha)?;
+        assert_eq!((decoded_alpha.width, decoded_alpha.height), (2, 1));
+        assert_eq!(decoded_alpha.bgra8, [56, 34, 12, 78, 34, 12, 90, 200]);
+        Ok(())
+    }
+
+    #[test]
+    fn avif_decodes_to_bgra() -> Result<(), Box<dyn std::error::Error>> {
+        let img = RgbaImage::from_pixel(16, 16, Rgba([255, 0, 0, 255]));
+        let mut avif = Vec::new();
+        AvifEncoder::new_with_speed_quality(&mut avif, 10, 90).write_image(
+            img.as_raw(),
+            16,
+            16,
+            ExtendedColorType::Rgba8,
+        )?;
+        assert!(is_avif(&avif));
+        let decoded = decode_bgra8(&avif)?;
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+        assert_eq!(decoded.byte_len(), 16 * 16 * 4);
+        // Red pixel in BGRA8: B small, G small, R high, A opaque.
+        let [b, g, r, a] = [
+            decoded.bgra8[0],
+            decoded.bgra8[1],
+            decoded.bgra8[2],
+            decoded.bgra8[3],
+        ];
+        assert!(r >= 240 && g <= 15 && b <= 15 && a == 255);
+        Ok(())
+    }
+
+    #[test]
+    fn jxl_decodes_to_bgra_and_rejects_truncated() -> ImagingResult<()> {
+        // Minimal valid 31-byte JPEG XL codestream.
+        const VALID_JXL: &[u8] = &[
+            0xff, 0x0a, 0x01, 0xc0, 0x08, 0x81, 0x04, 0x58, 0x00, 0x89, 0x1c, 0x28, 0x17, 0x2a,
+            0x02, 0xce, 0x0f, 0x91, 0x33, 0x54, 0x00, 0xce, 0x51, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00,
+        ];
+        assert!(is_jxl(VALID_JXL));
+        let decoded = decode_bgra8(VALID_JXL)?;
+        assert!(decoded.width > 0 && decoded.height > 0);
+        assert_eq!(
+            decoded.byte_len(),
+            (decoded.width as usize) * (decoded.height as usize) * 4
+        );
+        assert!(decode_bgra8(&[0xff, 0x0a]).is_err());
         Ok(())
     }
 

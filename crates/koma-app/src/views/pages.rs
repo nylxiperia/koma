@@ -3,19 +3,33 @@ mod fonts;
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    App, Bounds, BoxShadow, Div, FocusHandle, FontWeight, Pixels, ScrollHandle, Window, div,
-    prelude::*, px, rems,
+    App, Bounds, Div, FocusHandle, FontWeight, Pixels, ScrollHandle, Window, div, prelude::*, px,
+    rems,
 };
-use koma_core::{FontConfig, ReadingAxis, ThemeMode};
+use koma_core::FontConfig;
 
 use super::{AppShell, explore::SourceSettings};
 use crate::{
     theme::{TEXT_BODY, TEXT_CONTROL, TEXT_HEADING, ThemePalette},
-    ui::{MOON_ICON, SUN_ICON, button, icon},
+    ui::{CONTROL_HEIGHT, button, icon, scrollbar},
 };
 
+pub(super) const PAGE_PAD_LEFT: Pixels = px(20.);
+pub(super) const PAGE_PAD_RIGHT: Pixels = px(24.);
+pub(super) const PAGE_PAD_TOP: Pixels = px(20.);
+pub(super) const HEADER_GAP: Pixels = px(8.);
+
+pub(super) fn header_row() -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap(HEADER_GAP)
+}
+
 fn column() -> Div {
-    div().flex().flex_col().flex_none().w_full().max_w(px(600.))
+    div().flex().flex_col().flex_none().w_full()
 }
 
 pub(super) fn pill(
@@ -29,7 +43,7 @@ pub(super) fn pill(
     button(id, label.clone(), palette, true, action)
         .aria_selected(selected)
         .px(px(11.))
-        .h(px(26.))
+        .h(CONTROL_HEIGHT)
         .text_size(rems(TEXT_CONTROL))
         .text_color(if selected { palette.ink } else { palette.muted })
         .when(selected, |el| el.bg(palette.hover))
@@ -58,15 +72,12 @@ pub(super) fn page(
     window: &Window,
     cx: &Context<AppShell>,
 ) -> impl IntoElement {
-    // Increase the margin from 24 px at minimum width to 56 px at 936 px.
-    let margin = (px(24.) + (window.viewport_size().width - px(680.)) / 8.).clamp(px(24.), px(56.));
-    settings_page(shell, palette, margin, Some(window), cx)
+    settings_page(shell, palette, Some(window), cx)
 }
 
 fn settings_page(
     shell: &AppShell,
     palette: ThemePalette,
-    margin: Pixels,
     window: Option<&Window>,
     cx: &Context<AppShell>,
 ) -> Div {
@@ -80,14 +91,19 @@ fn settings_page(
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .pr(PAGE_PAD_RIGHT)
             .flex()
             .flex_col()
-            .items_center()
+            .items_start()
             .w_full()
             .pb(px(56.));
         viewport
             .track_scroll(&shell.settings.scroll)
             .on_scroll(cx.listener(|shell, _, window, cx| {
+                if shell.dropdown.open.is_some() {
+                    shell.dropdown.open = None;
+                    cx.notify();
+                }
                 if shell.settings.picker.is_some() {
                     shell.settings.dismiss_picker(window, cx);
                 }
@@ -100,10 +116,17 @@ fn settings_page(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .items_center()
-        .px(margin)
-        .pt(px(36.))
+        .items_start()
+        .pl(PAGE_PAD_LEFT)
+        .pt(PAGE_PAD_TOP)
         .child(content)
+        .when(!shell.settings.sources.has_panel(), |el| {
+            el.child(scrollbar(
+                "settings-scrollbar",
+                &shell.settings.scroll,
+                palette,
+            ))
+        })
 }
 
 impl AppShell {
@@ -175,20 +198,10 @@ impl SettingsState {
         let key = stroke.key.as_str();
         let shift = stroke.modifiers.shift;
         if let Some(picker) = &mut self.picker {
-            if stroke.modifiers.alt
-                || (stroke.modifiers.control
-                    && key != "backspace"
-                    && !key.eq_ignore_ascii_case("f"))
-            {
+            if stroke.modifiers.alt || (stroke.modifiers.control && key != "backspace") {
                 return None;
             }
             match key {
-                k if !picker.search_focused(window)
-                    && ((stroke.modifiers.control && k.eq_ignore_ascii_case("f"))
-                        || (!stroke.modifiers.control && k == "/")) =>
-                {
-                    picker.focus_search(window, cx);
-                }
                 "escape" if picker.is_empty() || !picker.search_focused(window) => {
                     self.dismiss_picker(window, cx);
                 }
@@ -272,80 +285,59 @@ fn settings(
             .child(div().mb(px(12.)).child(heading(shell, title)))
     };
 
-    let theme = segments(
-        [ThemeMode::Light, ThemeMode::Dark].map(|theme| (theme.label(), theme)),
-        config.theme,
-        palette,
-        cx,
-        |shell, theme, cx| shell.change_config(cx, |config| config.theme = theme),
-        |theme, _, selected| {
-            icon(
-                if theme == ThemeMode::Light {
-                    SUN_ICON
-                } else {
-                    MOON_ICON
-                },
-                if selected { palette.ink } else { palette.muted },
-                16.,
+    let theme_style = shell.style_picker(palette, cx);
+    let picker = shell.mode_picker(super::mode_picker::Target::Settings, mode, palette, cx);
+    let usage = shell.persistence.cache_stats.map_or_else(
+        || "—".to_owned(),
+        |stats| format!("{:.1} MiB", stats.total_bytes as f64 / (1024. * 1024.)),
+    );
+    let cache = div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(mono(state).text_color(palette.muted).child(usage))
+        .child(
+            button(
+                "clear-image-cache",
+                "清空缓存",
+                palette,
+                shell.persistence.disk_cache.is_some(),
+                cx.listener(|shell, _, _, cx| shell.clear_image_cache(cx)),
             )
-        },
-    );
-    let direction = segmented(
-        [
-            ("横向", ReadingAxis::Horizontal),
-            ("纵向", ReadingAxis::Vertical),
-        ],
-        mode.axis(),
-        palette,
-        cx,
-        move |shell, axis, cx| {
-            shell.change_config(cx, |c| c.default_reading_mode = mode.with_axis(axis));
-        },
-    );
-    let layout = segmented(
-        [("分页", false), ("连续", true)],
-        mode.is_continuous(),
-        palette,
-        cx,
-        move |shell, continuous, cx| {
-            shell.change_config(cx, |c| {
-                c.default_reading_mode = mode.with_continuous(continuous);
-            });
-        },
-    );
+            .h(CONTROL_HEIGHT)
+            .px(px(11.))
+            .text_size(rems(TEXT_CONTROL))
+            .child("清空缓存"),
+        );
 
     [
         section(true, "外观")
             .track_focus(&state.appearance)
-            .child(row("主题模式", theme))
+            .child(row("主题风格", theme_style))
             .child(row(
                 "界面字号",
                 font_size(config.font.base_size_px, state, palette, cx),
             ))
             .child(row("界面字体", fonts::trigger(shell, palette, window, cx))),
-        section(false, "默认阅读模式")
+        section(false, "阅读")
             .track_focus(&state.reading)
-            .child(row("页面排布", layout))
-            .when(mode.is_continuous(), |el| {
-                el.child(row("翻页方向", direction))
-            }),
+            .child(row("阅读模式", picker))
+            .child(row("图片缓存", cache)),
         section(false, "漫画源")
             .track_focus(&state.source_section)
             .child(shell.source_settings_page(palette, window, cx)),
     ]
 }
 
-pub(super) fn track(palette: ThemePalette) -> Div {
+pub(super) fn track() -> Div {
     div()
         .flex()
         .flex_none()
         .items_center()
         .rounded_full()
-        .bg(palette.surface)
         .text_size(rems(TEXT_CONTROL))
         .line_height(px(22.))
-        .h(px(26.))
-        .p(px(2.))
+        .h(CONTROL_HEIGHT)
 }
 
 pub(super) fn segmented<T: Copy + Eq + 'static>(
@@ -355,44 +347,21 @@ pub(super) fn segmented<T: Copy + Eq + 'static>(
     cx: &Context<AppShell>,
     set: impl Fn(&mut AppShell, T, &mut Context<AppShell>) + Copy + 'static,
 ) -> Div {
-    segments(options, current, palette, cx, set, |_, label, _| label)
-}
-
-fn segments<T: Copy + Eq + 'static, E: IntoElement>(
-    options: [(&'static str, T); 2],
-    current: T,
-    palette: ThemePalette,
-    cx: &Context<AppShell>,
-    set: impl Fn(&mut AppShell, T, &mut Context<AppShell>) + Copy + 'static,
-    content: impl Fn(T, &'static str, bool) -> E,
-) -> Div {
-    track(palette).children(options.map(|(label, value)| {
+    track().children(options.map(|(label, value)| {
         let selected = value == current;
-        button(
+        pill(
             label,
             label,
+            selected,
             palette,
-            true,
             cx.listener(move |shell, _, _, cx| {
                 if !selected {
                     set(shell, value, cx);
                 }
             }),
         )
-        .aria_selected(selected)
-        .h_full()
-        .px(px(11.))
         .justify_center()
-        .text_color(palette.muted)
-        .when(selected, |el| {
-            el.bg(palette.elevated)
-                .shadow(vec![
-                    BoxShadow::new(px(0.), px(1.), palette.shadow.into()).blur_radius(px(3.)),
-                ])
-                .text_color(palette.ink)
-                .font_weight(FontWeight::MEDIUM)
-        })
-        .child(content(value, label, selected))
+        .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
     }))
 }
 
@@ -415,11 +384,11 @@ fn font_size(
                 });
             }),
         )
-        .size(px(22.))
+        .size(CONTROL_HEIGHT)
         .justify_center()
         .child(icon(path, palette.ink, 13.))
     };
-    track(palette)
+    track()
         .child(step(
             "减小字号",
             "M5 12h14",
@@ -444,8 +413,30 @@ fn font_size(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use koma_core::{AppConfig, InstalledSourceRecord, ReadingMode, SourceId};
+    use koma_core::{
+        AppConfig, InstalledSourceRecord, ReadingMode, SourceId, ThemeMode, ThemeStyle,
+    };
     use koma_storage::{AppPaths, ConfigStore, LibraryDb};
+
+    #[test]
+    fn pills_and_control_tracks_share_height_and_only_active_pills_are_filled() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let palette = ThemePalette::from(mode);
+            let mut idle = pill("idle", "Idle", false, palette, |_, _, _| {});
+            let mut active = pill("active", "Active", true, palette, |_, _, _| {});
+            let height = Some(px(28.).into());
+            assert_eq!(idle.style().size.height, height);
+            assert_eq!(active.style().size.height, height);
+            assert_eq!(track().style().size.height, height);
+            assert!(track().style().background.is_none());
+            assert!(idle.style().background.is_none());
+            assert_eq!(active.style().background, Some(palette.hover.into()));
+            assert_eq!(
+                crate::ui::popover("test", palette).style().background,
+                Some(palette.popover_bg.into())
+            );
+        }
+    }
 
     #[test]
     fn headless_single_page_renders_appearance_reading_and_installed_sources() -> anyhow::Result<()>
@@ -476,11 +467,22 @@ mod tests {
                 shell.update(cx, |s, cx| {
                     s.history.navigate(crate::router::Route::Settings);
                     assert!(!s.settings.sources.has_panel());
-                    for theme in [ThemeMode::Light, ThemeMode::Dark] {
-                        s.config.theme = theme;
-                        for mode in ReadingMode::ALL {
-                            s.config.default_reading_mode = mode;
-                            let _ = settings_page(s, ThemePalette::from(theme), px(24.), None, cx);
+                    for style in ThemeStyle::ALL {
+                        s.config.theme_style = style;
+                        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+                            s.config.theme = theme;
+                            for mode in ReadingMode::ALL {
+                                s.config.default_reading_mode = mode;
+                                for menu in crate::views::mode_picker::ModeMenu::STATES {
+                                    s.mode_menu = menu;
+                                    let _ = settings_page(
+                                        s,
+                                        ThemePalette::resolve(style, theme),
+                                        None,
+                                        cx,
+                                    );
+                                }
+                            }
                         }
                     }
                 });

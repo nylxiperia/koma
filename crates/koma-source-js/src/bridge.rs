@@ -1,21 +1,20 @@
 use crate::{
-    HttpClient,
+    HttpClient, SourceJsError, SourceJsResult,
     convert::{self, Output},
     html::Documents,
     http::HttpBody,
     image_ops::Images,
-    jobs::Jobs,
-};
-use boa_engine::{
-    Context, JsArgs, JsError, JsNativeError, JsResult, JsString, JsValue, NativeFunction, Source,
-    builtins::promise::PromiseState,
-    job::JobExecutor,
-    js_string,
-    object::builtins::{AlignedVec, JsArrayBuffer},
+    jobs::{Budget, Jobs},
 };
 use koma_core::{SourceId, SourceStateStore};
+use rquickjs::{
+    ArrayBuffer, CatchResultExt, Ctx, Error as JsError, Exception, Function, IntoJs, Object,
+    Promise, Result as JsResult, Value as JsValue,
+    function::{Constructor, Opt, Rest},
+};
 use serde_json::{Value, json};
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+use tokio::{sync::watch, time::Instant};
 
 #[derive(Clone)]
 pub struct InstalledState {
@@ -29,6 +28,7 @@ pub struct Host {
     http: Arc<HttpClient>,
     docs: RefCell<Documents>,
     images: RefCell<Images>,
+    depth: usize,
 }
 
 impl Host {
@@ -38,6 +38,7 @@ impl Host {
             http,
             docs: RefCell::default(),
             images: RefCell::default(),
+            depth: 0,
         }
     }
 
@@ -99,78 +100,111 @@ impl Host {
         Ok(Some(Value::Null))
     }
 
-    pub fn install(self, ctx: &mut Context) -> JsResult<()> {
-        ctx.runtime_limits_mut()
-            .set_loop_iteration_limit(10_000_000);
-        ctx.insert_data(self);
-        for (name, len, func) in [
-            ("__sync", 1, NativeFunction::from_fn_ptr(sync)),
-            ("__async", 2, NativeFunction::from_async_fn(asynchronous)),
-            ("__convert", 7, NativeFunction::from_fn_ptr(convert_message)),
-            ("__modify", 2, NativeFunction::from_fn_ptr(modify_image)),
-        ] {
-            ctx.register_global_builtin_callable(JsString::from(name), len, func)?;
-        }
-        ctx.eval(Source::from_bytes(include_str!("venera_runtime.js")))?;
-        Ok(())
+    pub fn install<'js>(self, ctx: &Ctx<'js>, jobs: &Rc<Jobs<'js>>) -> JsResult<Rc<Self>> {
+        let globals = ctx.globals();
+        let host = Rc::new(self);
+        let h = host.clone();
+        globals.set(
+            "__sync",
+            Function::new(ctx.clone(), move |m: JsValue<'js>| sync(&h, &m))?,
+        )?;
+        // Only the worker owns the queue. Strong links from a JS function
+        // back to futures holding JS values would keep the context alive.
+        let queue = Rc::downgrade(jobs);
+        let h = host.clone();
+        globals.set(
+            "__async",
+            Function::new(
+                ctx.clone(),
+                move |m: JsValue<'js>, data: Opt<JsValue<'js>>| {
+                    let jobs = queue.upgrade().ok_or_else(|| error("source closed"))?;
+                    schedule(&jobs, h.clone(), m, data.0)
+                },
+            )?
+            .with_length(2)?,
+        )?;
+        let convert_message = |kind: String,
+                               encode: bool,
+                               data: JsValue<'js>,
+                               key: JsValue<'js>,
+                               iv: JsValue<'js>,
+                               hash: Option<String>,
+                               string: bool| {
+            let output = convert::convert(
+                &kind,
+                encode,
+                bytes(&data)?,
+                &bytes(&key)?,
+                &bytes(&iv)?,
+                hash.as_deref().unwrap_or_default(),
+                string,
+            )
+            .map_err(error)?;
+            match output {
+                Output::Bytes(bytes) => buffer(data.ctx(), bytes),
+                Output::Text(s) => s.into_js(data.ctx()),
+            }
+        };
+        globals.set("__convert", Function::new(ctx.clone(), convert_message)?)?;
+        let h = host.clone();
+        let budget = jobs.budget.clone();
+        globals.set(
+            "__modify",
+            Function::new(
+                ctx.clone(),
+                move |data: JsValue<'js>, hook: JsValue<'js>| {
+                    modify_image(&h, &budget, &data, &hook)
+                },
+            )?,
+        )?;
+        ctx.eval::<(), _>(include_str!("venera_runtime.js"))?;
+        Ok(host)
     }
-
-    fn isolated(&self) -> Self {
-        Self::new(self.state.clone(), self.http.clone())
-    }
-}
-
-pub fn host(ctx: &Context) -> JsResult<&Host> {
-    ctx.get_data::<Host>()
-        .ok_or_else(|| error("missing source host"))
 }
 
 fn error(err: impl std::fmt::Display) -> JsError {
-    JsNativeError::error().with_message(err.to_string()).into()
+    JsError::new_from_js_message("source", "host", err.to_string())
 }
 
-fn buffer(bytes: Vec<u8>, ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsArrayBuffer::from_byte_block(AlignedVec::from_iter(0, bytes), ctx)?.into())
+pub fn json(value: &JsValue<'_>) -> JsResult<Value> {
+    let Some(text) = value.ctx().json_stringify(value.clone())? else {
+        return Ok(Value::Null);
+    };
+    serde_json::from_str(&text.to_string()?).map_err(error)
 }
 
-pub fn bytes(value: &JsValue) -> JsResult<Vec<u8>> {
+fn buffer<'js>(ctx: &Ctx<'js>, bytes: Vec<u8>) -> JsResult<JsValue<'js>> {
+    Ok(ArrayBuffer::new(ctx.clone(), bytes)?.into_value())
+}
+
+#[allow(unsafe_code)]
+fn copy_array_buffer(buf: &ArrayBuffer<'_>) -> JsResult<Vec<u8>> {
+    // SAFETY: `as_bytes()` is copied immediately into an owned `Vec<u8>` without
+    // executing any JavaScript or mutating the QuickJS context, so the backing
+    // store cannot be written to, detached, or reallocated while the slice lives.
+    let slice = unsafe { buf.as_bytes() }.ok_or_else(|| error("detached ArrayBuffer"))?;
+    Ok(slice.to_vec())
+}
+
+pub fn bytes(value: &JsValue<'_>) -> JsResult<Vec<u8>> {
     if let Some(s) = value.as_string() {
-        return Ok(s.to_std_string_lossy().into_bytes());
+        return Ok(s.to_string()?.into_bytes());
     }
-    if value.is_null_or_undefined() {
+    if value.is_null() || value.is_undefined() {
         return Ok(Vec::new());
     }
-    let obj = value
-        .as_object()
-        .ok_or_else(|| error("expected ArrayBuffer"))?;
-    let buf = JsArrayBuffer::from_object(obj)?;
-    Ok(buf
-        .data()
-        .ok_or_else(|| error("detached ArrayBuffer"))?
-        .to_vec())
-}
-
-fn convert_message(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let arg = |i| args.get_or_undefined(i);
-    let string = |i| {
-        arg(i)
-            .as_string()
-            .map_or_else(String::new, |s| s.to_std_string_lossy())
+    // Venera normally passes ArrayBuffers. Direct bridge calls may pass
+    // views instead, so apply the same byteOffset/byteLength normalization.
+    let buf = if let Some(buf) = ArrayBuffer::from_value(value.clone()) {
+        buf
+    } else {
+        let ctx = value.ctx();
+        // QuickJS's buffer type check leaves a pending TypeError for views.
+        let _ = ctx.catch();
+        let normalize: Function = ctx.globals().get("__buffer")?;
+        normalize.call((value.clone(),))?
     };
-    let output = convert::convert(
-        &string(0),
-        arg(1).to_boolean(),
-        bytes(arg(2))?,
-        &bytes(arg(3))?,
-        &bytes(arg(4))?,
-        &string(5),
-        arg(6).to_boolean(),
-    )
-    .map_err(error)?;
-    match output {
-        Output::Bytes(data) => buffer(data, ctx),
-        Output::Text(s) => Ok(JsString::from(s).into()),
-    }
+    copy_array_buffer(&buf)
 }
 
 fn field<'a>(m: &'a Value, name: &str) -> JsResult<&'a str> {
@@ -192,12 +226,9 @@ fn random(m: &Value) -> JsResult<Value> {
     }
 }
 
-fn sync(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let m = args
-        .get_or_undefined(0)
-        .to_json(ctx)?
-        .ok_or_else(|| error("missing message"))?;
-    let h = host(ctx)?;
+fn sync<'js>(h: &Host, message: &JsValue<'js>) -> JsResult<JsValue<'js>> {
+    let ctx = message.ctx();
+    let m = json(message)?;
     let value = match field(&m, "method")? {
         "html" => h.docs.borrow_mut().call(&m).map_err(error)?,
         "image" => h.images.borrow_mut().call(&m).map_err(error)?,
@@ -206,7 +237,7 @@ fn sync(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
         method @ ("load_data" | "save_data" | "delete_data" | "load_setting" | "save_setting"
         | "isLogged") => {
             let Some(value) = h.state_message(method, &m)? else {
-                return Ok(JsValue::undefined());
+                return Ok(JsValue::new_undefined(ctx.clone()));
             };
             value
         }
@@ -215,33 +246,59 @@ fn sync(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
             Value::Null
         }
         "cookie" => {
-            let url = field(&m, "url")?;
             match field(&m, "function")? {
-                "set" => h.http.set_cookies(
-                    url,
-                    &serde_json::from_value::<Vec<_>>(m["cookies"].clone()).map_err(error)?,
-                ),
-                "delete" => h.http.delete_cookies(url),
+                "clear_all" => h.http.clear_all_cookies(),
+                "set" => {
+                    let url = field(&m, "url")?;
+                    h.http
+                        .set_cookies(
+                            url,
+                            &serde_json::from_value::<Vec<_>>(m["cookies"].clone())
+                                .map_err(error)?,
+                        )
+                        .map_err(error)?;
+                }
+                "delete" => {
+                    let url = field(&m, "url")?;
+                    h.http.delete_cookies(url).map_err(error)?;
+                }
                 _ => return Err(error("unknown cookie operation")),
             }
-            .map_err(error)?;
             Value::Null
         }
         other => return Err(error(format!("unknown message {other}"))),
     };
-    JsValue::from_json(&value, ctx)
+    ctx.json_parse(value.to_string())
 }
 
-async fn asynchronous(
-    _: &JsValue,
-    args: &[JsValue],
-    cell: &RefCell<&mut Context>,
-) -> JsResult<JsValue> {
-    let m = args
-        .get_or_undefined(0)
-        .to_json(&mut cell.borrow_mut())?
-        .ok_or_else(|| error("missing message"))?;
-    let http = host(&cell.borrow())?.http.clone();
+fn schedule<'js>(
+    jobs: &Jobs<'js>,
+    host: Rc<Host>,
+    message: JsValue<'js>,
+    data: Option<JsValue<'js>>,
+) -> JsResult<Promise<'js>> {
+    let (promise, resolve, reject) = message.ctx().promise()?;
+    let deadline = jobs.budget.deadline();
+    jobs.enqueue(async move {
+        let ctx = message.ctx();
+        match asynchronous(&host, &message, data.as_ref(), deadline).await {
+            Ok(value) => resolve.call((value,)),
+            Err(JsError::Exception) => reject.call((ctx.catch(),)),
+            Err(err) => reject.call((Exception::from_message(ctx.clone(), &err.to_string())?,)),
+        }
+    });
+    Ok(promise)
+}
+
+async fn asynchronous<'js>(
+    host: &Host,
+    message: &JsValue<'js>,
+    data: Option<&JsValue<'js>>,
+    deadline: Instant,
+) -> JsResult<JsValue<'js>> {
+    let ctx = message.ctx();
+    let m = json(message)?;
+    let http = &host.http;
     match field(&m, "method")? {
         "delay" => {
             let ms = m["time"]
@@ -249,17 +306,17 @@ async fn asynchronous(
                 .unwrap_or_default()
                 .clamp(0.0, 2_147_483_647.0);
             tokio::time::sleep(Duration::from_millis(ms as u64)).await;
-            Ok(JsValue::undefined())
+            Ok(JsValue::new_undefined(ctx.clone()))
         }
         "cookie" => {
             let cookies = http.get_cookies(field(&m, "url")?).map_err(error)?;
-            JsValue::from_json(&json!(cookies), &mut cell.borrow_mut())
+            ctx.json_parse(json!(cookies).to_string())
         }
         "http" => {
             let headers = serde_json::from_value(m["headers"].clone()).map_err(error)?;
-            let data = args.get_or_undefined(1);
-            let body = (!data.is_null_or_undefined())
-                .then(|| bytes(data))
+            let body = data
+                .filter(|v| !v.is_null() && !v.is_undefined())
+                .map(bytes)
                 .transpose()?;
             let response = http
                 .send_request(
@@ -271,107 +328,111 @@ async fn asynchronous(
                 )
                 .await
                 .map_err(error)?;
-            let ctx = &mut cell.borrow_mut();
-            let result = JsValue::from_json(
-                &json!({"status":response.status,"headers":response.headers}),
-                ctx,
+            let result = Object::new(ctx.clone())?;
+            result.set("status", response.status)?;
+            result.set(
+                "headers",
+                ctx.json_parse(json!(response.headers).to_string())?,
             )?;
-            let body = match response.body {
-                HttpBody::Text(text) => JsString::from(text).into(),
-                HttpBody::Bytes(b) => buffer(b, ctx)?,
-            };
-            result
-                .as_object()
-                .ok_or_else(|| error("invalid HTTP response"))?
-                .set(js_string!("body"), body, true, ctx)?;
-            Ok(result)
+            match response.body {
+                HttpBody::Text(text) => result.set("body", text)?,
+                HttpBody::Bytes(b) => result.set("body", buffer(ctx, b)?)?,
+            }
+            Ok(result.into_value())
         }
         "compute" => {
-            let state = host(&cell.borrow())?.state.clone();
-            // Dropping the parent job must also wake an isolated compute that
-            // is awaiting a timer or I/O when the source is closed.
-            let (_cancel, closed) = tokio::sync::oneshot::channel::<()>();
+            let state = host.state.clone();
+            let http = http.clone();
+            // Dropping the native future wakes sleeping compute and also
+            // interrupts synchronous JS in its separate blocking thread.
+            let (_cancel, closed) = watch::channel(());
             let value = tokio::task::spawn_blocking(move || {
-                let host = Host::new(state, http);
-                tokio::runtime::Handle::current().block_on(async {
-                    tokio::select! {
-                        _ = closed => Err("source closed".to_owned()),
-                        result = compute(host, &m) => result.map_err(|e| e.to_string()),
-                    }
-                })
+                compute(Host::new(state, http), &m, deadline, closed)
             })
             .await
             .map_err(error)?
             .map_err(error)?;
-            JsValue::from_json(&value, &mut cell.borrow_mut())
+            ctx.json_parse(value.to_string())
         }
         _ => Err(error("unknown async message")),
     }
 }
 
-async fn compute(host: Host, m: &Value) -> JsResult<Value> {
-    let jobs = Rc::new(Jobs::default());
-    let mut ctx = jobs.context()?;
-    host.install(&mut ctx)?;
-    let script = format!("({})(...{})", field(m, "function")?, m["args"]);
-    let result = ctx.eval(Source::from_bytes(&script))?;
-    let value = if let Some(promise) = result.as_promise() {
-        let cell = RefCell::new(&mut ctx);
-        let mut running = Vec::new();
-        loop {
-            jobs.clone().run_jobs(&mut cell.borrow_mut())?;
-            match promise.state() {
-                PromiseState::Fulfilled(value) => break value,
-                PromiseState::Rejected(reason) => return Err(JsError::from_opaque(reason)),
-                PromiseState::Pending if running.is_empty() && jobs.is_idle() => {
-                    return Err(error("compute never settled"));
+fn compute(
+    host: Host,
+    m: &Value,
+    deadline: Instant,
+    mut closed: watch::Receiver<()>,
+) -> SourceJsResult<Value> {
+    let budget = Budget::new(deadline, closed.clone());
+    let context = budget.context()?;
+    context.with(|ctx| {
+        let jobs = Jobs::new(budget, deadline.saturating_duration_since(Instant::now()));
+        jobs.begin(deadline);
+        host.install(&ctx, &jobs).catch(&ctx)?;
+        let code = format!("({}\n)", field(m, "function")?);
+        let func: Function = ctx.eval(code).catch(&ctx)?;
+        let args = ctx.json_parse(m["args"].to_string()).catch(&ctx)?;
+        let args = args.into_array().ok_or_else(|| error("invalid compute arguments"))?;
+        let args = args.iter::<JsValue>().collect::<JsResult<Vec<_>>>()?;
+        let result: JsValue = func.call((Rest(args),)).catch(&ctx)?;
+        let value = if let Some(promise) = result.as_promise() {
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::select! {
+                    _ = closed.changed() => Err(SourceJsError::Stopped),
+                    () = tokio::time::sleep_until(deadline) => Err(SourceJsError::Timeout("compute")),
+                    result = jobs.settle(&ctx, promise) => result,
                 }
-                PromiseState::Pending => jobs.next(&cell, &mut running, None).await?,
-            }
-        }
-    } else {
-        result
-    };
-    Ok(value.to_json(&mut ctx)?.unwrap_or_default())
+            })?
+        } else {
+            result
+        };
+        Ok(json(&value).catch(&ctx)?)
+    })
 }
 
-fn modify_image(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let data = bytes(args.get_or_undefined(0))?;
-    let hook = args.get_or_undefined(1);
+fn modify_image<'js>(
+    host: &Host,
+    budget: &Budget,
+    data: &JsValue<'js>,
+    hook: &JsValue<'js>,
+) -> JsResult<JsValue<'js>> {
+    let data = bytes(data)?;
     let result = if let Some(script) = hook.as_string() {
-        let mut isolated = Context::default();
-        host(ctx)?.isolated().install(&mut isolated)?;
-        let code = format!(
-            "(()=>{{{}\n;return modifyImage;}})()",
-            script.to_std_string_lossy()
-        );
-        let func = isolated.eval(Source::from_bytes(&code))?;
-        transform(&data, &func, &mut isolated)?
+        // A new runtime resets QuickJS's stack guard. Bound nested string
+        // hooks independently so they can't exhaust the worker's Rust stack.
+        if host.depth >= 2 {
+            return Err(error("too many nested image hooks"));
+        }
+        let mut isolated = Host::new(host.state.clone(), host.http.clone());
+        isolated.depth = host.depth + 1;
+        let code = format!("(()=>{{{}\n;return modifyImage;}})()", script.to_string()?);
+        budget.context()?.with(|ctx| {
+            let jobs = Jobs::new(budget.clone(), Duration::ZERO);
+            let isolated = isolated.install(&ctx, &jobs).catch(&ctx).map_err(error)?;
+            let func = ctx.eval(code).catch(&ctx).map_err(error)?;
+            transform(&isolated, &data, &func)
+                .catch(&ctx)
+                .map_err(error)
+        })?
     } else {
-        transform(&data, hook, ctx)?
+        transform(host, &data, hook)?
     };
-    buffer(result, ctx)
+    buffer(hook.ctx(), result)
 }
 
-fn transform(bytes: &[u8], hook: &JsValue, ctx: &mut Context) -> JsResult<Vec<u8>> {
-    let func = hook
-        .as_callable()
-        .ok_or_else(|| error("invalid modifyImage callback"))?;
-    let key = host(ctx)?
-        .images
-        .borrow_mut()
-        .decode(bytes)
-        .map_err(error)?;
+fn transform(host: &Host, bytes: &[u8], hook: &JsValue<'_>) -> JsResult<Vec<u8>> {
     let result = (|| {
-        let input = ctx.eval(Source::from_bytes(&format!("new Image({key})")))?;
-        let output = func.call(&JsValue::undefined(), &[input], ctx)?;
-        let id = output
-            .as_object()
-            .ok_or_else(|| error("modifyImage must return an Image"))?
-            .get(js_string!("key"), ctx)?
-            .to_u32(ctx)?;
-        host(ctx)?.images.borrow().png(id as usize).map_err(error)
+        let func = hook
+            .as_function()
+            .ok_or_else(|| error("invalid modifyImage callback"))?;
+        let key = host.images.borrow_mut().decode(bytes).map_err(error)?;
+        let image: Constructor = hook.ctx().eval("Image")?;
+        let input: Object = image.construct((key,))?;
+        let output: Object = func.call((input,))?;
+        let id: u32 = output.get("key")?;
+        host.images.borrow().png(id as usize).map_err(error)
     })();
-    host(ctx)?.images.replace(Images::default());
+    host.images.replace(Images::default());
     result
 }

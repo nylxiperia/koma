@@ -19,6 +19,22 @@ pub struct SourceCapabilities {
     pub categories: bool,
     pub search: bool,
     pub downloadable: bool,
+    #[serde(default)]
+    pub account_login: bool,
+    #[serde(default)]
+    pub account_cookies: bool,
+    #[serde(default)]
+    pub account_webview: bool,
+    #[serde(default)]
+    pub favorites: bool,
+    #[serde(default)]
+    pub favorites_multi_folder: bool,
+    #[serde(default)]
+    pub favorites_modifiable: bool,
+    #[serde(default)]
+    pub favorites_can_add_folder: bool,
+    #[serde(default)]
+    pub favorites_can_delete_folder: bool,
 }
 
 /// Metadata describing an installed source (local or Venera `.js`).

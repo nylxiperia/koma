@@ -10,15 +10,17 @@ pub mod model;
 pub mod reader;
 pub mod source;
 
-pub use config::{AppConfig, FontConfig, ReadingAxis, ReadingMode, ThemeMode};
+pub use config::{
+    AppConfig, CatalogSource, FontConfig, ReadingAxis, ReadingMode, ThemeMode, ThemeStyle,
+};
 pub use error::{CoreError, CoreResult};
 pub use model::{
     CategoryCatalog, CategoryGroup, CategoryItem, CategoryOptionGroup, Chapter, ChapterId,
     ComicDetail, ComicId, ComicSummary, DownloadStatus, DownloadTask, ExploreContent,
-    ExplorePageKind, ExplorePageSpec, ExploreSection, FavoriteComic, FavoriteImage,
-    FavoriteImageId, InstalledSourceRecord, OptionChoice, PageLocation, PageRef, ReadingProgress,
-    SearchOptionGroup, SourceCatalogEntry, SourceId, SourcePageResult, SourceSettingKind,
-    SourceSettingSpec,
+    ExplorePageKind, ExplorePageSpec, ExploreSection, FavoriteComic, FavoriteFolder,
+    FavoriteFoldersResult, FavoriteImage, FavoriteImageId, InstalledSourceRecord, OptionChoice,
+    PageLocation, PageRef, ReadingProgress, SearchOptionGroup, SourceAccountSpec,
+    SourceCatalogEntry, SourceId, SourcePageResult, SourceSettingKind, SourceSettingSpec,
 };
 pub use reader::{ReaderSnapshot, ReaderState};
 pub use source::{SourceCapabilities, SourceDescriptor, SourceKind, SourceStateStore};

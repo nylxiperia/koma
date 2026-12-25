@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use directories::ProjectDirs;
+use directories::BaseDirs;
 
 use crate::error::{StorageError, StorageResult};
 
@@ -13,14 +13,10 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    /// Resolves standard per-user Windows directories (`AppData\Roaming\koma` & `AppData\Local\koma`).
+    /// Resolves Koma's unified per-user Windows data root (`%LOCALAPPDATA%\Koma`).
     pub fn discover() -> StorageResult<Self> {
-        let dirs = ProjectDirs::from("app", "koma", "koma").ok_or(StorageError::MissingAppDir)?;
-        Ok(Self {
-            config_dir: dirs.config_dir().to_path_buf(),
-            data_dir: dirs.data_local_dir().to_path_buf(),
-            cache_dir: dirs.cache_dir().to_path_buf(),
-        })
+        let base = BaseDirs::new().ok_or(StorageError::MissingAppDir)?;
+        Ok(Self::under_root(base.data_local_dir().join("Koma")))
     }
 
     /// Creates an isolated path set rooted at a custom directory (useful for tests or portable mode).

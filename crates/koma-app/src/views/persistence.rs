@@ -10,31 +10,31 @@ use crate::{
 };
 use gpui::{Context, Task, prelude::*};
 use koma_core::{
-    ComicId, ComicSummary, FavoriteComic, FavoriteImage, FavoriteImageId, ReadingMode,
-    ReadingProgress, model::PageId,
+    ComicId, FavoriteImage, FavoriteImageId, ReadingMode, ReadingProgress, model::PageId,
 };
-use koma_storage::{AppPaths, LibraryDb, StorageResult};
+use koma_storage::{AppPaths, DiskCache, DiskCacheStats, LibraryDb, StorageResult};
 
 use super::AppShell;
 
 #[derive(Default)]
 pub(super) struct Persistence {
+    pub(super) disk_cache: Option<Arc<DiskCache>>,
+    pub(super) cache_stats: Option<DiskCacheStats>,
+    cache_job: Option<Task<()>>,
     download_worker: Option<std::thread::JoinHandle<()>>,
     db: Arc<OnceLock<Result<LibraryDb, String>>>,
     pub(super) pending: Option<Task<()>>,
-    pub(super) export: Option<Task<()>>,
     debounce: Option<Task<()>>,
     next_progress_gen: u64,
     dirty_progress: HashMap<ComicId, u64>,
-    pub(super) error: Option<String>,
-    comics: HashMap<ComicId, PendingFavorite>,
+    pub(super) notice: Option<String>,
     pub(super) saving: HashSet<PageId>,
     pub(super) removing: HashSet<FavoriteImageId>,
 }
 
 struct LibrarySnapshot {
+    disk_cache: StorageResult<DiskCache>,
     downloads: anyhow::Result<Started>,
-    comics: StorageResult<Vec<FavoriteComic>>,
     sources: anyhow::Result<(SourceManager, Vec<koma_core::InstalledSourceRecord>)>,
     modes: StorageResult<HashMap<ComicId, ReadingMode>>,
     progress: StorageResult<Vec<ReadingProgress>>,
@@ -67,22 +67,6 @@ fn same_position(old: &ReadingProgress, current: &ReadingProgress) -> bool {
     old.chapter_id == current.chapter_id
         && old.page_index == current.page_index
         && (old.scroll_fraction - current.scroll_fraction).abs() < f32::EPSILON
-}
-
-// Optimistic toggles can arrive faster than SQLite acknowledgements.
-struct PendingFavorite {
-    confirmed: bool,
-    remaining: usize,
-}
-
-impl PendingFavorite {
-    fn complete(&mut self, saved: Option<bool>) -> Option<bool> {
-        if let Some(value) = saved {
-            self.confirmed = value;
-        }
-        self.remaining -= 1;
-        (self.remaining == 0).then_some(self.confirmed)
-    }
 }
 
 pub(crate) fn timestamp() -> i64 {
@@ -122,11 +106,57 @@ impl Persistence {
 
     pub(super) fn report(&mut self, message: String) {
         eprintln!("{message}");
-        self.error = Some(message);
+        self.notice = Some(message);
     }
 }
 
 impl AppShell {
+    pub(super) fn clear_image_cache(&mut self, cx: &mut Context<Self>) {
+        self.media.reset(self.config.decode_cache_mib, cx);
+        self.update_cache(true, cx);
+        cx.notify();
+    }
+
+    pub(super) fn refresh_cache_stats(&mut self, cx: &mut Context<Self>) {
+        self.update_cache(false, cx);
+    }
+
+    fn update_cache(&mut self, clear: bool, cx: &mut Context<Self>) {
+        let Some(cache) = self.persistence.disk_cache.clone() else {
+            return;
+        };
+        // Serialize stats reads with clears, including rapid navigation back to Settings.
+        let previous = self.persistence.cache_job.take();
+        self.persistence.cache_job = Some(cx.spawn(async move |shell, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let result = cx
+                .background_spawn(async move {
+                    if clear {
+                        cache.clear()?;
+                    }
+                    cache.stats()
+                })
+                .await;
+            if let Err(error) = shell.update(cx, |shell, cx| {
+                if clear {
+                    // Discard any reads that raced the background disk clear.
+                    shell.media.reset(shell.config.decode_cache_mib, cx);
+                }
+                match result {
+                    Ok(stats) => shell.persistence.cache_stats = Some(stats),
+                    Err(error) => shell
+                        .persistence
+                        .report(format!("图片缓存操作失败。{error}")),
+                }
+                cx.notify();
+            }) {
+                eprintln!("Updating image cache stats: {error}");
+            }
+        }));
+    }
+
     // The final Venera handle joins its JS worker. Release it and the SQLite
     // connection on a background thread after the shutdown write barrier.
     pub fn close_services(&mut self, cx: &mut Context<Self>) -> Task<()> {
@@ -137,19 +167,26 @@ impl AppShell {
         let db = std::mem::take(&mut self.persistence.db);
         let sources = self.sources.take();
         self.media
-            .set_sources(None, self.config.decode_cache_mib, cx);
+            .set_sources(None, None, self.config.decode_cache_mib, cx);
+        let cache = self.persistence.disk_cache.take();
+        let cache_job = self.persistence.cache_job.take();
         cx.background_spawn(async move {
+            if let Some(job) = cache_job {
+                job.await;
+            }
             if let Some(worker) = worker
                 && worker.join().is_err()
             {
                 eprintln!("Download worker terminated unexpectedly");
             }
-            drop((sources, db));
+            drop((sources, db, cache));
         })
     }
 
     pub(super) fn start_database(&mut self, paths: &AppPaths, cx: &mut Context<Self>) {
         let db_path = paths.library_db();
+        let cache_dir = paths.cache_dir.clone();
+        let max_bytes = u64::from(self.config.disk_cache_mib) * 1024 * 1024;
         let images_dir = paths.favorite_images_dir();
         let sources_dir = paths.sources_dir();
         let downloads_dir = paths.downloads_dir();
@@ -168,12 +205,12 @@ impl AppShell {
                                     Ok((manager, records))
                                 });
                             LibrarySnapshot {
+                                disk_cache: DiskCache::open(cache_dir, max_bytes),
                                 downloads: DownloadManager::start(
                                     db.clone(),
                                     &downloads_dir,
                                     sources.as_ref().ok().map(|(manager, _)| manager.clone()),
                                 ),
-                                comics: db.list_favorite_comics(),
                                 sources,
                                 modes: db.list_all_comic_reading_modes(),
                                 progress: db.list_all_reading_progress(),
@@ -198,6 +235,15 @@ impl AppShell {
     }
 
     fn merge_library(&mut self, snapshot: LibrarySnapshot, cx: &mut Context<Self>) {
+        match snapshot.disk_cache {
+            Ok(cache) => {
+                self.persistence.disk_cache = Some(Arc::new(cache));
+                if matches!(self.history.current(), crate::router::Route::Settings) {
+                    self.refresh_cache_stats(cx);
+                }
+            }
+            Err(error) => self.persistence.report(format!("磁盘缓存不可用。{error}")),
+        }
         match snapshot.downloads {
             Ok(Started {
                 manager,
@@ -213,6 +259,17 @@ impl AppShell {
                                 let Some(manager) = &mut shell.downloads else {
                                     return;
                                 };
+                                if let crate::downloads::Update::Changed(task, _) = &update
+                                    && let Some(error) = &task.error
+                                {
+                                    shell.toast.show(
+                                        format!(
+                                            "{} · {}。{error}",
+                                            task.comic_title, task.chapter_title
+                                        ),
+                                        cx,
+                                    );
+                                }
                                 match manager.apply(update) {
                                     Ok(Some(dir)) => {
                                         for tile in shell.media.invalidate_local_dir(&dir) {
@@ -237,22 +294,6 @@ impl AppShell {
         match snapshot.sources {
             Ok((manager, records)) => self.restore_sources(manager, records, cx),
             Err(e) => self.persistence.report(format!("漫画源初始化失败。{e}")),
-        }
-        match snapshot.comics {
-            Ok(comics) => {
-                for comic in comics {
-                    let id = comic.summary.id.clone();
-                    if let Some(pending) = self.persistence.comics.get_mut(&id) {
-                        pending.confirmed = true;
-                    } else {
-                        self.favorite_comic_ids.insert(id);
-                        self.favorite_comics.push(comic);
-                    }
-                }
-            }
-            Err(error) => self
-                .persistence
-                .report(format!("无法读取收藏漫画。{error}")),
         }
         match snapshot.modes {
             Ok(modes) => {
@@ -345,63 +386,6 @@ impl AppShell {
         }));
     }
 
-    pub(super) fn toggle_comic(&mut self, summary: ComicSummary, cx: &mut Context<Self>) {
-        let id = summary.id.clone();
-        let favorite = !self.favorite_comic_ids.contains(&id);
-        self.persistence
-            .comics
-            .entry(id.clone())
-            .or_insert(PendingFavorite {
-                confirmed: !favorite,
-                remaining: 0,
-            })
-            .remaining += 1;
-        let entry = FavoriteComic {
-            summary,
-            added_at_unix: timestamp(),
-            group_name: None,
-        };
-        self.set_favorite(&entry, favorite);
-        let saved_entry = entry.clone();
-        cx.notify();
-        self.write_db(
-            cx,
-            "更新漫画收藏",
-            move |db| {
-                if favorite {
-                    db.add_favorite_comic(&saved_entry)?;
-                } else {
-                    db.remove_favorite_comic(&saved_entry.summary.id)?;
-                }
-                Ok(favorite)
-            },
-            move |shell, result, _| {
-                if let Some(pending) = shell.persistence.comics.get_mut(&id)
-                    && let Some(confirmed) = pending.complete(result)
-                {
-                    shell.persistence.comics.remove(&id);
-                    shell.set_favorite(&entry, confirmed);
-                }
-            },
-        );
-    }
-
-    fn set_favorite(&mut self, entry: &FavoriteComic, favorite: bool) {
-        let id = &entry.summary.id;
-        let changed = if favorite {
-            self.favorite_comic_ids.insert(id.clone())
-        } else {
-            self.favorite_comic_ids.remove(id)
-        };
-        if changed {
-            if favorite {
-                self.favorite_comics.insert(0, entry.clone());
-            } else {
-                self.favorite_comics.retain(|comic| &comic.summary.id != id);
-            }
-        }
-    }
-
     fn record_progress(&mut self, progress: ReadingProgress) {
         self.persistence.mark_dirty(progress.comic_id.clone());
         self.reading_progress
@@ -477,6 +461,63 @@ mod tests {
             scroll_fraction: 0.25,
             updated_at_unix: 1,
         }
+    }
+
+    #[test]
+    fn settings_refresh_and_clear_both_cache_layers() -> anyhow::Result<()> {
+        use koma_core::{AppConfig, PageLocation};
+        use koma_storage::ConfigStore;
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths::under_root(root.path());
+        paths.ensure_all()?;
+        let file = root.path().join("page.png");
+        image::RgbaImage::new(2, 2).save(&file)?;
+        let page = PageLocation::LocalFile {
+            path: file.to_string_lossy().into_owned(),
+        };
+        DiskCache::open(&paths.cache_dir, 4096)?.put("sample", b"abc")?;
+        gpui_platform::headless().run(move |cx| {
+            let store = ConfigStore::new(paths.config_file());
+            let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
+            cx.spawn(async move |cx| {
+                if let Some(startup) = shell.update(cx, |s, _| s.persistence.pending.take()) {
+                    startup.await;
+                }
+                let stats = shell.update(cx, |s, cx| {
+                    s.history.navigate(crate::router::Route::Settings);
+                    s.load_route(cx);
+                    s.persistence.cache_job.take()
+                });
+                if let Some(stats) = stats {
+                    stats.await;
+                }
+                let clear = shell.update(cx, |s, cx| {
+                    assert_eq!(
+                        s.persistence.cache_stats.map(|stats| stats.total_bytes),
+                        Some(3)
+                    );
+                    s.media.mount_local_page(page.clone());
+                    assert!(matches!(s.media.get(&page), Some(Ok(_))));
+                    s.clear_image_cache(cx);
+                    assert!(s.media.get(&page).is_none());
+                    // A frame can repopulate L1 before the clear completion runs.
+                    s.media.mount_local_page(page.clone());
+                    assert!(s.media.get(&page).is_some());
+                    s.persistence.cache_job.take()
+                });
+                if let Some(clear) = clear {
+                    clear.await;
+                }
+                shell.update(cx, |s, _| {
+                    assert!(s.media.get(&page).is_none());
+                    assert_eq!(s.persistence.cache_stats, Some(DiskCacheStats::default()));
+                });
+                shell.update(cx, AppShell::close_services).await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        Ok(())
     }
 
     #[test]
@@ -565,7 +606,7 @@ mod tests {
             }
         });
         persistence.complete_progress(result);
-        assert!(persistence.error.is_some());
+        assert!(persistence.notice.is_some());
         let retry = persistence.progress_batch(&positions);
         assert_eq!(retry.len(), 1);
         assert_eq!(retry[0].1, progress("first", 2));
@@ -588,16 +629,5 @@ mod tests {
         assert_eq!(latest[0].1.page_index, 2);
         persistence.complete_progress(write_progress(latest, |_| Ok(())));
         assert!(persistence.dirty_progress.is_empty());
-    }
-
-    #[test]
-    fn failed_rapid_toggles_revert_to_last_confirmed_favorite() {
-        let mut pending = PendingFavorite {
-            confirmed: false,
-            remaining: 3,
-        };
-        assert_eq!(pending.complete(Some(true)), None);
-        assert_eq!(pending.complete(None), None);
-        assert_eq!(pending.complete(None), Some(true));
     }
 }

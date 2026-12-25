@@ -1,12 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use gpui::{
-    Entity, FocusHandle, KeyDownEvent, Task, UniformListScrollHandle, Window, div, prelude::*, px,
-    rems,
+    Entity, FocusHandle, KeyDownEvent, ScrollHandle, Task, UniformListScrollHandle, Window, div,
+    prelude::*, px, rems,
 };
 use koma_core::{
-    AppConfig, ChapterId, ComicDetail, ComicId, FavoriteComic, FavoriteImage, ReadingMode,
-    ReadingProgress,
+    AppConfig, ChapterId, ComicDetail, ComicId, FavoriteImage, ReadingMode, ReadingProgress,
 };
 use koma_storage::{AppPaths, ConfigStore};
 
@@ -36,29 +35,39 @@ pub struct AppShell {
     pub(super) sources: Option<SourceManager>,
     pub(super) downloads: Option<DownloadManager>,
     pub(super) explore: Explore,
+    pub(super) downloads_scroll: ScrollHandle,
+    pub(super) detail_scroll: ScrollHandle,
+    pub(crate) toast: ui::Toast,
+    pub(super) focus_dialog: bool,
+    pub(super) dialog_gen: u64,
+    pub(super) dialog_epoch: Option<i64>,
+    pub(super) dialog_buttons: Vec<FocusHandle>,
+    pub(super) dialog: Option<super::dialogs::Dialog>,
+    pub(super) dropdown: super::dropdown::Dropdown,
+    pub(super) images_dir: std::path::PathBuf,
     pub(super) chapter_group: usize,
     pub(super) chapter_scroll: UniformListScrollHandle,
     pub(super) chapter_top: usize,
     pub(super) highlighted_chapter: Option<ChapterId>,
     pub(super) chapter_input: Entity<Input>,
     pub(super) page_input: Entity<Input>,
-    pub(super) favorite_comics: Vec<FavoriteComic>,
     pub(super) detail: Option<ComicDetail>,
     pub(super) reader: Option<ReaderView>,
+    pub(super) mode_menu: super::mode_picker::ModeMenu,
+    pub(super) mode_focus: FocusHandle,
+    pub(super) mode_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    mode_listeners: Option<[gpui::Subscription; 2]>,
     pub(super) opening: Option<Task<()>>,
     pub(super) waiting_for_source: Option<(ComicId, OpenTarget)>,
-    pub(super) open_error: Option<String>,
     pub(crate) media: MediaWindow,
     pub(super) installed_fonts: Vec<String>,
     pub(super) settings: pages::SettingsState,
-    pub(super) favorite_comic_ids: HashSet<ComicId>,
     pub(super) comic_reading_modes: HashMap<ComicId, ReadingMode>,
     pub(super) reading_progress: HashMap<ComicId, ReadingProgress>,
     pub(super) favorite_images: Vec<FavoriteImage>,
     pub(super) gallery: Gallery,
     pub(super) persistence: Persistence,
     pending_save: Option<Task<()>>,
-    save_error: Option<String>,
 }
 
 impl AppShell {
@@ -70,25 +79,37 @@ impl AppShell {
     ) -> Self {
         let installed_fonts = cx.text_system().all_font_names();
         let mut shell = Self {
-            media: MediaWindow::new(config.decode_cache_mib, None),
+            media: MediaWindow::new(config.decode_cache_mib, None, None),
             sources: None,
             downloads: None,
             explore: Explore::default(),
+            downloads_scroll: ScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
+            toast: ui::Toast::default(),
+            focus_dialog: false,
+            dialog_gen: 0,
+            dialog_epoch: None,
+            dialog_buttons: Vec::new(),
+            dialog: None,
+            dropdown: super::dropdown::Dropdown::default(),
+            images_dir: paths.favorite_images_dir(),
             chapter_group: 0,
             chapter_scroll: UniformListScrollHandle::new(),
             chapter_top: 0,
             highlighted_chapter: None,
             chapter_input: Input::new(String::new(), cx),
             page_input: Input::new(String::new(), cx),
-            favorite_comics: Vec::new(),
             refresh_spin_gen: 0,
             refresh_spinning: false,
             library: Library::default(),
             detail: None,
             reader: None,
+            mode_menu: super::mode_picker::ModeMenu::Closed,
+            mode_focus: cx.focus_handle(),
+            mode_bounds: std::rc::Rc::default(),
+            mode_listeners: None,
             opening: None,
             waiting_for_source: None,
-            open_error: None,
             config,
             store,
             history: NavigationHistory::default(),
@@ -97,14 +118,12 @@ impl AppShell {
             focus_handle: cx.focus_handle(),
             settings: pages::SettingsState::new(cx, &installed_fonts),
             installed_fonts,
-            favorite_comic_ids: HashSet::new(),
             comic_reading_modes: HashMap::new(),
             reading_progress: HashMap::new(),
             favorite_images: Vec::new(),
             gallery: Gallery::default(),
             persistence: Persistence::default(),
             pending_save: None,
-            save_error: None,
         };
         shell.start_database(paths, cx);
         if !shell.config.library_roots.is_empty() {
@@ -117,7 +136,7 @@ impl AppShell {
         self.focus_handle.clone()
     }
 
-    pub fn take_pending_saves(&mut self, cx: &mut Context<Self>) -> [Option<Task<()>>; 4] {
+    pub fn take_pending_saves(&mut self, cx: &mut Context<Self>) -> [Option<Task<()>>; 3] {
         if let Some(manager) = &self.downloads {
             manager.pause_all();
         }
@@ -125,7 +144,6 @@ impl AppShell {
         [
             self.pending_save.take(),
             self.persistence.pending.take(),
-            self.persistence.export.take(),
             self.explore.mutation.take(),
         ]
     }
@@ -151,9 +169,8 @@ impl AppShell {
                 format!("设置未保存，下次更改时将重试。{error}")
             });
             if let Err(error) = shell.update(cx, |shell, cx| {
-                if shell.save_error != message {
-                    shell.save_error = message;
-                    cx.notify();
+                if let Some(message) = message {
+                    shell.toast.show(message, cx);
                 }
             }) {
                 eprintln!("Could not update save status: {error}");
@@ -216,16 +233,20 @@ impl AppShell {
     pub(super) fn dismiss_overlays(&mut self) {
         self.refresh_spinning = false;
         self.context_menu.dismiss();
+        self.mode_menu.dismiss();
         self.library.managing = false;
         self.settings.close_picker();
         self.settings.clear_tab_section();
-        self.explore.picker_open = false;
+        self.dropdown.open = None;
+        self.dialog_gen += 1;
+        self.dialog = None;
         self.settings.sources.reset();
         self.gallery.lightbox = None;
         self.sidebar_drag = None;
+        self.detail_scroll.set_offset(gpui::Point::default());
     }
 
-    fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_overlays();
         window.focus(&self.focus_handle, cx);
         self.load_route(cx);
@@ -234,7 +255,6 @@ impl AppShell {
     pub(super) fn load_route(&mut self, cx: &mut Context<Self>) {
         self.opening = None;
         self.waiting_for_source = None;
-        self.open_error = None;
         self.flush_progress(cx);
         self.reader = None;
         if let Route::Reader {
@@ -270,6 +290,14 @@ impl AppShell {
                 self.detail = None;
                 self.start_exploring(cx);
             }
+            Route::Favorites => {
+                self.detail = None;
+                self.start_favorites(cx);
+            }
+            Route::Settings => {
+                self.detail = None;
+                self.refresh_cache_stats(cx);
+            }
             _ => self.detail = None,
         }
         cx.notify();
@@ -278,7 +306,27 @@ impl AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = ThemePalette::from(self.config.theme);
+        self.mode_listeners.get_or_insert_with(|| {
+            [
+                cx.on_focus_out(&self.mode_focus, window, |shell, _, _, cx| {
+                    if shell.mode_menu.dismiss() {
+                        cx.notify();
+                    }
+                }),
+                cx.observe_window_activation(window, |shell, window, cx| {
+                    if !window.is_window_active() && shell.mode_menu.dismiss() {
+                        cx.notify();
+                    }
+                }),
+            ]
+        });
+        if std::mem::take(&mut self.focus_dialog) {
+            self.cycle_dialog_focus(false, window, cx);
+        }
+        if let Some(message) = self.persistence.notice.take() {
+            self.toast.show(message, cx);
+        }
+        let palette = ThemePalette::resolve(self.config.theme_style, self.config.theme);
         window.set_rem_size(px(self.config.font.base_size_px));
         let reading = matches!(self.history.current(), Route::Reader { .. });
         if !reading {
@@ -340,35 +388,6 @@ impl Render for AppShell {
                         )
                     })
                 },
-            )
-            .when_some(
-                self.persistence
-                    .error
-                    .clone()
-                    .or_else(|| self.save_error.clone()),
-                |el, message| {
-                    el.child(
-                        div()
-                            .id("save-error")
-                            .occlude()
-                            .text_size(rems(TEXT_CONTROL))
-                            .on_click(cx.listener(|shell, _, _, cx| {
-                                if shell.persistence.error.take().is_none() {
-                                    shell.save_error = None;
-                                }
-                                cx.notify();
-                            }))
-                            .absolute()
-                            .bottom_0()
-                            .w_full()
-                            .max_h(px(112.))
-                            .overflow_y_scroll()
-                            .px(px(28.))
-                            .py(px(10.))
-                            .bg(palette.surface)
-                            .child(message),
-                    )
-                },
             );
 
         div()
@@ -381,6 +400,30 @@ impl Render for AppShell {
             .text_size(rems(TEXT_BODY))
             .when_some(self.config.font.ui_family.clone(), Styled::font_family)
             .capture_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                if shell.dialog.is_some() {
+                    if event.keystroke.key == "escape" {
+                        shell.dismiss_dialog(window, cx);
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "tab" {
+                        shell.cycle_dialog_focus(event.keystroke.modifiers.shift, window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if event.keystroke.key == "escape" && shell.dropdown.open.is_some() {
+                    shell.dropdown.open = None;
+                    window.focus(&shell.focus_handle(), cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape" && shell.mode_menu.dismiss() {
+                    window.focus(&shell.focus_handle(), cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if shell.page_input.read(cx).is_focused(window) {
                     return;
                 }
@@ -402,12 +445,6 @@ impl Render for AppShell {
                     shell.library.managing = false;
                     cx.stop_propagation();
                     cx.notify();
-                } else if matches!(shell.history.current(), Route::Library)
-                    && event.keystroke.modifiers.control
-                    && event.keystroke.key.eq_ignore_ascii_case("o")
-                {
-                    shell.choose_paths(!event.keystroke.modifiers.shift, cx);
-                    cx.stop_propagation();
                 } else if shell.gallery.lightbox.is_some() {
                     shell.gallery_key(event, cx);
                 } else if matches!(shell.history.current(), Route::Reader { .. }) {
@@ -415,6 +452,9 @@ impl Render for AppShell {
                 }
             }))
             .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
+                if shell.dialog.is_some() {
+                    return;
+                }
                 if let Some(chosen) = shell.settings.handle_key(&event.keystroke, window, cx) {
                     let family = chosen.into_option();
                     shell.change_config(cx, |config| config.font.ui_family = family);
@@ -451,6 +491,11 @@ impl Render for AppShell {
             .when(self.context_menu.is_open(), |el| {
                 el.child(self.context_menu.overlay(palette, cx))
             })
+            .when(self.settings.sources.is_dragging(), |el| {
+                el.children(self.source_drag_overlay(palette, cx))
+            })
+            .children(self.dialog_view(palette, window, cx))
+            .children(self.toast.render(palette, cx))
     }
 }
 
@@ -625,7 +670,6 @@ mod tests {
                 }
                 let pending =
                     shell.update(cx, |s, cx| {
-                        assert!(s.open_error.is_none(), "{:?}", s.open_error);
                         assert_eq!(
                             s.reader.as_ref().map(ReaderView::mode),
                             Some(ReadingMode::VerticalContinuous)
