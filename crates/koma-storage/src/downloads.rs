@@ -1,14 +1,17 @@
 //! The database and manifest are untrusted inputs. Only derived paths may be used.
 use std::{
     fs::{self, File},
-    io::{self, ErrorKind, Write},
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
 };
 
 use koma_core::{Chapter, ChapterId, ComicId, DownloadStatus, DownloadTask, PageLocation, PageRef};
 use serde::{Deserialize, Serialize};
 
-use crate::{content_hash_hex, library_db::image_extension};
+use crate::{
+    content_hash_hex,
+    fs_util::{IMAGE_EXTENSIONS, WriteMode, image_extension, write_atomic},
+};
 
 const MANIFEST: &str = "manifest.json";
 
@@ -68,7 +71,7 @@ fn segments(comic: &ComicId, chapter: &ChapterId) -> [String; 3] {
     })
 }
 
-fn regular(path: &Path) -> io::Result<bool> {
+fn regular_non_empty(path: &Path) -> io::Result<bool> {
     match path.symlink_metadata() {
         Ok(m) if m.is_file() && path.canonicalize()? == path => Ok(m.len() > 0),
         Ok(_) => Err(invalid()),
@@ -78,7 +81,7 @@ fn regular(path: &Path) -> io::Result<bool> {
 }
 
 fn matches_hash(path: &Path, hash: &str) -> io::Result<bool> {
-    if hash.is_empty() || !regular(path)? {
+    if hash.is_empty() || !regular_non_empty(path)? {
         return Ok(false);
     }
     let mut hasher = blake3::Hasher::new();
@@ -86,26 +89,15 @@ fn matches_hash(path: &Path, hash: &str) -> io::Result<bool> {
     Ok(hasher.finalize().to_hex().as_str() == hash)
 }
 
-fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let temp = dir.join(format!("{name}.part"));
-    let target = dir.join(name);
-    // Never truncate an existing link. A previous process may have left a part.
-    if let Err(e) = fs::remove_file(&temp)
+fn write_download(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    // Older downloads can leave this staging name behind. Unlink it without
+    // opening or truncating it, even if it is a link.
+    if let Err(e) = fs::remove_file(dir.join(format!("{name}.part")))
         && e.kind() != ErrorKind::NotFound
     {
         return Err(e);
     }
-    let mut file = File::create_new(&temp)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    // std::fs::rename replaces the destination on Windows and Unix.
-    if let Err(e) = written.and_then(|()| fs::rename(&temp, target)) {
-        if let Err(cleanup) = fs::remove_file(temp) {
-            eprintln!("Cleaning up download: {cleanup}");
-        }
-        return Err(e);
-    }
-    Ok(())
+    write_atomic(&dir.join(name), bytes, WriteMode::ReplaceSynced)
 }
 
 fn page_name(index: usize, extension: &str) -> String {
@@ -114,11 +106,7 @@ fn page_name(index: usize, extension: &str) -> String {
 
 fn valid_name(index: usize, name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, ext)| {
-        matches!(
-            ext,
-            "jpg" | "jpeg" | "png" | "webp" | "avif" | "jxl" | "gif" | "bmp" | "img"
-        )
-            && name == page_name(index, ext)
+        (ext == "img" || IMAGE_EXTENSIONS.contains(&ext)) && name == page_name(index, ext)
     })
 }
 
@@ -170,7 +158,7 @@ impl DownloadStore {
 
     fn read_manifest(dir: &Path, task: &DownloadTask) -> io::Result<Option<ChapterFiles>> {
         let path = dir.join(MANIFEST);
-        if !regular(&path)? {
+        if !regular_non_empty(&path)? {
             return Ok(None);
         }
         let bytes = fs::read(path)?;
@@ -191,7 +179,7 @@ impl DownloadStore {
         self.completed_chapter(task).map(|(_, pages)| pages)
     }
 
-    pub fn completed_chapter(&self, task: &DownloadTask) -> io::Result<(Chapter, Vec<PageRef>)> {
+    fn completed_manifest(&self, task: &DownloadTask) -> io::Result<(PathBuf, ChapterFiles)> {
         if task.status != DownloadStatus::Completed
             || task.total_pages == 0
             || task.completed_pages != task.total_pages
@@ -204,8 +192,27 @@ impl DownloadStore {
                 m.completed
                     && m.pages.len() == task.total_pages
                     && m.hashes.len() == task.total_pages
+                    && m.hashes
+                        .iter()
+                        .all(|hash| blake3::Hash::from_hex(hash).is_ok())
             })
             .ok_or_else(invalid)?;
+        Ok((dir, files))
+    }
+
+    /// Check availability for listings. Reading still requires full hash verification.
+    pub fn completed_chapter_fast(&self, task: &DownloadTask) -> io::Result<Chapter> {
+        let (dir, files) = self.completed_manifest(task)?;
+        for name in &files.pages {
+            if !regular_non_empty(&dir.join(name))? {
+                return Err(invalid());
+            }
+        }
+        Ok(files.chapter())
+    }
+
+    pub fn completed_chapter(&self, task: &DownloadTask) -> io::Result<(Chapter, Vec<PageRef>)> {
+        let (dir, files) = self.completed_manifest(task)?;
         let pages = files
             .pages
             .iter()
@@ -310,7 +317,7 @@ impl DownloadStore {
         }
         let dir = self.checked_dir(task)?;
         let name = page_name(index, image_extension(bytes, None));
-        atomic_write(&dir, &name, bytes)?;
+        write_download(&dir, &name, bytes)?;
         files.pages[index] = name;
         files.hashes[index] = content_hash_hex(bytes);
         files.commit(&dir)
@@ -329,7 +336,7 @@ impl ChapterFiles {
         self.completed = !self.pages.is_empty()
             && self.hashes.len() == self.pages.len()
             && self.hashes.iter().all(|h| !h.is_empty());
-        atomic_write(
+        write_download(
             dir,
             MANIFEST,
             &serde_json::to_vec(self).map_err(io::Error::other)?,

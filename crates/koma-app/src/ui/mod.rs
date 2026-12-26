@@ -7,6 +7,8 @@ mod scrollbar;
 mod sidebar;
 mod topbar;
 
+use std::{cell::RefCell, collections::HashMap};
+
 use gpui::{
     App, BoxShadow, ClickEvent, Div, ElementId, Rgba, Role, SharedString, Stateful, Svg, Window,
     div, prelude::*, px, rems, svg,
@@ -22,6 +24,8 @@ pub(crate) use topbar::refresh_button;
 pub use topbar::topbar;
 
 pub(crate) const CONTROL_HEIGHT: gpui::Pixels = px(28.);
+pub(crate) const TOPBAR_HEIGHT: f32 = 36.;
+pub(crate) const SIDEBAR_COLLAPSED_WIDTH: f32 = 52.;
 
 /// Shared floating surface for selectors and contextual actions.
 pub fn popover(id: &'static str, palette: ThemePalette) -> Stateful<Div> {
@@ -106,14 +110,33 @@ pub fn icon(path: &str, color: Rgba, size: f32) -> Svg {
 }
 
 fn stroke_icon(path: &str, color: Rgba, size: f32, stroke: f32) -> Svg {
-    let data = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+    thread_local! {
+        static CACHE: RefCell<HashMap<(String, u32), Vec<u8>>> = RefCell::new(HashMap::new());
+    }
+    let stroke_bits = stroke.to_bits();
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let bytes = if let Some(bytes) = cache
+            .iter()
+            .find(|((p, s), _)| p == path && *s == stroke_bits)
+            .map(|(_, bytes)| bytes)
+        {
+            bytes.as_slice()
+        } else {
+            let data = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
             stroke="black" stroke-width="{stroke}" stroke-linecap="round" stroke-linejoin="round">
             <path d="{path}"/></svg>"#
-    );
-    svg()
-        .data(data.as_bytes())
-        .size(px(size))
-        .flex_none()
-        .text_color(color)
+            );
+            cache
+                .entry((path.to_owned(), stroke_bits))
+                .or_insert_with(|| data.into_bytes())
+                .as_slice()
+        };
+        svg()
+            .data(bytes)
+            .size(px(size))
+            .flex_none()
+            .text_color(color)
+    })
 }

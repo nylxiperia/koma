@@ -1,12 +1,60 @@
-use std::ops::Range;
+use std::{cell::Cell, ops::Range};
 
-use gpui::{Div, ScrollHandle, div, prelude::*, px};
+use gpui::{Div, ScrollHandle, div, prelude::*, px, rems};
 
 use super::AppShell;
+use crate::theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette};
+use koma_core::PageLocation;
 
 pub(super) const CARD_WIDTH: f32 = 152.;
 const COLUMN_GAP: f32 = 24.;
 const ROW_GAP: f32 = 28.;
+
+pub(super) fn card_metrics(base_size_px: f32) -> (f32, f32) {
+    let line = (base_size_px * 1.4).ceil();
+    (line, (CARD_WIDTH * 1.4).ceil() + 12. + 2. * line)
+}
+
+impl AppShell {
+    pub(super) fn comic_card(
+        &self,
+        button: gpui::Stateful<Div>,
+        cover: Option<&PageLocation>,
+        title: String,
+        subtitle: Option<String>,
+        (line, height): (f32, f32),
+        palette: ThemePalette,
+    ) -> gpui::AnyElement {
+        button
+            .flex_col()
+            .items_start()
+            .rounded(px(10.))
+            .w(px(CARD_WIDTH))
+            .h(px(height))
+            .line_height(px(line))
+            .gap(px(4.))
+            .child(self.cover(cover, CARD_WIDTH, palette))
+            .child(
+                div()
+                    .mt(px(4.))
+                    .w_full()
+                    .truncate()
+                    .text_size(rems(TEXT_BODY))
+                    .child(title),
+            )
+            .when_some(subtitle, |el, label| {
+                el.child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_color(palette.muted)
+                        .text_size(rems(TEXT_CONTROL))
+                        .child(label),
+                )
+            })
+            .into_any_element()
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct GridViewport {
@@ -15,11 +63,40 @@ struct GridViewport {
     top: f32,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct GridWindowKey {
+    columns: usize,
+    start: usize,
+    end: usize,
+    before: f32,
+    after: f32,
+}
+
+#[derive(Clone, Copy)]
+struct LastLayout {
+    count: usize,
+    height: f32,
+    shared: bool,
+    window: GridWindowKey,
+}
+
 pub(super) struct GridWindow {
     columns: usize,
     pub(super) cards: Range<usize>,
     before: f32,
     after: f32,
+}
+
+impl GridWindow {
+    fn key(&self) -> GridWindowKey {
+        GridWindowKey {
+            columns: self.columns,
+            start: self.cards.start,
+            end: self.cards.end,
+            before: self.before,
+            after: self.after,
+        }
+    }
 }
 
 impl GridViewport {
@@ -66,6 +143,7 @@ impl GridViewport {
 pub(super) struct Grid {
     pub scroll: ScrollHandle,
     viewport: GridViewport,
+    last: Cell<Option<LastLayout>>,
 }
 
 impl Grid {
@@ -77,13 +155,29 @@ impl Grid {
     }
 
     pub fn visible(&self, count: usize, height: f32) -> GridWindow {
-        self.viewport
-            .visible(count, -f32::from(self.scroll.offset().y), height)
+        let window = self
+            .viewport
+            .visible(count, -f32::from(self.scroll.offset().y), height);
+        self.last.set(Some(LastLayout {
+            count,
+            height,
+            shared: false,
+            window: window.key(),
+        }));
+        window
     }
 
     pub fn visible_section(&self, count: usize, height: f32) -> GridWindow {
-        self.viewport
-            .window(count, -f32::from(self.scroll.offset().y), height, true)
+        let window = self
+            .viewport
+            .window(count, -f32::from(self.scroll.offset().y), height, true);
+        self.last.set(Some(LastLayout {
+            count,
+            height,
+            shared: true,
+            window: window.key(),
+        }));
+        window
     }
 
     // The last child is the grid, below any filter, manager or status text.
@@ -103,6 +197,7 @@ impl Grid {
         select: impl Fn(&mut AppShell) -> Option<&mut Self> + Copy + 'static,
     ) -> Div {
         let viewport = self.viewport;
+        let last = self.last.get();
         let scroll = self.scroll.clone();
         let entity = cx.weak_entity();
         let scroll_y = scroll.offset().y;
@@ -115,8 +210,16 @@ impl Grid {
                 height: view.size.height.into(),
                 top: window.pixel_snap(grid.top() - offset.y - view.top()).into(),
             };
-            // GPUI may clamp the offset during layout after a rescan.
-            if measured != viewport || scroll.offset().y != scroll_y {
+            let current_y = scroll.offset().y;
+            let window_changed = last.map_or(current_y != scroll_y, |spec| {
+                measured
+                    .window(spec.count, -f32::from(current_y), spec.height, spec.shared)
+                    .key()
+                    != spec.window
+            });
+            // Only re-render when viewport metrics change or scrolling crosses a
+            // virtualized row boundary (including after layout clamping).
+            if measured != viewport || window_changed {
                 let entity = entity.clone();
                 cx.defer(move |cx| {
                     if let Some(shell) = entity.upgrade() {
@@ -165,6 +268,25 @@ impl GridWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_key_tracks_overscanned_rows_and_column_changes() {
+        let mut view = GridViewport {
+            width: 504.,
+            height: 600.,
+            top: 0.,
+        };
+        // Three columns, 300px stride. Rows 3..6 plus two rows on each side.
+        let window = view.visible(300, 901., 272.);
+        assert_eq!(window.cards, 3..24);
+        assert!(window.key() == view.visible(300, 1171., 272.).key());
+        // The leading row leaves the viewport at the start of its trailing gap.
+        let next = view.visible(300, 1172., 272.);
+        assert_eq!(next.cards, 6..24);
+        assert!(window.key() != next.key());
+        view.width = 503.;
+        assert!(next.key() != view.visible(300, 1172., 272.).key());
+    }
 
     #[test]
     fn distant_sections_keep_their_height_without_loading_covers() {

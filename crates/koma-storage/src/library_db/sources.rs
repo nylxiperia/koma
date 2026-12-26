@@ -88,7 +88,7 @@ fn bump_generation(db: &Connection, source: &str) -> rusqlite::Result<i64> {
 }
 
 fn reading_mode(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReadingMode> {
-    let code: String = row.get("reading_mode")?;
+    let code: String = row.get(2)?;
     ReadingMode::decode(&code).ok_or_else(|| {
         rusqlite::Error::FromSqlConversionFailure(
             2,
@@ -121,15 +121,19 @@ impl LibraryDb {
     }
 
     pub fn get_comic_reading_mode(&self, comic_id: &ComicId) -> StorageResult<Option<ReadingMode>> {
-        Ok(self.connection()?.query_row(
-            "SELECT source_id, raw_id, reading_mode FROM comic_reading_modes WHERE reading_mode IS NOT NULL AND source_id=? AND raw_id=?",
-            [&comic_id.source_id.0, &comic_id.raw_id], reading_mode
-        ).optional()?)
+        Ok(self
+            .connection()?
+            .prepare_cached(
+                "SELECT source_id, raw_id, reading_mode FROM comic_reading_modes
+             WHERE reading_mode IS NOT NULL AND source_id=? AND raw_id=?",
+            )?
+            .query_row([&comic_id.source_id.0, &comic_id.raw_id], reading_mode)
+            .optional()?)
     }
 
     pub fn list_all_comic_reading_modes(&self) -> StorageResult<HashMap<ComicId, ReadingMode>> {
         let db = self.connection()?;
-        db.prepare("SELECT source_id, raw_id, reading_mode FROM comic_reading_modes WHERE reading_mode IS NOT NULL")?
+        db.prepare_cached("SELECT source_id, raw_id, reading_mode FROM comic_reading_modes WHERE reading_mode IS NOT NULL")?
             .query_and_then([], |row| Ok((comic_id_from_row(row)?, reading_mode(row)?)))?
             .collect()
     }
@@ -154,7 +158,7 @@ impl LibraryDb {
         &self,
     ) -> StorageResult<HashMap<ComicId, ReadingDirection>> {
         let db = self.connection()?;
-        db.prepare("SELECT source_id, raw_id, reading_direction FROM comic_reading_modes WHERE reading_direction IS NOT NULL")?
+        db.prepare_cached("SELECT source_id, raw_id, reading_direction FROM comic_reading_modes WHERE reading_direction IS NOT NULL")?
             .query_and_then([], |row| {
                 let code: String = row.get(2)?;
                 let direction = ReadingDirection::decode(&code).ok_or_else(|| rusqlite::Error::FromSqlConversionFailure(
@@ -191,10 +195,9 @@ impl LibraryDb {
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         if let Some((old, attribution)) = expected
-            && (old.id != record.id || !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM installed_sources LEFT JOIN source_epochs USING(source_key)
+            && (old.id != record.id || !tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM installed_sources LEFT JOIN source_epochs USING(source_key)
                  WHERE source_key=? AND source_url IS ? AND catalog_url IS ?
-                 AND script_file=? AND version=? AND enabled=? AND sort_order=? AND added_at_unix=? AND name=?)",
+                 AND script_file=? AND version=? AND enabled=? AND sort_order=? AND added_at_unix=? AND name=?)")?.query_row(
                 params![old.id.0, old.source_url, attribution, old.script_file, old.version,
                         old.enabled, old.sort_order, old.added_at_unix, old.name],
                 |row| row.get::<_, bool>(0),
@@ -274,11 +277,8 @@ impl LibraryDb {
     pub fn source_catalog(&self, source: &str) -> StorageResult<Option<String>> {
         Ok(self
             .connection()?
-            .query_row(
-                "SELECT catalog_url FROM source_epochs WHERE source_key=?",
-                [source],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT catalog_url FROM source_epochs WHERE source_key=?")?
+            .query_row([source], |row| row.get(0))
             .optional()?
             .flatten())
     }
@@ -286,11 +286,8 @@ impl LibraryDb {
     pub fn cache_generation(&self, source: &str) -> StorageResult<i64> {
         let db = self.connection()?;
         let epoch = db
-            .query_row(
-                "SELECT generation FROM source_epochs WHERE source_key=?",
-                [source],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT generation FROM source_epochs WHERE source_key=?")?
+            .query_row([source], |row| row.get(0))
             .optional()?
             .unwrap_or_default();
         self.publish_epoch(source, epoch);
@@ -346,14 +343,15 @@ impl LibraryDb {
     pub fn reorder_installed_sources(&self, order: &[SourceId]) -> StorageResult<()> {
         let mut db = self.connection()?;
         let tx = db.transaction()?;
-        let count: i64 =
-            tx.query_row("SELECT COUNT(*) FROM installed_sources", [], |r| r.get(0))?;
+        let count: i64 = tx
+            .prepare_cached("SELECT COUNT(*) FROM installed_sources")?
+            .query_row([], |r| r.get(0))?;
         if usize::try_from(count) != Ok(order.len()) {
             return Err(StorageError::InvalidSourceOrder);
         }
         let mut seen = HashSet::with_capacity(order.len());
         let mut update =
-            tx.prepare("UPDATE installed_sources SET sort_order=? WHERE source_key=?")?;
+            tx.prepare_cached("UPDATE installed_sources SET sort_order=? WHERE source_key=?")?;
         for (index, id) in (0_i64..).zip(order) {
             if !seen.insert(id) || update.execute(params![index, id.0])? != 1 {
                 return Err(StorageError::InvalidSourceOrder);
@@ -366,17 +364,20 @@ impl LibraryDb {
 
     pub fn list_installed_sources(&self) -> StorageResult<Vec<InstalledSourceRecord>> {
         let db = self.connection()?;
-        db.prepare("SELECT * FROM installed_sources ORDER BY sort_order ASC, added_at_unix DESC, source_key")?
+        db.prepare_cached(
+            "SELECT source_key, name, version, script_file, source_url, enabled, added_at_unix, sort_order
+             FROM installed_sources ORDER BY sort_order ASC, added_at_unix DESC, source_key",
+        )?
             .query_and_then([], |row| {
                 Ok(InstalledSourceRecord {
-                    id: SourceId(row.get("source_key")?),
-                    name: row.get("name")?,
-                    version: row.get("version")?,
-                    script_file: row.get("script_file")?,
-                    source_url: row.get("source_url")?,
-                    enabled: row.get("enabled")?,
-                    added_at_unix: row.get("added_at_unix")?,
-                    sort_order: row.get("sort_order")?,
+                    id: SourceId(row.get(0)?),
+                    name: row.get(1)?,
+                    version: row.get(2)?,
+                    script_file: row.get(3)?,
+                    source_url: row.get(4)?,
+                    enabled: row.get(5)?,
+                    added_at_unix: row.get(6)?,
+                    sort_order: row.get(7)?,
                 })
             })?
             .collect()
@@ -419,7 +420,7 @@ impl LibraryDb {
 
     pub fn list_download_tasks(&self) -> StorageResult<Vec<DownloadTask>> {
         let db = self.connection()?;
-        db.prepare(
+        db.prepare_cached(
             "SELECT source_id,comic_raw_id,chapter_id,comic_title,chapter_title,
             total_pages,completed_pages,status,local_dir,error,updated_at_unix FROM download_tasks
             ORDER BY updated_at_unix DESC,source_id,comic_raw_id,chapter_id",
@@ -467,10 +468,19 @@ impl LibraryDb {
         )? != 0)
     }
 
+    /// Return the stored JSON text for each setting, preserving all value types.
+    pub fn load_all_settings(&self, source_id: &str) -> StorageResult<HashMap<String, String>> {
+        let db = self.connection()?;
+        db.prepare_cached("SELECT setting_key, value_json FROM source_settings WHERE source_key=?")?
+            .query_and_then([source_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    }
+
     fn read_state(&self, sql: &str, source: &str, key: &str) -> StorageResult<Option<Value>> {
         let raw: Option<String> = self
             .connection()?
-            .query_row(sql, [source, key], |row| row.get(0))
+            .prepare_cached(sql)?
+            .query_row([source, key], |row| row.get(0))
             .optional()?;
         Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
     }
@@ -550,6 +560,24 @@ impl SourceStateStore for LibraryDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_settings_are_scoped_and_preserve_json() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db = LibraryDb::open(dir.path().join("db"), dir.path().join("images"))?;
+        db.save_setting("demo", "mode", &true.into())?;
+        db.save_setting("demo", "label", &"example".into())?;
+        db.save_setting("other", "mode", &false.into())?;
+        assert_eq!(
+            db.load_all_settings("demo")?,
+            HashMap::from([
+                ("mode".into(), "true".into()),
+                ("label".into(), r#""example""#.into())
+            ])
+        );
+        assert!(db.load_all_settings("missing")?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn cache_epochs_follow_committed_changes_across_clones()

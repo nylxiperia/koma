@@ -108,19 +108,20 @@ pub fn divider(
             })
             .group_hover("sidebar-divider", |style| style.bg(palette.rule_strong)),
         )
-        // Keep receiving moves and the final release outside the narrow hit zone.
+        // Keep receiving moves while dragging and always keep release capture so
+        // fast click-release before the first repaint cannot leave a stuck drag.
         .child(
             canvas(
                 |_, _, _| (),
                 move |_, (), window, _| {
                     if dragging {
                         window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase.capture() && event.dragging() {
+                                moved(event, window, cx);
+                            }
+                        });
                     }
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase.capture() && event.dragging() {
-                            moved(event, window, cx);
-                        }
-                    });
                     window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                         if phase.capture() {
                             released(event, window, cx);

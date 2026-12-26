@@ -1,13 +1,13 @@
-use std::{ops::Range, rc::Rc, time::Duration};
+use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
 
 use gpui::{
-    Anchor, AnchoredPositionMode, App, Bounds, ElementInputHandler, EntityInputHandler,
-    FocusHandle, MouseButton, Pixels, Point, ScrollStrategy, Task, UTF16Selection,
+    Anchor, AnchoredPositionMode, App, Bounds, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, MouseButton, Pixels, Point, Rgba, ScrollStrategy, Task, UTF16Selection,
     UniformListScrollHandle, Window, anchored, canvas, deferred, div, point, prelude::*, px, rems,
     size, uniform_list,
 };
 
-use super::{AppShell, ThemePalette, button, icon};
+use super::{super::input::Caret, AppShell, ThemePalette, button, icon};
 use crate::{
     theme::TEXT_CONTROL,
     ui::{CONTROL_HEIGHT, popover, uniform_scrollbar},
@@ -78,7 +78,9 @@ pub(super) fn trigger(
                     Some(cx.on_blur(&picker.search_focus, window, |shell, _, cx| {
                         if let Some(picker) = &mut shell.settings.picker {
                             picker.caret_blink = None;
-                            picker.caret_visible = false;
+                            picker
+                                .caret
+                                .update(cx, |caret, cx| caret.set_visible(false, cx));
                             picker.marked = None;
                             cx.notify();
                         }
@@ -161,13 +163,15 @@ pub(super) struct FontPicker {
     marked: Option<Range<usize>>,
     active: usize,
     keyboard_navigation: bool,
-    caret_visible: bool,
+    caret: Entity<Caret>,
+    caret_color: Rc<Cell<Rgba>>,
     caret_blink: Option<Task<()>>,
 }
 
 struct FontOption {
     family: Option<String>,
     name: String,
+    name_lower: String,
     installed: bool,
     selected: bool,
 }
@@ -179,7 +183,7 @@ fn filter_choices(options: &[FontOption], query: &str) -> Rc<[usize]> {
         .enumerate()
         .filter_map(|(i, option)| {
             (query.is_empty()
-                || option.name.to_lowercase().contains(&query)
+                || option.name_lower.contains(&query)
                 || (option.family.is_none() && "default".contains(&query)))
             .then_some(i)
         })
@@ -187,25 +191,32 @@ fn filter_choices(options: &[FontOption], query: &str) -> Rc<[usize]> {
 }
 
 impl FontPicker {
-    fn new(current: Option<&str>, fonts: &[String], cx: &App) -> Self {
+    fn new(current: Option<&str>, fonts: &[String], cx: &mut App) -> Self {
         let scroll = UniformListScrollHandle::new();
-        let options = choices(current, fonts)
+        let current_installed = current.is_some_and(|name| installed(name, fonts));
+        let all_choices = choices(current, fonts);
+        let missing_last = current.is_some() && !current_installed;
+        let last_index = all_choices.len().saturating_sub(1);
+        let options = all_choices
             .into_iter()
-            .map(|family| {
+            .enumerate()
+            .map(|(idx, family)| {
+                let is_installed = family.is_some() && !(missing_last && idx == last_index);
                 let selected = match (family, current) {
                     (Some(name), Some(current)) => name.eq_ignore_ascii_case(current),
                     _ => family == current,
                 };
-                let is_installed = family.is_some_and(|name| installed(name, fonts));
                 // Only a configured custom family can be missing.
-                let name = if selected {
-                    label(family, fonts)
-                } else {
-                    family.unwrap_or("系统默认").to_owned()
+                let name = match family {
+                    None => "系统默认".to_owned(),
+                    Some(name) if selected && !is_installed => format!("{name}（未安装）"),
+                    Some(name) => name.to_owned(),
                 };
+                let name_lower = name.to_lowercase();
                 FontOption {
                     family: family.map(str::to_owned),
                     name,
+                    name_lower,
                     installed: is_installed,
                     selected,
                 }
@@ -216,6 +227,8 @@ impl FontPicker {
             .position(|option| option.selected)
             .unwrap_or(0);
         scroll.scroll_to_item(active, ScrollStrategy::Nearest);
+        let (caret, caret_color) = Caret::new(Some(14.), true, cx);
+        caret.update(cx, |caret, cx| caret.set_visible(false, cx));
         Self {
             panel_focus: cx.focus_handle(),
             search_focus: cx.focus_handle(),
@@ -227,31 +240,23 @@ impl FontPicker {
             options,
             active,
             keyboard_navigation: false,
-            caret_visible: false,
+            caret,
+            caret_color,
             caret_blink: None,
         }
     }
 
     pub(super) fn reset_caret(&mut self, cx: &mut Context<AppShell>) {
-        self.caret_visible = true;
+        self.caret
+            .update(cx, |caret, cx| caret.set_visible(true, cx));
         drop(self.caret_blink.take());
-        self.caret_blink = Some(cx.spawn(async move |shell, cx| {
+        let caret = self.caret.downgrade();
+        self.caret_blink = Some(cx.spawn(async move |_, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(530))
                     .await;
-                let keep_running = shell
-                    .update(cx, |shell, cx| {
-                        if let Some(picker) = &mut shell.settings.picker {
-                            picker.caret_visible = !picker.caret_visible;
-                            cx.notify();
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if !keep_running {
+                if caret.update(cx, Caret::toggle).is_err() {
                     break;
                 }
             }
@@ -388,16 +393,8 @@ impl FontPicker {
         .h(CONTROL_HEIGHT * self.filtered.len().min(10) as f32);
 
         let focus = self.search_focus.clone();
-        let show_caret = focused && self.caret_visible;
-        let caret = || {
-            div()
-                .flex_none()
-                .w(px(1.5))
-                .h(px(14.))
-                .rounded_full()
-                .bg(palette.ink)
-                .when(!show_caret, |el| el.opacity(0.))
-        };
+        self.caret_color.set(palette.ink);
+        let caret = self.caret.clone();
         let entity = cx.entity();
         let search = div()
             .track_focus(&self.search_focus)
@@ -423,7 +420,8 @@ impl FontPicker {
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
                     if let Some(picker) = &mut shell.settings.picker {
-                        let redraw = !picker.search_focused(window) || !picker.caret_visible;
+                        let redraw = !picker.search_focused(window)
+                            || !picker.caret.read(cx).is_visible();
                         window.focus(&picker.search_focus, cx);
                         picker.reset_caret(cx);
                         if redraw {
@@ -478,7 +476,7 @@ impl FontPicker {
                                 .child(self.query.clone()),
                         )
                     })
-                    .when(focused, |el| el.child(caret())),
+                    .when(focused, |el| el.child(caret)),
             )
             .when(!self.is_empty(), |el| {
                 el.child(
@@ -640,7 +638,7 @@ mod tests {
             picker.refilter();
             assert!(!picker.keyboard_navigation);
             assert!(picker.is_empty());
-            assert!(!picker.caret_visible);
+            assert!(!picker.caret.read(cx).is_visible());
             assert!(picker.caret_blink.is_none());
             cx.quit();
         });
@@ -669,11 +667,16 @@ mod tests {
         let fonts = ["Noto Sans SC", "思源宋体", "Zeta Sans"].map(str::to_owned);
         let options: Vec<_> = choices(None, &fonts)
             .into_iter()
-            .map(|family| FontOption {
-                family: family.map(str::to_owned),
-                name: label(family, &fonts),
-                installed: family.is_some_and(|name| super::installed(name, &fonts)),
-                selected: false,
+            .map(|family| {
+                let name = label(family, &fonts);
+                let name_lower = name.to_lowercase();
+                FontOption {
+                    family: family.map(str::to_owned),
+                    name,
+                    name_lower,
+                    installed: family.is_some_and(|name| super::installed(name, &fonts)),
+                    selected: false,
+                }
             })
             .collect();
         for (query, matches) in [

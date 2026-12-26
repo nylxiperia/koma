@@ -65,6 +65,77 @@ fn chapter(order: usize) -> Chapter {
     }
 }
 
+#[test]
+fn apply_keeps_task_slots_and_sorted_downloads_in_sync() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut manager = DownloadManager {
+        tasks: Vec::new(),
+        index: HashMap::new(),
+        completed: HashMap::new(),
+        generation: 0,
+        store: DownloadStore::open(root.path())?,
+        commands: mpsc::unbounded_channel().0,
+    };
+    let comic = book().id;
+    let other = ComicId {
+        raw_id: "other".into(),
+        ..comic.clone()
+    };
+    let task = |id: &ComicId, ch: &Chapter, status| DownloadTask {
+        comic_id: id.clone(),
+        chapter_id: ch.id.clone(),
+        comic_title: "Book".into(),
+        chapter_title: ch.title.clone(),
+        total_pages: 1,
+        completed_pages: usize::from(status == Status::Completed),
+        status,
+        local_dir: String::new(),
+        error: None,
+        updated_at_unix: 0,
+    };
+    let first = chapter(1);
+    let second = chapter(2);
+    let queued = task(&comic, &second, Status::Queued);
+    manager.apply(Update::Changed(queued.clone(), None))?;
+    assert_eq!(manager.generation(), 1);
+    assert_eq!(manager.task(&comic, &second.id), Some(&queued));
+    assert!(manager.downloaded_detail(&comic).is_none());
+
+    let done = task(&comic, &second, Status::Completed);
+    let foreign = task(&other, &second, Status::Completed);
+    let earlier = task(&comic, &first, Status::Completed);
+    for (task, ch) in [(&done, &second), (&foreign, &second), (&earlier, &first)] {
+        manager.apply(Update::Changed(task.clone(), Some(Box::new(ch.clone()))))?;
+    }
+    assert_eq!(manager.generation(), 4);
+    assert_eq!(manager.tasks().len(), 3);
+    assert_eq!(manager.task(&comic, &second.id), Some(&done));
+    let detail = manager
+        .downloaded_detail(&comic)
+        .context("completed chapters")?;
+    assert_eq!(detail.chapters, [first.clone(), second.clone()]);
+
+    // Removing the first slot shifts both a different comic and a sibling chapter.
+    manager.apply(Update::Removed(key(&done)))?;
+    assert_eq!(manager.generation(), 5);
+    assert!(manager.task(&comic, &second.id).is_none());
+    assert_eq!(manager.task(&other, &second.id), Some(&foreign));
+    assert_eq!(manager.task(&comic, &first.id), Some(&earlier));
+    assert_eq!(
+        manager
+            .downloaded_detail(&comic)
+            .context("remaining chapter")?
+            .chapters,
+        [first]
+    );
+    manager.apply(Update::Removed(key(&earlier)))?;
+    assert_eq!(manager.generation(), 6);
+    assert!(!manager.index.contains_key(&comic));
+    assert!(manager.downloaded_detail(&comic).is_none());
+    assert_eq!(manager.task(&other, &second.id), Some(&foreign));
+    Ok(())
+}
+
 fn wait_for(
     rt: &Runtime,
     queue: &mut Started,

@@ -8,7 +8,7 @@ use koma_core::FontConfig;
 use super::{AppShell, explore::SourceSettings};
 use crate::{
     theme::{TEXT_BODY, TEXT_CONTROL, TEXT_HEADING, ThemePalette},
-    ui::{CONTROL_HEIGHT, button, icon, scrollbar},
+    ui::{CONTROL_HEIGHT, button, icon, primary_button, scrollbar},
 };
 
 pub(super) const PAGE_PAD_LEFT: Pixels = px(20.);
@@ -23,6 +23,39 @@ pub(super) fn header_row() -> Div {
         .flex_wrap()
         .items_center()
         .gap(HEADER_GAP)
+}
+
+pub(super) fn has_more<T>(page: &koma_core::SourcePageResult<T>) -> bool {
+    page.next_cursor.is_some() || page.max_page.is_some_and(|max| page.page < max)
+}
+
+pub(super) fn empty_sources_cta(palette: ThemePalette, cx: &Context<AppShell>) -> Div {
+    empty_sources_cta_with_id("manage-online", palette, cx).flex_wrap()
+}
+
+pub(super) fn empty_sources_cta_with_id(
+    id: &'static str,
+    palette: ThemePalette,
+    cx: &Context<AppShell>,
+) -> Div {
+    div()
+        .flex()
+        .gap(px(12.))
+        .items_center()
+        .child("暂无可用的在线漫画源")
+        .child(
+            primary_button(
+                id,
+                "前往设置",
+                palette,
+                true,
+                cx.listener(|shell, _, window, cx| shell.manage_sources(window, cx)),
+            )
+            .h(CONTROL_HEIGHT)
+            .px(px(12.))
+            .text_size(rems(TEXT_CONTROL))
+            .child("前往设置"),
+        )
 }
 
 fn column() -> Div {

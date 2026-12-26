@@ -183,3 +183,42 @@ fn ancestor_symlink_cannot_escape_the_download_root() -> io::Result<()> {
     assert_eq!(fs::read_dir(outside)?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn fast_listing_checks_paths_manifest_and_presence_but_open_checks_bytes() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = DownloadStore::open(&temp.path().join("downloads"))?;
+    let mut row = task(&store);
+    let mut files = store.prepare(&mut row, &pages())?;
+    for i in 0..2 {
+        store.save_page(&row, &mut files, i, b"original")?;
+    }
+    assert!(store.completed_chapter_fast(&row).is_err());
+    row.status = DownloadStatus::Completed;
+    assert!(store.completed_chapter_fast(&row).is_err());
+    row.completed_pages = 2;
+    assert_eq!(
+        store.completed_chapter_fast(&row)?,
+        store.completed_chapter(&row)?.0
+    );
+    let dir = store.checked_dir(&row)?;
+    let page = dir.join(&files.pages[1]);
+    fs::remove_file(&page)?;
+    assert!(store.completed_chapter_fast(&row).is_err());
+    fs::write(&page, [])?;
+    assert!(store.completed_chapter_fast(&row).is_err());
+    fs::write(&page, b"altered")?;
+    assert!(store.completed_chapter_fast(&row).is_ok());
+    assert!(store.pages(&row).is_err());
+    let mut unsafe_row = row.clone();
+    unsafe_row.local_dir = temp.path().to_string_lossy().into_owned();
+    assert!(store.completed_chapter_fast(&unsafe_row).is_err());
+    files.hashes.pop();
+    fs::write(dir.join(MANIFEST), serde_json::to_vec(&files)?)?;
+    assert!(store.completed_chapter_fast(&row).is_err());
+    files.hashes.push(content_hash_hex(b"altered"));
+    files.pages[0] = "../outside".into();
+    files.commit(&dir)?;
+    assert!(store.completed_chapter_fast(&row).is_err());
+    Ok(())
+}

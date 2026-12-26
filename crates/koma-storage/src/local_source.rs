@@ -26,7 +26,7 @@ fn hidden(name: &str) -> bool {
 pub fn is_supported_image(name: &str) -> bool {
     !name.split(['/', '\\']).any(hidden)
         && name.rsplit_once('.').is_some_and(|(_, ext)| {
-            ["jpg", "jpeg", "png", "webp", "avif", "jxl", "gif", "bmp"]
+            crate::fs_util::IMAGE_EXTENSIONS
                 .iter()
                 .any(|suffix| ext.eq_ignore_ascii_case(suffix))
         })

@@ -251,15 +251,19 @@ impl CookieStore for Cookies {
     }
 
     fn cookies(&self, url: &Url) -> Option<HeaderValue> {
-        let pairs: Vec<_> = self
-            .jar()
-            .get_request_values(url)
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect();
-        if pairs.is_empty() {
+        let mut header = String::new();
+        for (name, value) in self.jar().get_request_values(url) {
+            if !header.is_empty() {
+                header.push_str("; ");
+            }
+            header.push_str(name);
+            header.push('=');
+            header.push_str(value);
+        }
+        if header.is_empty() {
             return None;
         }
-        let mut value = HeaderValue::from_str(&pairs.join("; ")).ok()?;
+        let mut value = HeaderValue::from_str(&header).ok()?;
         value.set_sensitive(true);
         Some(value)
     }

@@ -1,13 +1,9 @@
 //! SQLite library and content-addressed gallery.
 
 use std::{
-    fs::{self, File},
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -21,6 +17,8 @@ use rusqlite::{
     types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
 
+pub(crate) use crate::fs_util::image_extension;
+use crate::fs_util::{IMAGE_EXTENSIONS, WriteMode, image_stem, write_atomic};
 use crate::{StorageError, StorageResult, content_hash_hex};
 
 /// Shared with source managers and every clone of this database handle.
@@ -46,6 +44,14 @@ pub struct FavoriteImageMeta {
 }
 
 mod sources;
+
+// Keep the positional projection in sync across SELECT and RETURNING.
+macro_rules! image_columns {
+    () => {
+        "id, local_file_path, source_id, comic_raw_id, comic_title, chapter_id,
+         page_index, width, height, added_at_unix"
+    };
+}
 
 fn migrate(connection: &mut Connection) -> StorageResult<()> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -157,7 +163,7 @@ impl LibraryDb {
         let source_epochs = Arc::new(SourceEpochs::new());
         {
             let mut query =
-                connection.prepare("SELECT source_key, generation FROM source_epochs")?;
+                connection.prepare_cached("SELECT source_key, generation FROM source_epochs")?;
             let mut rows = query.query([])?;
             let epochs = source_epochs.pin();
             while let Some(row) = rows.next()? {
@@ -219,16 +225,17 @@ impl LibraryDb {
     }
 
     pub fn is_favorite_comic(&self, comic_id: &ComicId) -> StorageResult<bool> {
-        Ok(self.connection()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM favorite_comics WHERE source_id = ?1 AND raw_id = ?2)",
-            [&comic_id.source_id.0, &comic_id.raw_id],
-            |row| row.get(0),
-        )?)
+        Ok(self
+            .connection()?
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM favorite_comics WHERE source_id = ?1 AND raw_id = ?2)",
+            )?
+            .query_row([&comic_id.source_id.0, &comic_id.raw_id], |row| row.get(0))?)
     }
 
     pub fn list_favorite_comics(&self) -> StorageResult<Vec<FavoriteComic>> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT source_id, raw_id, title, subtitle, cover_json, tags_json, group_name, added_at_unix
              FROM favorite_comics ORDER BY added_at_unix DESC, title ASC",
         )?;
@@ -252,7 +259,8 @@ impl LibraryDb {
 
     pub fn list_favorite_comic_ids(&self) -> StorageResult<Vec<ComicId>> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare("SELECT source_id, raw_id FROM favorite_comics")?;
+        let mut statement =
+            connection.prepare_cached("SELECT source_id, raw_id FROM favorite_comics")?;
         Ok(statement
             .query_map([], comic_id_from_row)?
             .collect::<rusqlite::Result<_>>()?)
@@ -296,9 +304,12 @@ impl LibraryDb {
     ) -> StorageResult<Option<ReadingProgress>> {
         Ok(self
             .connection()?
-            .query_row(
-                "SELECT source_id, raw_id, chapter_id, page_index, scroll_fraction, updated_at_unix, comic_title, chapter_title, cover_json, total_pages
+            .prepare_cached(
+                "SELECT source_id, raw_id, chapter_id, page_index, scroll_fraction, updated_at_unix,
+                        comic_title, chapter_title, cover_json, total_pages
                  FROM reading_progress WHERE source_id = ?1 AND raw_id = ?2",
+            )?
+            .query_row(
                 [&comic_id.source_id.0, &comic_id.raw_id],
                 progress_from_row,
             )
@@ -307,7 +318,7 @@ impl LibraryDb {
 
     pub fn list_all_reading_progress(&self) -> StorageResult<Vec<ReadingProgress>> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare_cached(
             "SELECT source_id, raw_id, chapter_id, page_index, scroll_fraction, updated_at_unix, comic_title, chapter_title, cover_json, total_pages
              FROM reading_progress ORDER BY updated_at_unix DESC",
         )?;
@@ -345,11 +356,12 @@ impl LibraryDb {
         // Reserve the writer before checking the digest, even across independent opens.
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = tx
-            .query_row(
-                "SELECT * FROM favorite_images WHERE id = ?1",
-                [&id.0],
-                |row| self.image_from_row(row),
-            )
+            .prepare_cached(concat!(
+                "SELECT ",
+                image_columns!(),
+                " FROM favorite_images WHERE id = ?1"
+            ))?
+            .query_row([&id.0], |row| self.image_from_row(row))
             .optional()?;
 
         let dir = &self.favorite_images_dir;
@@ -395,10 +407,13 @@ impl LibraryDb {
             .map(|comic| (comic.source_id.0, comic.raw_id))
             .unzip();
         let image = tx.query_row(
-            "INSERT INTO favorite_images
+            concat!(
+                "INSERT INTO favorite_images
                 (id, local_file_path, source_id, comic_raw_id, comic_title, chapter_id,
                  page_index, width, height, added_at_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING *",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING ",
+                image_columns!()
+            ),
             params![
                 id.0,
                 file_name,
@@ -415,13 +430,8 @@ impl LibraryDb {
         )?;
         // A failed write rolls back the insert. Only publish the row after the rename.
         // Never overwrite an unrelated file imported into the gallery directory.
-        let mut temp =
-            tempfile::NamedTempFile::new_in(dir).map_err(|e| StorageError::io(dir, e))?;
-        temp.write_all(bytes)
-            .and_then(|()| temp.as_file().sync_all())
+        write_atomic(&path, bytes, WriteMode::CreateSynced)
             .map_err(|e| StorageError::io(&path, e))?;
-        temp.persist_noclobber(&path)
-            .map_err(|e| StorageError::io(&path, e.error))?;
         tx.commit()?;
         Ok(image)
     }
@@ -472,7 +482,10 @@ impl LibraryDb {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stored = tx
             .query_row(
-                "DELETE FROM favorite_images WHERE id = ?1 RETURNING *",
+                concat!(
+                    "DELETE FROM favorite_images WHERE id = ?1 RETURNING ",
+                    image_columns!()
+                ),
                 [&id.0],
                 |row| self.image_from_row(row),
             )
@@ -496,8 +509,11 @@ impl LibraryDb {
 
     pub fn list_favorite_images(&self) -> StorageResult<Vec<FavoriteImage>> {
         let connection = self.connection()?;
-        let mut statement = connection
-            .prepare("SELECT * FROM favorite_images ORDER BY added_at_unix DESC, id ASC")?;
+        let mut statement = connection.prepare_cached(concat!(
+            "SELECT ",
+            image_columns!(),
+            " FROM favorite_images ORDER BY added_at_unix DESC, id ASC"
+        ))?;
         Ok(statement
             .query_map([], |row| self.image_from_row(row))?
             .collect::<rusqlite::Result<_>>()?)
@@ -511,10 +527,14 @@ impl LibraryDb {
     ) -> StorageResult<Option<FavoriteImage>> {
         Ok(self
             .connection()?
-            .query_row(
-                "SELECT * FROM favorite_images
+            .prepare_cached(concat!(
+                "SELECT ",
+                image_columns!(),
+                " FROM favorite_images
                  WHERE source_id = ?1 AND comic_raw_id = ?2 AND chapter_id = ?3 AND page_index = ?4
-                 ORDER BY added_at_unix DESC, id ASC LIMIT 1",
+                 ORDER BY added_at_unix DESC, id ASC LIMIT 1"
+            ))?
+            .query_row(
                 params![
                     comic_id.source_id.0,
                     comic_id.raw_id,
@@ -577,86 +597,22 @@ fn progress_from_row(row: &Row<'_>) -> rusqlite::Result<ReadingProgress> {
 }
 
 fn image_from_row(row: &Row<'_>) -> rusqlite::Result<FavoriteImage> {
-    let source: Option<String> = row.get("source_id")?;
-    let raw: Option<String> = row.get("comic_raw_id")?;
+    let source: Option<String> = row.get(2)?;
+    let raw: Option<String> = row.get(3)?;
     Ok(FavoriteImage {
-        id: FavoriteImageId(row.get("id")?),
-        local_file_path: row.get("local_file_path")?,
+        id: FavoriteImageId(row.get(0)?),
+        local_file_path: row.get(1)?,
         source_comic_id: source.zip(raw).map(|(source, raw_id)| ComicId {
             source_id: SourceId(source),
             raw_id,
         }),
-        source_comic_title: row.get("comic_title")?,
-        source_chapter_id: row.get::<_, Option<String>>("chapter_id")?.map(ChapterId),
-        source_page_index: row
-            .get::<_, Option<PageIndex>>("page_index")?
-            .map(|index| index.0),
-        width: row.get("width")?,
-        height: row.get("height")?,
-        added_at_unix: row.get("added_at_unix")?,
+        source_comic_title: row.get(4)?,
+        source_chapter_id: row.get::<_, Option<String>>(5)?.map(ChapterId),
+        source_page_index: row.get::<_, Option<PageIndex>>(6)?.map(|index| index.0),
+        width: row.get(7)?,
+        height: row.get(8)?,
+        added_at_unix: row.get(9)?,
     })
-}
-
-const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "avif", "jxl", "gif", "bmp"];
-
-fn is_avif_signature(bytes: &[u8]) -> bool {
-    if bytes.len() < 12 || bytes.get(4..8) != Some(b"ftyp") {
-        return false;
-    }
-    let major = &bytes[8..12];
-    if matches!(major, b"avif" | b"avis") {
-        return true;
-    }
-    if matches!(major, b"mif1" | b"msf1" | b"miaf") {
-        let box_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-        let header_end = if box_len >= 12 {
-            box_len.min(bytes.len())
-        } else {
-            bytes.len().min(64)
-        };
-        if header_end >= 16 {
-            return bytes[16..header_end]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|brand| matches!(brand, b"avif" | b"avis"));
-        }
-    }
-    false
-}
-
-fn is_jxl_signature(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0xff, 0x0a])
-        || bytes.starts_with(&[
-            0x00, 0x00, 0x00, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a,
-        ])
-}
-
-pub(crate) fn image_extension(bytes: &[u8], hint: Option<&str>) -> &'static str {
-    if let Some(hint) = hint
-        && let Some(ext) = IMAGE_EXTENSIONS
-            .iter()
-            .find(|ext| ext.eq_ignore_ascii_case(hint))
-    {
-        return ext;
-    }
-    if bytes.starts_with(b"\xff\xd8\xff") {
-        "jpg"
-    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "png"
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        "webp"
-    } else if is_avif_signature(bytes) {
-        "avif"
-    } else if is_jxl_signature(bytes) {
-        "jxl"
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "gif"
-    } else if bytes.starts_with(b"BM") {
-        "bmp"
-    } else {
-        "img"
-    }
 }
 
 fn remove_if_present(path: &Path) -> StorageResult<()> {
@@ -667,70 +623,8 @@ fn remove_if_present(path: &Path) -> StorageResult<()> {
     }
 }
 
-fn image_stem(title: Option<&str>, page: Option<usize>, hash: &str) -> String {
-    let title: String = title
-        .unwrap_or_default()
-        .chars()
-        .take(64)
-        .map(|c| {
-            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let title = title.trim_matches([' ', '.']);
-    if title.is_empty() {
-        return hash.to_owned();
-    }
-    // A Windows device name is reserved even if followed by a dot and more text.
-    let reserved = title.split_once('.').is_some_and(|(base, _)| {
-        let base = base.trim_end().to_ascii_uppercase();
-        matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || base
-                .strip_prefix("COM")
-                .or_else(|| base.strip_prefix("LPT"))
-                .is_some_and(|n| {
-                    matches!(
-                        n,
-                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                    )
-                })
-    });
-    let prefix = if reserved { "_" } else { "" };
-    let page = page.map_or_default(|i| format!("-p{}", i.saturating_add(1)));
-    format!("{prefix}{title}{page}-{}", &hash[..8])
-}
-
 fn write_image(path: &Path, bytes: &[u8]) -> StorageResult<()> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let (temp, mut file) = loop {
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_file_name(format!(".koma-{}-{seq}.tmp", std::process::id()));
-        match File::create_new(&temp) {
-            Ok(file) => break (temp, file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(StorageError::io(&temp, err)),
-        }
-    };
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let replace = || -> io::Result<()> {
-        match fs::rename(&temp, path) {
-            Ok(()) => Ok(()),
-            Err(_) if path.exists() => {
-                fs::remove_file(path)?;
-                fs::rename(&temp, path)
-            }
-            Err(err) => Err(err),
-        }
-    };
-    if let Err(err) = result.and_then(|()| replace()) {
-        remove_if_present(&temp)?;
-        return Err(StorageError::io(path, err));
-    }
-    Ok(())
+    write_atomic(path, bytes, WriteMode::ReplaceSynced).map_err(|e| StorageError::io(path, e))
 }
 
 #[cfg(test)]

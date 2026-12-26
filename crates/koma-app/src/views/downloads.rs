@@ -19,12 +19,12 @@ impl ContextMenu {
             Status::Completed => {
                 let entry = task.clone();
                 let menu = self.item("在资源管理器中显示", move |shell, _, cx| {
-                    let Some(manager) = shell.downloads.clone() else {
+                    let Some(reader) = shell.downloads.as_ref().map(DownloadManager::reader) else {
                         return;
                     };
                     let task = entry.clone();
                     cx.background_spawn(async move {
-                        match manager.checked_dir(&task) {
+                        match reader.checked_dir(&task) {
                             Ok(dir) => reveal_path(&dir.to_string_lossy()),
                             Err(e) => eprintln!("Opening download directory: {e}"),
                         }
@@ -150,7 +150,7 @@ impl AppShell {
                             el.cursor_pointer().on_click(cx.listener(
                                 move |shell, _, window, cx| {
                                     if let Some(detail) = shell.downloaded_detail(&comic) {
-                                        shell.detail = Some(detail);
+                                        shell.set_detail(Some(detail));
                                         shell.chapter_group = 0;
                                         shell.navigate(
                                             Route::ComicDetail(comic.clone()),

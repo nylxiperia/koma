@@ -2,9 +2,67 @@ use super::AppShell;
 use crate::theme::{TEXT_BODY, ThemePalette};
 use gpui::{
     Bounds, Div, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, KeyDownEvent,
-    MouseButton, Pixels, Point, Task, UTF16Selection, Window, canvas, div, prelude::*, px, rems,
+    MouseButton, Pixels, Point, Rgba, Task, UTF16Selection, Window, canvas, div, prelude::*, px,
+    rems,
 };
-use std::{ops::Range, time::Duration};
+use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
+
+/// Shared blinking caret view isolating blink state from `Input` observers.
+pub(super) struct Caret {
+    visible: bool,
+    color: Rc<Cell<Rgba>>,
+    height_px: Option<f32>,
+    rounded: bool,
+}
+
+impl Caret {
+    pub(super) fn new(
+        height_px: Option<f32>,
+        rounded: bool,
+        cx: &mut impl gpui::AppContext,
+    ) -> (Entity<Self>, Rc<Cell<Rgba>>) {
+        let color = Rc::new(Cell::new(Rgba::default()));
+        let shared = color.clone();
+        let entity = cx.new(|_| Self {
+            visible: true,
+            color,
+            height_px,
+            rounded,
+        });
+        (entity, shared)
+    }
+
+    pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible != visible {
+            self.visible = visible;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle(&mut self, cx: &mut Context<Self>) {
+        self.visible = !self.visible;
+        cx.notify();
+    }
+
+    pub(super) fn is_visible(&self) -> bool {
+        self.visible
+    }
+}
+
+impl Render for Caret {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let base = div()
+            .flex_none()
+            .w(px(1.5))
+            .bg(self.color.get())
+            .when(self.rounded, Styled::rounded_full)
+            .when(!self.visible, |el| el.opacity(0.));
+        match self.height_px {
+            Some(height) => base.h(px(height)),
+            None => base.h(rems(TEXT_BODY)),
+        }
+    }
+}
 
 pub(super) struct Input {
     pub text: String,
@@ -13,7 +71,8 @@ pub(super) struct Input {
     focus: FocusHandle,
     marked: Option<Range<usize>>,
     selection: Range<usize>,
-    visible: bool,
+    caret: Entity<Caret>,
+    caret_color: Rc<Cell<Rgba>>,
     blink: Option<Task<()>>,
     blur: Option<gpui::Subscription>,
 }
@@ -29,6 +88,7 @@ impl Input {
 
     fn build(text: String, masked: bool, cx: &mut Context<AppShell>) -> Entity<Self> {
         let end = text.encode_utf16().count();
+        let (caret, caret_color) = Caret::new(None, false, cx);
         let input = cx.new(|cx| Self {
             text,
             edit_gen: 0,
@@ -36,7 +96,8 @@ impl Input {
             focus: cx.focus_handle().tab_stop(true),
             marked: None,
             selection: end..end,
-            visible: true,
+            caret,
+            caret_color,
             blink: None,
             blur: None,
         });
@@ -54,21 +115,21 @@ impl Input {
         window.notify_text_input_changed(&self.focus);
     }
 
+    fn show_caret(&self, visible: bool, cx: &mut Context<Self>) {
+        self.caret
+            .update(cx, |caret, cx| caret.set_visible(visible, cx));
+    }
+
     fn start_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.visible = true;
+        self.show_caret(true, cx);
         if self.blink.is_none() {
-            self.blink = Some(cx.spawn(async move |input, cx| {
+            let caret = self.caret.downgrade();
+            self.blink = Some(cx.spawn(async move |_, cx| {
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(530))
                         .await;
-                    if input
-                        .update(cx, |input, cx| {
-                            input.visible = !input.visible;
-                            cx.notify();
-                        })
-                        .is_err()
-                    {
+                    if caret.update(cx, Caret::toggle).is_err() {
                         break;
                     }
                 }
@@ -76,6 +137,7 @@ impl Input {
             self.blur = Some(cx.on_blur(&self.focus, window, |input, _, cx| {
                 input.blink = None;
                 input.marked = None;
+                input.show_caret(false, cx);
                 cx.notify();
             }));
         }
@@ -113,7 +175,7 @@ impl Input {
             .filter(|s| s.start <= s.end && s.end <= len)
             .unwrap_or(len..len);
         self.selection = start + selected.start..start + selected.end;
-        self.visible = true;
+        self.show_caret(true, cx);
         cx.notify();
     }
 
@@ -179,7 +241,7 @@ impl Input {
             }
             _ => return,
         }
-        self.visible = true;
+        self.show_caret(true, cx);
         window.notify_text_input_changed(&self.focus);
         cx.stop_propagation();
         cx.notify();
@@ -203,17 +265,23 @@ pub(super) fn field(
     let focus = value.focus.clone();
     let focused = window.map_or_else(|| value.blink.is_some(), |w| focus.is_focused(w));
     let needs_blink = focused && value.blink.is_none();
-    let units: Vec<_> = value.text.encode_utf16().collect();
-    let split = value.selection.end.min(units.len());
-    let (left, right) = if value.masked {
-        let left_chars = String::from_utf16_lossy(&units[..split]).chars().count();
-        let right_chars = String::from_utf16_lossy(&units[split..]).chars().count();
-        ("•".repeat(left_chars), "•".repeat(right_chars))
+    value.caret_color.set(palette.ink);
+    let caret = value.caret.clone();
+    let (left, right) = if value.text.is_empty() {
+        (String::new(), String::new())
     } else {
-        (
-            String::from_utf16_lossy(&units[..split]),
-            String::from_utf16_lossy(&units[split..]),
-        )
+        let units: Vec<_> = value.text.encode_utf16().collect();
+        let split = value.selection.end.min(units.len());
+        if value.masked {
+            let left_chars = String::from_utf16_lossy(&units[..split]).chars().count();
+            let right_chars = String::from_utf16_lossy(&units[split..]).chars().count();
+            ("•".repeat(left_chars), "•".repeat(right_chars))
+        } else {
+            (
+                String::from_utf16_lossy(&units[..split]),
+                String::from_utf16_lossy(&units[split..]),
+            )
+        }
     };
     let entity = input.clone();
     let key = input.clone();
@@ -281,16 +349,7 @@ pub(super) fn field(
                     .child(left),
             )
         })
-        .when(focused, |el| {
-            el.child(
-                div()
-                    .flex_none()
-                    .w(px(1.5))
-                    .h(rems(TEXT_BODY))
-                    .bg(palette.ink)
-                    .when(!value.visible, |el| el.opacity(0.)),
-            )
-        })
+        .when(focused, |el| el.child(caret))
         .when(value.text.is_empty() && !focused, |el| {
             el.child(
                 div()

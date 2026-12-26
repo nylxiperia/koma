@@ -1,9 +1,14 @@
+use std::cell::RefCell;
+
 use fast_image_resize::{
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
     images::{Image, ImageRef},
 };
 
-use crate::{DecodedImage, ImagingError, ImagingResult, decode::pixel_count, decode_bgra8};
+use crate::{
+    DecodedImage, ImagingError, ImagingResult,
+    decode::{decode_bgra8_with_opacity, pixel_count},
+};
 
 /// Target bounding box for thumbnail generation while preserving aspect ratio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +41,17 @@ impl ThumbnailSpec {
 }
 
 pub fn resize_bgra8(src: &DecodedImage, spec: ThumbnailSpec) -> ImagingResult<DecodedImage> {
+    resize_bgra8_impl(src, spec, false)
+}
+
+fn resize_bgra8_impl(
+    src: &DecodedImage,
+    spec: ThumbnailSpec,
+    is_opaque: bool,
+) -> ImagingResult<DecodedImage> {
+    thread_local! {
+        static RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
+    }
     if pixel_count(src.width, src.height)? * 4 != src.byte_len() {
         return Err(ImagingError::ResizeFailed(
             "invalid BGRA buffer length".into(),
@@ -50,10 +66,17 @@ pub fn resize_bgra8(src: &DecodedImage, spec: ThumbnailSpec) -> ImagingResult<De
     let input = ImageRef::new(src.width, src.height, &src.bgra8, PixelType::U8x4)
         .map_err(|err| ImagingError::ResizeFailed(err.to_string()))?;
     let mut output = Image::new(width, height, PixelType::U8x4);
-    let options =
-        ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom));
-    Resizer::new()
-        .resize(&input, &mut output, &options)
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom))
+        .use_alpha(!is_opaque);
+    RESIZER
+        .with_borrow_mut(|resizer| {
+            let result = resizer.resize(&input, &mut output, &options);
+            if resizer.size_of_internal_buffers() > 16 * 1024 * 1024 {
+                resizer.reset_internal_buffers();
+            }
+            result
+        })
         .map_err(|err| ImagingError::ResizeFailed(err.to_string()))?;
     Ok(DecodedImage {
         width,
@@ -63,11 +86,11 @@ pub fn resize_bgra8(src: &DecodedImage, spec: ThumbnailSpec) -> ImagingResult<De
 }
 
 pub fn decode_thumbnail_bgra8(bytes: &[u8], spec: ThumbnailSpec) -> ImagingResult<DecodedImage> {
-    let image = decode_bgra8(bytes)?;
+    let (image, is_opaque) = decode_bgra8_with_opacity(bytes)?;
     if image.width <= spec.max_width && image.height <= spec.max_height {
         return Ok(image);
     }
-    resize_bgra8(&image, spec)
+    resize_bgra8_impl(&image, spec, is_opaque)
 }
 
 #[cfg(test)]

@@ -22,24 +22,26 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 directories = "6.0"
 blake3 = "1.8"
-zip = { version = "9.10", default-features = false, features = ["deflate", "bzip2", "zstd"] }
-sevenz-rust2 = { version = "0.30", default-features = false, features = ["util", "bzip2", "deflate", "zstd", "ppmd", "aes256"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "rayon"] }
-webp = "0.3.1"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2", "bzip2", "zstd"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["util", "bzip2", "deflate", "zstd", "ppmd"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+webp = { version = "0.3.1", default-features = false }
+zune-core = "0.5"
+zune-jpeg = "0.5"
 avif-decode = { version = "3.0.0", default-features = false }
 jxl = "0.8.0"
 fast_image_resize = { version = "6.2", features = ["only_u8x4"] }
 moka = { version = "0.12", default-features = false, features = ["sync"] }
 papaya = "0.2"
 rusqlite = { version = "0.44", features = ["bundled"] }
-rquickjs = { version = "0.15", features = ["bindgen", "futures", "array-buffer", "classes", "macro"] }
+rquickjs = { version = "0.15", features = ["bindgen", "array-buffer"] }
 oxc_allocator = "0.164"
 oxc_ast = "0.164"
 oxc_parser = "0.164"
 oxc_span = "0.164"
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 tokio-util = { version = "0.7", default-features = false }
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "charset", "http2", "system-proxy", "cookies", "gzip", "brotli", "deflate"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "system-proxy", "cookies", "gzip", "brotli", "deflate"] }
 cookie_store = { version = "0.22", default-features = false }
 time = "0.3"
 scraper = "0.29"
@@ -53,8 +55,9 @@ hmac = "0.13"
 aes = "0.9"
 cbc = "0.2"
 ecb = "0.2"
-uuid = { version = "1.30", features = ["v4", "v7"] }
+uuid = { version = "1.30", features = ["v7"] }
 rand = "0.10"
+tempfile = "3"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 smallvec = "1"

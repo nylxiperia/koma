@@ -285,6 +285,8 @@ impl Default for AppConfig {
 impl AppConfig {
     pub const MIN_CACHE_MIB: u32 = 64;
     pub const MAX_CACHE_MIB: u32 = 4096;
+    pub const MIN_DISK_CACHE_MIB: u32 = 128;
+    pub const MAX_DISK_CACHE_MIB: u32 = 8192;
     pub const DEFAULT_SIDEBAR_WIDTH_PX: f32 = 168.0;
     pub const MIN_SIDEBAR_WIDTH_PX: f32 = 136.0;
     pub const MAX_SIDEBAR_WIDTH_PX: f32 = 320.0;
@@ -305,7 +307,9 @@ impl AppConfig {
         self.decode_cache_mib = self
             .decode_cache_mib
             .clamp(Self::MIN_CACHE_MIB, Self::MAX_CACHE_MIB);
-        self.disk_cache_mib = self.disk_cache_mib.clamp(128, 8192);
+        self.disk_cache_mib = self
+            .disk_cache_mib
+            .clamp(Self::MIN_DISK_CACHE_MIB, Self::MAX_DISK_CACHE_MIB);
         let legacy = self.source_catalog_url.take();
         if self.custom_catalogs.is_empty()
             && let Some(url) = legacy.as_deref().and_then(Self::catalog_url)
@@ -324,9 +328,10 @@ impl AppConfig {
                 return false;
             };
             entry.url = url;
+            entry.id = entry.id.trim().to_owned();
             entry.name = entry.name.trim().to_owned();
             !entry.name.is_empty()
-                && !entry.id.trim().is_empty()
+                && !entry.id.is_empty()
                 && entry.id != "local"
                 && !ids.contains(&entry.id)
                 && urls.insert(entry.url.clone())
@@ -334,6 +339,7 @@ impl AppConfig {
         });
         self.active_catalog = self
             .active_catalog
+            .map(|id| id.trim().to_owned())
             .filter(|id| id == "local" || ids.contains(id));
         self.library_roots = self
             .library_roots
@@ -458,6 +464,28 @@ mod tests {
             Some("https://example.org/index.json")
         );
         assert_eq!(cfg.library_roots, vec!["D:\\Comics".to_owned()]);
+    }
+
+    #[test]
+    fn catalog_ids_are_trimmed_before_reservation_and_deduplication() {
+        let cfg = AppConfig {
+            active_catalog: Some(" one ".into()),
+            custom_catalogs: [" local ", " one ", "one"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| CatalogSource {
+                    id: id.into(),
+                    name: "test".into(),
+                    url: format!("https://example.org/{i}"),
+                })
+                .collect(),
+            ..AppConfig::default()
+        }
+        .sanitized();
+        assert_eq!(cfg.custom_catalogs.len(), 1);
+        assert_eq!(cfg.custom_catalogs[0].id, "one");
+        assert_eq!(cfg.active_catalog.as_deref(), Some("one"));
+        assert_eq!(cfg.custom_catalogs[0].url, "https://example.org/1");
     }
 
     #[test]

@@ -16,15 +16,34 @@ pub(super) struct MetadataCache {
     pub pages: Cache<(ComicId, ChapterId, i64), Vec<PageRef>, 256>,
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+const TICKET_PREFIX: &[u8] = b"komiic-ticket:";
+const EXPIRY_MARKERS: &[&[u8]] = &[
+    b"expiresat",
+    b"expires=",
+    b"expires%3d",
+    b"exp=",
+    b"exp%3d",
+];
+
 fn reusable_location(location: &PageLocation) -> bool {
     let PageLocation::RemoteUrl { url, .. } = location else {
         return false;
     };
-    let lower = url.trim().to_ascii_lowercase();
-    !lower.starts_with("komiic-ticket:")
-        && !["expiresat", "expires=", "expires%3d", "exp=", "exp%3d"]
+    let trimmed = url.trim();
+    !trimmed
+        .as_bytes()
+        .get(..TICKET_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TICKET_PREFIX))
+        && !EXPIRY_MARKERS
             .iter()
-            .any(|marker| lower.contains(marker))
+            .any(|marker| contains_ascii_ci(trimmed, marker))
 }
 
 pub(super) fn reusable_detail(detail: &ComicDetail) -> bool {
@@ -35,10 +54,10 @@ pub(super) fn reusable(pages: &[PageRef]) -> bool {
     !pages.is_empty() && pages.iter().all(|page| reusable_location(&page.location))
 }
 
-type Flight<V> = OnceCell<Result<V, String>>;
+type Flight<V> = OnceCell<Result<Arc<V>, String>>;
 
 struct Entries<K, V> {
-    ready: HashMap<K, (Instant, V)>,
+    ready: HashMap<K, (Instant, Arc<V>)>,
     pending: HashMap<K, std::sync::Weak<Flight<V>>>,
 }
 
@@ -76,12 +95,14 @@ impl<K: Eq + Hash + Clone, V: Clone, const CAP: usize> Cache<K, V, CAP> {
         let flight = {
             let mut entries = self.entries();
             let now = Instant::now();
-            entries.ready.retain(|_, (expires, _)| *expires > now);
             if refresh {
                 entries.ready.remove(&key);
                 entries.pending.remove(&key);
-            } else if let Some((_, value)) = entries.ready.get(&key) {
-                return Ok(value.clone());
+            } else if let Some((expires, value)) = entries.ready.get(&key) {
+                if *expires > now {
+                    return Ok((**value).clone());
+                }
+                entries.ready.remove(&key);
             }
             // Only callers own a flight. Cancellation releases the cell, or
             // lets another waiter initialize it if one is still interested.
@@ -97,6 +118,7 @@ impl<K: Eq + Hash + Clone, V: Clone, const CAP: usize> Cache<K, V, CAP> {
             .get_or_init(|| async {
                 let result = fetch.await;
                 let cacheable = result.as_ref().is_ok_and(reusable);
+                let result = result.map(Arc::new).map_err(|error| error.to_string());
                 let mut entries = self.entries();
                 // Invalidation detaches the old flight even if it finishes last.
                 if entries
@@ -108,6 +130,10 @@ impl<K: Eq + Hash + Clone, V: Clone, const CAP: usize> Cache<K, V, CAP> {
                     if let Ok(value) = &result
                         && cacheable
                     {
+                        let now = Instant::now();
+                        if entries.ready.len() >= CAP {
+                            entries.ready.retain(|_, (expires, _)| *expires > now);
+                        }
                         if entries.ready.len() >= CAP
                             && let Some(oldest) = entries
                                 .ready
@@ -117,15 +143,16 @@ impl<K: Eq + Hash + Clone, V: Clone, const CAP: usize> Cache<K, V, CAP> {
                         {
                             entries.ready.remove(&oldest);
                         }
-                        entries
-                            .ready
-                            .insert(key, (Instant::now() + TTL, value.clone()));
+                        entries.ready.insert(key, (now + TTL, Arc::clone(value)));
                     }
                 }
-                result.map_err(|error| error.to_string())
+                result
             })
             .await;
-        result.clone().map_err(anyhow::Error::msg)
+        match result {
+            Ok(value) => Ok((**value).clone()),
+            Err(error) => Err(anyhow::Error::msg(error.clone())),
+        }
     }
 }
 
@@ -189,12 +216,15 @@ mod tests {
         assert_eq!((a, b), (1, 1));
         assert_eq!(load(1, false).await?, 1);
         assert_eq!(load(1, true).await?, 2);
-        cache.entries().ready.insert(1, (Instant::now(), 2));
+        cache
+            .entries()
+            .ready
+            .insert(1, (Instant::now(), Arc::new(2)));
         assert_eq!(load(1, false).await?, 3);
         cache
             .entries()
             .ready
-            .insert(1, (Instant::now() + Duration::from_secs(1), 3));
+            .insert(1, (Instant::now() + Duration::from_secs(1), Arc::new(3)));
         load(2, false).await?;
         load(3, false).await?;
         assert_eq!(cache.entries().ready.len(), 2);

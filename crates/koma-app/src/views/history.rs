@@ -1,6 +1,6 @@
-use super::{AppShell, detail::OpenTarget, dialogs::Dialog, grid::CARD_WIDTH, pages};
+use super::{AppShell, detail::OpenTarget, dialogs::Dialog, grid::card_metrics, pages};
 use crate::{
-    theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
+    theme::{TEXT_CONTROL, ThemePalette},
     ui::{CONTROL_HEIGHT, ContextMenu, ContextMenuExt, button, scrollbar},
 };
 use gpui::{Div, Window, div, prelude::*, px, rems};
@@ -32,22 +32,36 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut rows: Vec<_> = self.reading_progress.values().collect();
-        rows.sort_unstable_by_key(|row| {
-            (
-                std::cmp::Reverse(row.updated_at_unix),
-                &row.comic_id.source_id.0,
-                &row.comic_id.raw_id,
-            )
-        });
+        if self.persistence.history_dirty
+            || self.persistence.history_order.len() != self.reading_progress.len()
+        {
+            let mut order: Vec<_> = self.reading_progress.keys().cloned().collect();
+            order.sort_unstable_by(|a, b| {
+                let ra = &self.reading_progress[a];
+                let rb = &self.reading_progress[b];
+                (
+                    std::cmp::Reverse(ra.updated_at_unix),
+                    &ra.comic_id.source_id.0,
+                    &ra.comic_id.raw_id,
+                )
+                    .cmp(&(
+                        std::cmp::Reverse(rb.updated_at_unix),
+                        &rb.comic_id.source_id.0,
+                        &rb.comic_id.raw_id,
+                    ))
+            });
+            self.persistence.history_order = order;
+            self.persistence.history_dirty = false;
+        }
+        let total_rows = self.persistence.history_order.len();
         let layout = &self.history_grid;
-        let line = (self.config.font.base_size_px * 1.4).ceil();
-        let height = (CARD_WIDTH * 1.4).ceil() + 12. + 2. * line;
-        let grid = layout.visible(rows.len(), height);
-        let cards: Vec<_> = rows[grid.cards.clone()]
+        let (line, height) = card_metrics(self.config.font.base_size_px);
+        let grid = layout.visible(total_rows, height);
+        let cards: Vec<_> = self.persistence.history_order[grid.cards.clone()]
             .iter()
-            .map(|&row| {
-                let local = self.library.comics.iter().find(|c| c.id == row.comic_id);
+            .filter_map(|id| self.reading_progress.get(id))
+            .map(|row| {
+                let local = self.library.find(&row.comic_id);
                 let title = row
                     .comic_title
                     .as_deref()
@@ -76,7 +90,7 @@ impl AppShell {
             let (row, title, cover) = cards[i - grid.cards.start];
             let id = row.comic_id.clone();
             let target = id.clone();
-            button(
+            let card = button(
                 ("history-card", i),
                 title.to_owned(),
                 palette,
@@ -91,32 +105,15 @@ impl AppShell {
                 ContextMenu::new(position).item("移出历史", move |shell, _, cx| {
                     shell.remove_history(Some(remove.clone()), cx);
                 })
-            })
-            .flex_col()
-            .items_start()
-            .rounded(px(10.))
-            .w(px(CARD_WIDTH))
-            .h(px(height))
-            .line_height(px(line))
-            .gap(px(4.))
-            .child(self.cover(cover, CARD_WIDTH, palette))
-            .child(
-                div()
-                    .mt(px(4.))
-                    .w_full()
-                    .truncate()
-                    .text_size(rems(TEXT_BODY))
-                    .child(title.to_owned()),
+            });
+            self.comic_card(
+                card,
+                cover,
+                title.to_owned(),
+                Some(caption(row)),
+                (line, height),
+                palette,
             )
-            .child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_color(palette.muted)
-                    .text_size(rems(TEXT_CONTROL))
-                    .child(caption(row)),
-            )
-            .into_any_element()
         });
         let column = div().flex().flex_col().flex_none().w_full().child(content);
         div()
@@ -140,7 +137,7 @@ impl AppShell {
                             "clear-history",
                             "清空历史",
                             palette,
-                            !rows.is_empty(),
+                            total_rows > 0,
                             cx.listener(|shell, _, _, cx| {
                                 shell.open_dialog(Dialog::ClearHistory, cx);
                             }),
@@ -165,7 +162,7 @@ impl AppShell {
                     .pr(pages::PAGE_PAD_RIGHT)
                     .pt(px(18.))
                     .pb(px(36.))
-                    .when(rows.is_empty(), |el| {
+                    .when(total_rows == 0, |el| {
                         el.child(div().text_color(palette.muted).child("暂无阅读历史"))
                     })
                     .child(layout.measure(column, cx, |shell| &mut shell.history_grid)),

@@ -92,7 +92,7 @@ pub fn topbar(
         .flex()
         .flex_none()
         .items_center()
-        .h(px(36.))
+        .h(px(crate::ui::TOPBAR_HEIGHT))
         .pl(px(11.))
         .bg(palette.paper)
         .child(reader_hud.unwrap_or_else(|| {

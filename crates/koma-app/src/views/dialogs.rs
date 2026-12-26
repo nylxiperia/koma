@@ -99,10 +99,7 @@ impl AppShell {
     }
 
     pub(super) fn open_dialog(&mut self, dialog: Dialog, cx: &mut Context<Self>) {
-        self.context_menu.dismiss();
-        self.settings.close_picker();
-        self.mode_menu.dismiss();
-        self.dropdown.open = None;
+        self.close_popovers();
         self.dialog_gen += 1;
         self.dialog_epoch = dialog
             .source_id()

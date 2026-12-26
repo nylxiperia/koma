@@ -315,7 +315,8 @@ class ComicSource {
     init() {}
 }
 
-class Image {
+// Expose the constructor to native hooks through the global object.
+var Image = class {
     constructor(key) {
         this.key = key;
     }
@@ -344,7 +345,7 @@ class Image {
     fillImageRangeAt(x, y, image, srcX, srcY, width, height) {
         this._call("fillImageRangeAt", { x, y, image: image.key, srcX, srcY, width, height });
     }
-}
+};
 
 // A headless source cannot open dialogs, the system clipboard or a browser.
 const UI = {};

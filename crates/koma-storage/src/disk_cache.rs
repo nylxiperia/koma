@@ -313,16 +313,23 @@ struct Actor {
 impl Actor {
     fn run(&mut self, rx: &Receiver<ActorMsg>) {
         const INTERVAL: Duration = Duration::from_millis(200);
-        let mut deadline = Instant::now() + INTERVAL;
+        let mut deadline = Instant::now();
         loop {
-            if Instant::now() >= deadline || self.touches.len() >= 32 {
-                self.flush_best_effort();
+            let msg = if self.touches.is_empty() {
+                let message = rx.recv().unwrap_or(ActorMsg::Shutdown);
                 deadline = Instant::now() + INTERVAL;
-            }
-            let msg = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(msg) => msg,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => ActorMsg::Shutdown,
+                message
+            } else {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || self.touches.len() >= 32 {
+                    self.flush_best_effort();
+                    continue;
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok(msg) => msg,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => ActorMsg::Shutdown,
+                }
             };
             match msg {
                 ActorMsg::Touch { digest, accessed } => {
@@ -344,7 +351,6 @@ impl Actor {
                     size,
                     reply,
                 } => {
-                    self.flush_best_effort();
                     let _ = reply.send(self.put(expected_gen, digest, temp_file, size));
                 }
                 ActorMsg::Clear { reply } => {
@@ -381,14 +387,7 @@ impl Actor {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut update = tx.prepare_cached(
-                "UPDATE images SET last_accessed_unix=?1 WHERE digest=?2 AND last_accessed_unix < ?1",
-            )?;
-            for (digest, accessed) in &self.touches {
-                update.execute(params![accessed, digest])?;
-            }
-        }
+        apply_touches(&tx, &self.touches)?;
         tx.commit()?;
         self.touches.clear();
         Ok(())
@@ -446,6 +445,7 @@ impl Actor {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        apply_touches(&tx, &self.touches)?;
         let meta = EntryMeta {
             size,
             last_accessed: next_access(&tx)?,
@@ -453,6 +453,8 @@ impl Actor {
         upsert(&tx, &digest, meta)?;
         let evicted = trim(&tx, total, limit)?;
         tx.commit()?;
+
+        self.touches.clear();
 
         // Neither the old blob nor the victims have been touched yet. Compensate
         // the committed transaction from the still-live index if rename fails.
@@ -517,10 +519,36 @@ impl Actor {
         self.db.execute("DELETE FROM images", [])?;
         self.index.clear();
         self.index.generation.fetch_add(1, Ordering::Release);
-        self.sweep()
+        for entry in fs::read_dir(&self.blobs).map_err(|e| StorageError::io(&self.blobs, e))? {
+            let entry = entry.map_err(|e| StorageError::io(&self.blobs, e))?;
+            remove_orphan(&entry);
+        }
+        Ok(())
     }
 
     fn reconcile(&mut self) -> StorageResult<()> {
+        // DirEntry::metadata does not follow symlinks and uses the directory
+        // enumeration data on Windows. Never probe a path supplied by the DB.
+        let mut blobs = HashMap::new();
+        for entry in fs::read_dir(&self.blobs).map_err(|e| StorageError::io(&self.blobs, e))? {
+            let entry = entry.map_err(|e| StorageError::io(&self.blobs, e))?;
+            let name = entry.file_name();
+            if let Some(name) = name.to_str()
+                && let Ok(hash) = blake3::Hash::from_hex(name)
+                && hash.to_hex().as_str() == name
+            {
+                let meta = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(StorageError::io(&entry.path(), e)),
+                };
+                if meta.is_file() {
+                    blobs.insert(*hash.as_bytes(), meta.len());
+                    continue;
+                }
+            }
+            remove_orphan(&entry);
+        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -539,16 +567,8 @@ impl Actor {
                     stale.push(id);
                     continue;
                 };
-                let digest = blake3::Hash::from(bytes);
-                let valid = match fs::symlink_metadata(self.blobs.join(digest.to_hex().as_str())) {
-                    Ok(meta) => meta.is_file() && meta.len() == size,
-                    Err(e) if e.kind() == ErrorKind::NotFound => false,
-                    Err(e) => {
-                        eprintln!("Checking cached blob {digest}: {e}");
-                        true
-                    }
-                };
-                if valid && size > 0 {
+                if size > 0 && blobs.get(&bytes) == Some(&size) {
+                    blobs.remove(&bytes);
                     total += size;
                     valid_entries.insert(
                         bytes,
@@ -562,73 +582,86 @@ impl Actor {
                 }
             }
         }
-        for id in stale {
-            tx.execute("DELETE FROM images WHERE rowid = ?", [id])?;
+        {
+            let mut delete = tx.prepare_cached("DELETE FROM images WHERE rowid = ?")?;
+            for id in stale {
+                delete.execute([id])?;
+            }
         }
-        for digest in trim(&tx, total, self.index.max_bytes.load(Ordering::Relaxed))? {
-            valid_entries.remove(&digest);
-        }
+        let evicted = trim(&tx, total, self.index.max_bytes.load(Ordering::Relaxed))?;
         tx.commit()?;
-        self.index.clear();
-        for (digest, meta) in valid_entries {
-            self.index.insert(digest, meta);
+        for digest in &evicted {
+            valid_entries.remove(digest);
         }
-        self.sweep()
-    }
-    fn sweep(&self) -> StorageResult<()> {
-        for entry in fs::read_dir(&self.blobs).map_err(|e| StorageError::io(&self.blobs, e))? {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => {
-                    eprintln!("Listing cached blobs: {e}");
-                    continue;
-                }
-            };
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => continue,
-                Err(e) => {
-                    eprintln!("Checking cached blob: {e}");
-                    continue;
-                }
-                _ => {}
+        {
+            let entries = self.index.entries.pin();
+            entries.clear();
+            let mut stats = DiskCacheStats::default();
+            for (digest, meta) in valid_entries {
+                entries.insert(digest, meta);
+                stats.entry_count += 1;
+                stats.total_bytes += meta.size;
             }
-            if !entry
-                .file_name()
-                .to_str()
-                .and_then(|name| blake3::Hash::from_hex(name).ok())
-                .is_some_and(|digest| self.index.entries.pin().contains_key(digest.as_bytes()))
-            {
-                remove_blob(&entry.path());
-            }
+            *self.index.stats() = stats;
+        }
+        for digest in blobs.into_keys().chain(evicted) {
+            remove_blob(&self.path(digest));
         }
         Ok(())
     }
 }
 
+fn remove_orphan(entry: &fs::DirEntry) {
+    let path = entry.path();
+    if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        // The cache never creates nested directories. Don't recurse into unknown data.
+        if let Err(error) = fs::remove_dir(&path) {
+            eprintln!("Removing cached directory {}: {error}", path.display());
+        }
+    } else {
+        remove_blob(&path);
+    }
+}
+
+fn apply_touches(db: &Connection, touches: &HashMap<Digest, i64>) -> StorageResult<()> {
+    if !touches.is_empty() {
+        let mut update = db.prepare_cached(
+            "UPDATE images SET last_accessed_unix=?1 WHERE digest=?2 AND last_accessed_unix < ?1",
+        )?;
+        for (digest, accessed) in touches {
+            update.execute(params![accessed, digest])?;
+        }
+    }
+    Ok(())
+}
+
 fn upsert(db: &Connection, digest: &Digest, meta: EntryMeta) -> StorageResult<()> {
-    db.execute(
+    db.prepare_cached(
         "INSERT INTO images(digest, size, last_accessed_unix) VALUES (?1, ?2, ?3)
          ON CONFLICT(digest) DO UPDATE SET size = excluded.size,
              last_accessed_unix = excluded.last_accessed_unix",
-        params![
-            digest,
-            i64::try_from(meta.size).unwrap_or(i64::MAX),
-            meta.last_accessed
-        ],
-    )?;
+    )?
+    .execute(params![
+        digest,
+        i64::try_from(meta.size).unwrap_or(i64::MAX),
+        meta.last_accessed
+    ])?;
     Ok(())
 }
 
 fn trim(db: &Connection, mut total: u64, limit: u64) -> StorageResult<Vec<Digest>> {
     let mut evicted = Vec::new();
+    if total <= limit {
+        return Ok(evicted);
+    }
+    let mut delete = db.prepare_cached(
+        "DELETE FROM images WHERE rowid = (
+             SELECT rowid FROM images ORDER BY last_accessed_unix LIMIT 1
+         ) RETURNING digest, size",
+    )?;
     while total > limit {
-        let (digest, size): (Digest, u64) = db.query_row(
-            "DELETE FROM images WHERE rowid = (
-                 SELECT rowid FROM images ORDER BY last_accessed_unix LIMIT 1
-             ) RETURNING digest, size",
-            [],
-            |row| Ok((row.get(0)?, unsigned(row, 1)?)),
-        )?;
+        let (digest, size): (Digest, u64) =
+            delete.query_row([], |row| Ok((row.get(0)?, unsigned(row, 1)?)))?;
         evicted.push(digest);
         total = total.saturating_sub(size);
     }
@@ -645,11 +678,9 @@ fn remove_blob(path: &Path) {
 // Unix microseconds with deterministic ordering even on coarse Windows clocks.
 fn next_access(db: &Connection) -> rusqlite::Result<i64> {
     let now = unix_micros();
-    let last: i64 = db.query_row(
-        "SELECT COALESCE(MAX(last_accessed_unix), 0) FROM images",
-        [],
-        |row| row.get(0),
-    )?;
+    let last: i64 = db
+        .prepare_cached("SELECT COALESCE(MAX(last_accessed_unix), 0) FROM images")?
+        .query_row([], |row| row.get(0))?;
     Ok(last.saturating_add(1).max(now))
 }
 
@@ -667,332 +698,4 @@ fn unsigned(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn test_db(cache: &DiskCache) -> StorageResult<Connection> {
-        cache.flush()?;
-        Ok(Connection::open(
-            cache.blobs.with_file_name("index.sqlite"),
-        )?)
-    }
-
-    fn age(cache: &DiskCache, key: &str) -> StorageResult<()> {
-        let digest = *blake3::hash(key.as_bytes()).as_bytes();
-        test_db(cache)?.execute(
-            "UPDATE images SET last_accessed_unix=0 WHERE digest=?",
-            [digest],
-        )?;
-        cache.index.entries.pin().update(digest, |meta| EntryMeta {
-            last_accessed: 0,
-            ..*meta
-        });
-        Ok(())
-    }
-
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    #[test]
-    fn failed_compensation_rebuilds_live_index_from_committed_rows() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let cache = DiskCache::open(dir.path(), 4)?;
-        cache.put("victim", b"123")?;
-        cache.put("kept", b"x")?;
-        let db = test_db(&cache)?;
-        // The new row commits and evicts the victim. Block the rename and
-        // then reject restoration of the victim, rolling back compensation.
-        fs::create_dir(cache.path(blake3::hash(b"blocked")))?;
-        db.execute_batch(
-            "CREATE TRIGGER reject_restore BEFORE INSERT ON images WHEN NEW.size = 3
-             BEGIN SELECT RAISE(ABORT, 'cannot restore victim'); END;",
-        )?;
-        assert!(cache.put("blocked", b"12").is_err());
-        assert_eq!(
-            cache.stats()?,
-            DiskCacheStats {
-                entry_count: 1,
-                total_bytes: 1
-            }
-        );
-        assert_eq!(cache.get("kept"), Some(vec![b'x']));
-        assert!(cache.get("victim").is_none());
-        assert_eq!(
-            db.query_row("SELECT COUNT(*) FROM images", [], |r| r.get::<_, i64>(0))?,
-            1
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn directory_lock_lasts_until_actor_shutdown() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let first = DiskCache::open(dir.path(), 10)?;
-        assert!(matches!(DiskCache::open(dir.path(), 10),
-            Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::WouldBlock));
-        drop(first);
-        DiskCache::open(dir.path(), 10)?;
-        Ok(())
-    }
-
-    #[test]
-    fn wrong_length_is_repaired_without_reopening() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let cache = DiskCache::open(dir.path(), 10)?;
-        cache.put("page", b"123")?;
-        let path = cache.path(blake3::hash(b"page"));
-        fs::write(&path, b"0")?;
-        assert!(cache.get("page").is_none());
-        cache.flush()?;
-        assert_eq!(cache.stats()?, DiskCacheStats::default());
-        assert!(!path.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn clear_rejects_inflight_writes_and_rollback_preserves_blobs() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let cache = DiskCache::open(dir.path(), 4)?;
-        let generation = cache.generation();
-        assert!(cache.put_if_generation(generation, "a", b"aa")?);
-        cache.put("b", b"bb")?;
-        test_db(&cache)?.execute_batch(
-            "CREATE TRIGGER reject_delete BEFORE DELETE ON images
-             BEGIN SELECT RAISE(ABORT, 'rollback'); END;",
-        )?;
-        assert!(cache.put("b", b"bbbb").is_err());
-        assert!(cache.set_max_bytes(0).is_err());
-        assert!(cache.clear().is_err());
-        assert_eq!(cache.generation(), generation);
-        assert_eq!(cache.get("a").as_deref(), Some(b"aa".as_slice()));
-        assert_eq!(cache.get("b").as_deref(), Some(b"bb".as_slice()));
-        test_db(&cache)?.execute_batch("DROP TRIGGER reject_delete")?;
-        cache.clear()?;
-        assert!(!cache.put_if_generation(generation, "a", b"late")?);
-        assert_eq!(fs::read_dir(&cache.blobs)?.count(), 0);
-        assert!(cache.put_if_generation(cache.generation(), "a", b"new")?);
-        Ok(())
-    }
-
-    #[test]
-    fn startup_repairs_legacy_sizes_orphans_missing_and_failed_publication() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        Connection::open(dir.path().join("index.sqlite"))?.execute_batch(
-            "CREATE TABLE images(digest BLOB PRIMARY KEY, size INTEGER, last_accessed_unix INTEGER);",
-        )?;
-        let cache = DiskCache::open(dir.path(), 32)?;
-        for key in ["good", "missing", "negative", "zero"] {
-            cache.put(key, b"ok")?;
-        }
-        fs::remove_file(cache.path(blake3::hash(b"missing")))?;
-        fs::write(cache.blobs.join(".interrupted"), b"tmp")?;
-        for (key, size) in [("negative", -1), ("zero", 0)] {
-            test_db(&cache)?.execute(
-                "UPDATE images SET size=? WHERE digest=?",
-                params![size, blake3::hash(key.as_bytes()).as_bytes()],
-            )?;
-        }
-        drop(cache);
-        let cache = DiskCache::open(dir.path(), 32)?;
-        assert_eq!(cache.stats()?.entry_count, 1);
-        assert_eq!(fs::read_dir(&cache.blobs)?.count(), 1);
-        assert!(cache.get("good").is_some());
-        fs::create_dir(cache.path(blake3::hash(b"blocked")))?;
-        assert!(cache.put("blocked", &[1; 32]).is_err());
-        assert!(cache.get("good").is_some());
-        drop(cache);
-        let cache = DiskCache::open(dir.path(), 32)?;
-        assert!(cache.get("good").is_some());
-        assert_eq!(cache.stats()?.entry_count, 1);
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn locked_blob_survives_read_error_and_cannot_undo_eviction_or_clear() -> TestResult {
-        use std::os::windows::fs::OpenOptionsExt;
-        let dir = tempfile::tempdir()?;
-        let cache = DiskCache::open(dir.path(), 2)?;
-        cache.put("a", b"aa")?;
-        let path = cache.path(blake3::hash(b"a"));
-        let lock = fs::File::options().read(true).share_mode(0).open(&path)?;
-        assert_eq!(cache.get("a"), None);
-        assert_eq!(cache.stats()?.entry_count, 1);
-        cache.put("b", b"bb")?;
-        assert!(cache.get("b").is_some());
-        cache.clear()?;
-        assert_eq!(cache.stats()?.entry_count, 0);
-        drop(lock);
-        cache.clear()?;
-        assert!(!path.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn overwrite_persist_and_skip_invalid_entries() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let key = "cover/../../https://host/?a=1";
-        let cache = DiskCache::open(dir.path(), 5)?;
-        cache.put(key, b"old")?;
-        cache.put(key, b"new!")?;
-        cache.put(key, b"")?;
-        cache.put(key, b"too big")?;
-        drop(cache);
-        let cache = DiskCache::open(dir.path(), 5)?;
-        assert_eq!(cache.get(key).as_deref(), Some(b"new!".as_slice()));
-        assert_eq!(
-            cache.stats()?,
-            DiskCacheStats {
-                total_bytes: 4,
-                entry_count: 1
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn blob_reads_release_index_and_throttle_access_writes() -> TestResult {
-        let tmp = tempfile::tempdir()?;
-        let cache = DiskCache::open(tmp.path(), 20)?;
-        cache.put("page", b"data")?;
-        let digest = blake3::hash(b"page");
-        let db = test_db(&cache)?;
-        db.execute_batch(
-            "CREATE TABLE touches (t INTEGER);
-            CREATE TRIGGER count_touch AFTER UPDATE OF last_accessed_unix ON images
-            BEGIN INSERT INTO touches VALUES (NEW.last_accessed_unix); END;",
-        )?;
-        let bytes = cache.read_with(digest, |path| {
-            cache.flush().map_err(std::io::Error::other)?;
-            fs::read(path)
-        })?;
-        assert_eq!(bytes.as_deref(), Some(b"data".as_slice()));
-        cache.flush()?;
-        let changes = || {
-            db.query_row("SELECT COUNT(*) FROM touches", [], |row| {
-                row.get::<_, i64>(0)
-            })
-        };
-        assert_eq!(changes()?, 0);
-        age(&cache, "page")?;
-        assert!(cache.get("page").is_some());
-        assert!(cache.get("page").is_some());
-        cache.flush()?;
-        assert_eq!(changes()?, 2);
-        Ok(())
-    }
-
-    #[test]
-    fn reads_refresh_lru_and_lowering_limit_trims_files() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let cache = DiskCache::open(dir.path(), 6)?;
-        cache.put("a", b"aaa")?;
-        cache.put("b", b"bbb")?;
-        age(&cache, "a")?;
-        assert!(cache.get("a").is_some());
-        cache.put("c", b"cc")?;
-        assert!(cache.get("b").is_none());
-        assert!(!cache.path(blake3::hash(b"b")).exists());
-        cache.set_max_bytes(2)?;
-        assert!(cache.get("a").is_none());
-        assert_eq!(cache.stats()?.total_bytes, 2);
-        assert_eq!(fs::read_dir(&cache.blobs)?.count(), 1);
-        cache.set_max_bytes(0)?;
-        assert_eq!(cache.stats()?, DiskCacheStats::default());
-        Ok(())
-    }
-
-    #[test]
-    fn missing_blobs_are_forgotten_and_clear_removes_orphans() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let cache = DiskCache::open(dir.path(), 10)?;
-        cache.put("a", b"xyz")?;
-        fs::remove_file(
-            dir.path()
-                .join("blobs")
-                .join(blake3::hash(b"a").to_hex().as_str()),
-        )?;
-        assert!(cache.get("a").is_none());
-        cache.flush()?;
-        assert_eq!(cache.stats()?, DiskCacheStats::default());
-        cache.put("b", b"abc")?;
-        fs::write(cache.blobs.join("orphan"), b"x")?;
-        cache.clear()?;
-        assert_eq!(cache.stats()?, DiskCacheStats::default());
-        assert_eq!(fs::read_dir(&cache.blobs)?.count(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn concurrent_reads_writes_and_clear_preserve_index_and_flush_touches() -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let cache = DiskCache::open(dir.path(), 64)?;
-        cache.put("a", b"old")?;
-        age(&cache, "a")?;
-        // Both the actor and another reader must make progress inside a read.
-        let bytes = cache.read_with(blake3::hash(b"a"), |path| {
-            let bytes = fs::read(path)?;
-            assert_eq!(cache.get("a"), Some(bytes.clone()));
-            cache.clear().map_err(std::io::Error::other)?;
-            Ok(bytes)
-        })?;
-        assert_eq!(bytes.as_deref(), Some(b"old".as_slice()));
-        assert!(cache.index.entries.pin().is_empty());
-        thread::scope(|scope| {
-            let start = Arc::new(std::sync::Barrier::new(6));
-            for worker in 0..6 {
-                let cache = &cache;
-                let start = start.clone();
-                scope.spawn(move || {
-                    start.wait();
-                    for n in 0..64 {
-                        let key = format!("{}", n % 8);
-                        match worker {
-                            0 if n % 4 == 0 => assert!(cache.clear().is_ok()),
-                            1 | 2 => assert!(cache.put(&key, &[worker; 8]).is_ok()),
-                            _ => {
-                                if let Some(bytes) = cache.get(&key) {
-                                    assert!(bytes == [1; 8] || bytes == [2; 8]);
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        cache.flush()?;
-        let stats = cache.stats()?;
-        assert_eq!(stats.entry_count, cache.index.entries.len() as u64);
-        assert_eq!(stats.total_bytes, stats.entry_count * 8);
-        drop(cache);
-        let cache = DiskCache::open(dir.path(), 64)?;
-        assert_eq!(cache.stats()?, stats);
-        cache.clear()?;
-        for key in ["a", "b", "c"] {
-            cache.put(key, b"data")?;
-            age(&cache, key)?;
-        }
-        assert!(cache.get("a").is_some());
-        assert!(cache.get("b").is_some());
-        cache.flush()?;
-        assert_eq!(
-            test_db(&cache)?.query_row(
-                "SELECT COUNT(*) FROM images WHERE last_accessed_unix>0",
-                [],
-                |r| r.get::<_, i64>(0)
-            )?,
-            2
-        );
-        assert!(cache.get("c").is_some());
-        drop(cache);
-        let cache = DiskCache::open(dir.path(), 64)?;
-        assert_eq!(cache.stats()?.entry_count, 3);
-        assert!(
-            cache
-                .index
-                .entries
-                .pin()
-                .iter()
-                .all(|(_, meta)| meta.last_accessed > 0)
-        );
-        Ok(())
-    }
-}
+mod tests;

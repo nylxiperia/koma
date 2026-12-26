@@ -1,28 +1,50 @@
+use std::collections::HashMap;
+
 use gpui::{
     Div, ImageSource, ObjectFit, PathPromptOptions, ScrollHandle, Task, Window, div, img,
     prelude::*, px, rems,
 };
-use koma_core::{ComicSummary, PageLocation, ReadingProgress};
+use koma_core::{ComicId, ComicSummary, PageLocation, ReadingProgress};
 use koma_storage::{is_supported_archive, scan_roots};
 
 use super::{
     AppShell,
     detail::OpenTarget,
-    grid::{CARD_WIDTH, Grid},
+    grid::{Grid, card_metrics},
     pages,
 };
 use crate::{
-    theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
+    theme::{TEXT_CONTROL, ThemePalette},
     ui::{CONTROL_HEIGHT, ContextMenu, ContextMenuExt, button, scrollbar},
 };
 
 #[derive(Default)]
 pub(super) struct Library {
     pub(super) comics: Vec<ComicSummary>,
+    by_id: HashMap<ComicId, usize>,
     scan: Option<Task<()>>,
     pub(super) managing: bool,
     grid: Grid,
     roots_scroll: ScrollHandle,
+}
+
+impl Library {
+    pub(super) fn set_comics(&mut self, comics: Vec<ComicSummary>) {
+        self.by_id.clear();
+        self.by_id.reserve(comics.len());
+        for (i, comic) in comics.iter().enumerate() {
+            self.by_id.insert(comic.id.clone(), i);
+        }
+        self.comics = comics;
+    }
+
+    pub(super) fn find(&self, id: &ComicId) -> Option<&ComicSummary> {
+        if self.by_id.len() == self.comics.len() {
+            self.by_id.get(id).and_then(|&i| self.comics.get(i))
+        } else {
+            self.comics.iter().find(|c| &c.id == id)
+        }
+    }
 }
 
 fn card_meta(comic: &ComicSummary, progress: Option<&ReadingProgress>) -> String {
@@ -57,7 +79,7 @@ impl AppShell {
         self.library.scan = Some(cx.spawn(async move |shell, cx| {
             let comics = cx.background_spawn(async move { scan_roots(&roots) }).await;
             if let Err(error) = shell.update(cx, |shell, cx| {
-                shell.library.comics = comics;
+                shell.library.set_comics(comics);
                 shell.library.scan = None;
                 shell.media.reset(shell.config.decode_cache_mib, cx);
                 cx.notify();
@@ -196,8 +218,7 @@ impl AppShell {
     ) -> gpui::Stateful<Div> {
         let layout = &self.library.grid;
         let comics = &self.library.comics;
-        let line = (self.config.font.base_size_px * 1.4).ceil();
-        let card_height = (CARD_WIDTH * 1.4).ceil() + 12. + 2. * line;
+        let (line, card_height) = card_metrics(self.config.font.base_size_px);
         let grid = layout.visible(comics.len(), card_height);
         let locations = grid
             .cards
@@ -212,7 +233,7 @@ impl AppShell {
             let meta = card_meta(comic, self.reading_progress.get(&comic.id));
             let id = comic.id.clone();
             let target = comic.clone();
-            button(
+            let card = button(
                 ("comic", i),
                 comic.title.clone(),
                 palette,
@@ -235,32 +256,15 @@ impl AppShell {
                     });
                 }
                 menu.reveal_comic(id.clone())
-            })
-            .flex_col()
-            .items_start()
-            .rounded(px(10.))
-            .w(px(CARD_WIDTH))
-            .h(px(card_height))
-            .line_height(px(line))
-            .gap(px(4.))
-            .child(self.cover(comic.cover.as_ref(), CARD_WIDTH, palette))
-            .child(
-                div()
-                    .mt(px(4.))
-                    .w_full()
-                    .truncate()
-                    .text_size(rems(TEXT_BODY))
-                    .child(comic.title.clone()),
+            });
+            self.comic_card(
+                card,
+                comic.cover.as_ref(),
+                comic.title.clone(),
+                Some(meta),
+                (line, card_height),
+                palette,
             )
-            .child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_color(palette.muted)
-                    .text_size(rems(TEXT_CONTROL))
-                    .child(meta),
-            )
-            .into_any_element()
         });
         let column = div().flex().flex_col().flex_none().w_full().child(content);
         div()

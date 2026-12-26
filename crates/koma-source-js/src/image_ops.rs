@@ -1,5 +1,9 @@
 use crate::{SourceJsError, SourceJsResult};
-use image::{ImageFormat, ImageReader, RgbaImage, imageops};
+use image::{
+    ImageReader, RgbaImage,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+    imageops,
+};
 use serde_json::{Value, json};
 use std::io::Cursor;
 
@@ -21,7 +25,7 @@ fn number(message: &Value, key: &str) -> SourceJsResult<u32> {
         .ok_or_else(invalid)
 }
 
-fn region(src: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> SourceJsResult<RgbaImage> {
+fn check_region(src: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> SourceJsResult<()> {
     if w == 0
         || h == 0
         || u64::from(x) + u64::from(w) > u64::from(src.width())
@@ -29,7 +33,28 @@ fn region(src: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> SourceJsResult<Rgb
     {
         return Err(invalid());
     }
-    Ok(imageops::crop_imm(src, x, y, w, h).to_image())
+    Ok(())
+}
+
+fn blit(
+    src: &RgbaImage,
+    dst: &mut RgbaImage,
+    (sx, sy): (u32, u32),
+    (x, y): (u32, u32),
+    (w, h): (u32, u32),
+) {
+    let width = w.min(dst.width().saturating_sub(x));
+    let height = h.min(dst.height().saturating_sub(y));
+    if width == 0 || height == 0 {
+        return;
+    }
+    let bytes = width as usize * 4;
+    let stride = dst.width();
+    for row in 0..height {
+        let from = ((sy + row) * src.width() + sx) as usize * 4;
+        let to = ((y + row) * stride + x) as usize * 4;
+        dst.as_mut()[to..to + bytes].copy_from_slice(&src.as_raw()[from..from + bytes]);
+    }
 }
 
 impl Images {
@@ -52,12 +77,14 @@ impl Images {
     }
 
     pub fn png(&self, key: usize) -> SourceJsResult<Vec<u8>> {
-        let mut out = Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        let encoder =
+            PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub);
         self.images
             .get(key)
             .ok_or_else(invalid)?
-            .write_to(&mut out, ImageFormat::Png)?;
-        Ok(out.into_inner())
+            .write_with_encoder(encoder)?;
+        Ok(out)
     }
 
     pub fn call(&mut self, message: &Value) -> SourceJsResult<Value> {
@@ -82,28 +109,36 @@ impl Images {
             "copyRange" => {
                 let (w, h) = size()?;
                 let (x, y) = position()?;
-                json!(self.insert(region(image, x, y, w, h)?)?)
+                check_region(image, x, y, w, h)?;
+                json!(self.insert(imageops::crop_imm(image, x, y, w, h).to_image())?)
             }
             "fillImageAt" | "fillImageRangeAt" => {
                 let (x, y) = position()?;
-                let src = self
-                    .images
-                    .get(number(message, "image")? as usize)
-                    .ok_or_else(invalid)?;
-                // Copy before mutating so overlapping moves also work on a single image.
-                let pixels = if op == "fillImageAt" {
-                    src.clone()
+                let src_key = number(message, "image")? as usize;
+                let src = self.images.get(src_key).ok_or_else(invalid)?;
+                let (sx, sy, w, h) = if op == "fillImageAt" {
+                    (0, 0, src.width(), src.height())
                 } else {
                     let (w, h) = size()?;
-                    region(
-                        src,
-                        number(message, "srcX")?,
-                        number(message, "srcY")?,
-                        w,
-                        h,
-                    )?
+                    let sx = number(message, "srcX")?;
+                    let sy = number(message, "srcY")?;
+                    check_region(src, sx, sy, w, h)?;
+                    (sx, sy, w, h)
                 };
-                imageops::replace(&mut self.images[key], &pixels, i64::from(x), i64::from(y));
+                if src_key == key {
+                    // Snapshot the rectangle before writing overlapping scanlines.
+                    let pixels = imageops::crop_imm(src, sx, sy, w, h).to_image();
+                    blit(&pixels, &mut self.images[key], (0, 0), (x, y), (w, h));
+                } else {
+                    let (src, dst) = if src_key < key {
+                        let (left, right) = self.images.split_at_mut(key);
+                        (&left[src_key], &mut right[0])
+                    } else {
+                        let (left, right) = self.images.split_at_mut(src_key);
+                        (&right[0], &mut left[key])
+                    };
+                    blit(src, dst, (sx, sy), (x, y), (w, h));
+                }
                 Value::Null
             }
             _ => return Err(invalid()),
@@ -114,6 +149,56 @@ impl Images {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlapping_self_blit_reads_original_pixels() -> SourceJsResult<()> {
+        let mut images = Images::default();
+        let key = images.insert(RgbaImage::from_fn(1, 4, |_, y| image::Rgba([y as u8; 4])))?;
+        images.call(&json!({"function":"fillImageRangeAt","key":key,"image":key,
+            "x":0,"y":1,"srcX":0,"srcY":0,"width":1,"height":3}))?;
+        assert_eq!(
+            images.images[key]
+                .pixels()
+                .map(|p| p[0])
+                .collect::<Vec<_>>(),
+            [0, 0, 1, 2]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn blits_clip_destination_and_reject_bad_source_ranges() -> SourceJsResult<()> {
+        let mut images = Images::default();
+        let dst = images.insert(RgbaImage::new(2, 2))?;
+        let src = images.insert(RgbaImage::from_fn(3, 3, |x, y| {
+            image::Rgba([(1 + x + 3 * y) as u8; 4])
+        }))?;
+        images.call(&json!({"function":"fillImageRangeAt","key":dst,"image":src,
+            "x":1,"y":0,"srcX":1,"srcY":1,"width":2,"height":2}))?;
+        images.call(&json!({"function":"fillImageAt","key":dst,"image":src,"x":u32::MAX,"y":1}))?;
+        assert_eq!(
+            images.images[dst]
+                .pixels()
+                .map(|p| p[0])
+                .collect::<Vec<_>>(),
+            [0, 5, 0, 8]
+        );
+        images.call(&json!({"function":"fillImageAt","key":dst,"image":src,"x":0,"y":1}))?;
+        assert_eq!(
+            images.images[dst]
+                .pixels()
+                .map(|p| p[0])
+                .collect::<Vec<_>>(),
+            [0, 5, 1, 2]
+        );
+        assert!(
+            images
+                .call(&json!({"function":"fillImageRangeAt","key":dst,"image":src,
+            "x":0,"y":0,"srcX":2,"srcY":0,"width":2,"height":1}))
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn descramble() -> SourceJsResult<()> {
         let mut a = Images::default();

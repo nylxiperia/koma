@@ -5,7 +5,7 @@ mod decode;
 mod thumbnail;
 
 pub use cache::ImageCache;
-pub use decode::{DecodedImage, decode_bgra8};
+pub use decode::{DecodedImage, decode_bgra8, validate_image_bytes};
 pub use thumbnail::{ThumbnailSpec, decode_thumbnail_bgra8, resize_bgra8};
 
 #[derive(Debug, Clone, thiserror::Error)]

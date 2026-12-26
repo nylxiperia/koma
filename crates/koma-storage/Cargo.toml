@@ -19,7 +19,7 @@ serde_json.workspace = true
 sevenz-rust2.workspace = true
 thiserror.workspace = true
 zip.workspace = true
-tempfile = "3"
+tempfile.workspace = true
 
 [dev-dependencies]
 image.workspace = true

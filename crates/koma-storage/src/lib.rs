@@ -9,6 +9,7 @@ pub mod config_store;
 mod disk_cache;
 pub mod downloads;
 pub mod error;
+mod fs_util;
 pub mod library_db;
 pub mod local_source;
 pub mod natural;

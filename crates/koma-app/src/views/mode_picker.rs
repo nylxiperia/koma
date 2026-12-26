@@ -70,8 +70,7 @@ impl AppShell {
                 if shell.mode_menu.dismiss() {
                     window.focus(&shell.focus_handle(), cx);
                 } else {
-                    shell.dropdown.open = None;
-                    shell.settings.close_picker();
+                    shell.close_popovers();
                     shell.mode_bounds.set(Bounds::default());
                     shell.mode_menu = ModeMenu::Main;
                     window.focus(&shell.mode_focus, cx);

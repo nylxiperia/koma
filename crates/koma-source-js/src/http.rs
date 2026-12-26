@@ -50,14 +50,12 @@ const MAX_BINARY_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 async fn read_limited(mut response: Response, limit: usize) -> SourceJsResult<Vec<u8>> {
     let oversized =
         || SourceJsError::Invalid(format!("HTTP response exceeds size limit of {limit} bytes"));
-    if response
-        .content_length()
-        .is_some_and(|len| len > limit as u64)
-    {
+    let length = response.content_length().unwrap_or_default();
+    if length > limit as u64 {
         return Err(oversized());
     }
     // Also enforce the limit on decoded chunks for compressed or unannounced bodies.
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(length.min(limit as u64).min(8 * 1024 * 1024) as usize);
     while let Some(chunk) = response.chunk().await? {
         if chunk.len() > limit - bytes.len() {
             return Err(oversized());
@@ -211,8 +209,22 @@ impl HttpClient {
         body: Option<Vec<u8>>,
         as_bytes: bool,
     ) -> SourceJsResult<HttpResponse> {
-        let method = Method::from_bytes(method.to_uppercase().as_bytes())
-            .map_err(|err| SourceJsError::Invalid(err.to_string()))?;
+        let method = if let Some(common) = [
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::PATCH,
+            Method::HEAD,
+        ]
+        .into_iter()
+        .find(|m| method.eq_ignore_ascii_case(m.as_str()))
+        {
+            common
+        } else {
+            Method::from_bytes(method.to_ascii_uppercase().as_bytes())
+                .map_err(|err| SourceJsError::Invalid(err.to_string()))?
+        };
         let lane = if as_bytes {
             RequestLane::Media
         } else {
@@ -432,7 +444,10 @@ mod tests {
             }
             SourceJsResult::Ok(())
         };
-        let (body, ()) = tokio::try_join!(client.fetch_text("https://catalog.example/index.json"), server)?;
+        let (body, ()) = tokio::try_join!(
+            client.fetch_text("https://catalog.example/index.json"),
+            server
+        )?;
         assert_eq!(body, "ok");
         assert_eq!(client.diagnostics_snapshot().total_requests, 2);
         Ok(())

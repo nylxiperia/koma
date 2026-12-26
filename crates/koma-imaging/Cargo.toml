@@ -16,6 +16,8 @@ jxl.workspace = true
 moka.workspace = true
 thiserror.workspace = true
 webp.workspace = true
+zune-core.workspace = true
+zune-jpeg.workspace = true
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["avif"] }

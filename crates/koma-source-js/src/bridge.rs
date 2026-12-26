@@ -1,16 +1,17 @@
 use crate::{
     HttpClient, SourceJsError, SourceJsResult,
     convert::{self, Output},
-    html::Documents,
+    html,
     http::{COOKIE_STORE_KEY, HttpBody},
     image_ops::Images,
     jobs::{Budget, Jobs},
 };
 use koma_core::{SourceId, SourceStateStore};
 use rquickjs::{
-    ArrayBuffer, CatchResultExt, Ctx, Error as JsError, Exception, Function, IntoJs, Object,
+    Array, ArrayBuffer, CatchResultExt, Ctx, Error as JsError, Exception, Function, IntoJs, Object,
     Promise, Result as JsResult, Value as JsValue,
     function::{Constructor, Opt, Rest},
+    object::Property,
 };
 use serde_json::{Value, json};
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
@@ -26,7 +27,6 @@ pub struct Host {
     // None only during metadata inspection. No store is reachable in that mode.
     state: Option<InstalledState>,
     http: Arc<HttpClient>,
-    docs: RefCell<Documents>,
     images: RefCell<Images>,
     depth: usize,
 }
@@ -36,7 +36,6 @@ impl Host {
         Self {
             state,
             http,
-            docs: RefCell::default(),
             images: RefCell::default(),
             depth: 0,
         }
@@ -108,10 +107,11 @@ impl Host {
     pub fn install<'js>(self, ctx: &Ctx<'js>, jobs: &Rc<Jobs<'js>>) -> JsResult<Rc<Self>> {
         let globals = ctx.globals();
         let host = Rc::new(self);
+        let documents = html::documents();
         let h = host.clone();
         globals.set(
             "__sync",
-            Function::new(ctx.clone(), move |m: JsValue<'js>| sync(&h, &m))?,
+            Function::new(ctx.clone(), move |m: JsValue<'js>| sync(&h, &documents, &m))?,
         )?;
         // Only the worker owns the queue. Strong links from a JS function
         // back to futures holding JS values would keep the context alive.
@@ -231,12 +231,104 @@ fn random(m: &Value) -> JsResult<Value> {
     }
 }
 
-fn sync<'js>(h: &Host, message: &JsValue<'js>) -> JsResult<JsValue<'js>> {
+// DOM and image requests are flat records. Read their own enumerable fields
+// before borrowing host state, since property getters can re-enter the bridge.
+fn sync_message(message: &JsValue<'_>) -> JsResult<Value> {
+    let Some(object) = message.as_object() else {
+        return json(message);
+    };
+    if message.is_array() || object.contains_key("toJSON")? {
+        return json(message);
+    }
+    let method: JsValue = object.get("method")?;
+    let Some(method) = method.as_string() else {
+        return json(message);
+    };
+    let method = method.to_string()?;
+    if !matches!(method.as_str(), "html" | "image") {
+        return json(message);
+    }
+    let mut method = Some(method);
+    let mut fields = serde_json::Map::new();
+    for key in object.keys::<String>() {
+        let key = key?;
+        if key == "method"
+            && let Some(method) = method.take()
+        {
+            fields.insert(key, Value::String(method));
+            continue;
+        }
+        let value: JsValue = object.get(key.as_str())?;
+        let field = if value.is_undefined() || value.is_symbol() || value.is_function() {
+            continue;
+        } else if let Some(text) = value.as_string() {
+            Value::String(text.to_string()?)
+        } else if let Some(n) = value.as_int() {
+            Value::from(n)
+        } else if let Some(n) = value.as_number() {
+            if n.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&n) {
+                Value::from(n as u64)
+            } else {
+                // Preserve JSON number formatting and non-finite -> null.
+                json(&value)?
+            }
+        } else if let Some(b) = value.as_bool() {
+            Value::Bool(b)
+        } else if value.is_null() {
+            Value::Null
+        } else {
+            // Nested input or BigInt: convert this field directly so earlier getters
+            // on the outer message are never evaluated twice.
+            json(&value)?
+        };
+        fields.insert(key, field);
+    }
+    Ok(Value::Object(fields))
+}
+
+// Define ordinary own data properties, including names such as __proto__.
+fn data_property<T>(value: T) -> Property<T> {
+    Property::from(value).writable().enumerable().configurable()
+}
+
+fn host_value<'js>(ctx: &Ctx<'js>, value: Value) -> JsResult<JsValue<'js>> {
+    match value {
+        Value::Null => Ok(JsValue::new_null(ctx.clone())),
+        Value::Bool(b) => b.into_js(ctx),
+        Value::String(s) => s.into_js(ctx),
+        Value::Number(n) => n
+            .as_f64()
+            .ok_or_else(|| error("invalid host number"))?
+            .into_js(ctx),
+        Value::Array(items) => {
+            let array = Array::new(ctx.clone())?;
+            for (i, item) in items.into_iter().enumerate() {
+                array
+                    .as_object()
+                    .prop(i as u32, data_property(host_value(ctx, item)?))?;
+            }
+            Ok(array.into_value())
+        }
+        Value::Object(fields) => {
+            let object = Object::new(ctx.clone())?;
+            for (key, field) in fields {
+                object.prop(key, data_property(host_value(ctx, field)?))?;
+            }
+            Ok(object.into_value())
+        }
+    }
+}
+
+fn sync<'js>(
+    h: &Host,
+    documents: &impl Fn(&Value) -> Result<Value, &'static str>,
+    message: &JsValue<'js>,
+) -> JsResult<JsValue<'js>> {
     let ctx = message.ctx();
-    let m = json(message)?;
+    let m = sync_message(message)?;
     let value = match field(&m, "method")? {
-        "html" => h.docs.borrow_mut().call(&m).map_err(error)?,
-        "image" => h.images.borrow_mut().call(&m).map_err(error)?,
+        "html" => return host_value(ctx, documents(&m).map_err(error)?),
+        "image" => return host_value(ctx, h.images.borrow_mut().call(&m).map_err(error)?),
         "uuid" => json!(uuid::Uuid::now_v7().to_string()),
         "random" => random(&m)?,
         method @ ("load_data" | "save_data" | "delete_data" | "load_setting" | "save_setting"
@@ -335,10 +427,11 @@ async fn asynchronous<'js>(
                 .map_err(error)?;
             let result = Object::new(ctx.clone())?;
             result.set("status", response.status)?;
-            result.set(
-                "headers",
-                ctx.json_parse(json!(response.headers).to_string())?,
-            )?;
+            let headers = Object::new(ctx.clone())?;
+            for (name, value) in response.headers {
+                headers.prop(name, data_property(value))?;
+            }
+            result.set("headers", headers)?;
             match response.body {
                 HttpBody::Text(text) => result.set("body", text)?,
                 HttpBody::Bytes(b) => result.set("body", buffer(ctx, b)?)?,
@@ -432,7 +525,7 @@ fn transform(host: &Host, bytes: &[u8], hook: &JsValue<'_>) -> JsResult<Vec<u8>>
             .as_function()
             .ok_or_else(|| error("invalid modifyImage callback"))?;
         let key = host.images.borrow_mut().decode(bytes).map_err(error)?;
-        let image: Constructor = hook.ctx().eval("Image")?;
+        let image = hook.ctx().globals().get::<_, Constructor>("Image")?;
         let input: Object = image.construct((key,))?;
         let output: Object = func.call((input,))?;
         let id: u32 = output.get("key")?;

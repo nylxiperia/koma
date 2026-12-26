@@ -16,8 +16,14 @@ use crate::{StorageError, StorageResult, is_supported_image};
 /// Maximum encoded bytes allowed for a single comic page read from disk or an archive (128 MiB).
 pub(crate) const MAX_ENCODED_PAGE_BYTES: u64 = 128 * 1024 * 1024;
 
-fn read_bounded(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+fn read_bounded_with_hint(reader: impl Read, hint: Option<u64>, limit: u64) -> io::Result<Vec<u8>> {
+    if hint.is_some_and(|size| size > limit) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("encoded page exceeds {limit} byte limit"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(hint.unwrap_or(0).min(limit).min(16 * 1024 * 1024) as usize);
     let max_read = limit.saturating_add(1);
     reader.take(max_read).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
@@ -56,7 +62,7 @@ fn error(path: &Path, err: impl std::fmt::Display) -> StorageError {
 
 fn open_zip(path: &Path) -> StorageResult<ZipArchive<BufReader<File>>> {
     let file = File::open(path).map_err(|err| StorageError::io(path, err))?;
-    ZipArchive::new(BufReader::new(file)).map_err(|err| error(path, err))
+    ZipArchive::new(BufReader::with_capacity(64 * 1024, file)).map_err(|err| error(path, err))
 }
 
 pub(crate) fn image_names(path: &Path) -> StorageResult<Vec<String>> {
@@ -102,11 +108,88 @@ pub(crate) fn image_names(path: &Path) -> StorageResult<Vec<String>> {
     Ok(names)
 }
 
-/// Reuse across page turns. Clones share a single solid block decoder and a
-/// bounded history of encoded pages. Other formats bypass the lock entirely.
+const MAX_ARCHIVES: usize = 4;
+const MAX_IDLE_ZIPS: usize = 4;
+type Zip = ZipArchive<BufReader<File>>;
+
+#[derive(PartialEq, Eq)]
+struct ArchiveKey {
+    path: PathBuf,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+impl ArchiveKey {
+    fn new(path: &Path, meta: &fs::Metadata) -> StorageResult<Self> {
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Ok(Self {
+            path: path.to_owned(),
+            modified: meta.modified().map_err(|e| StorageError::io(path, e))?,
+            created: meta.created().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            inode,
+        })
+    }
+}
+
+// Each revision gets its own pool. In-flight reads can finish after eviction
+// without returning handles to a newer revision of the same archive.
+#[derive(Default)]
+struct ArchiveCache<T>(Mutex<VecDeque<(ArchiveKey, Arc<T>)>>);
+
+impl<T: Default> ArchiveCache<T> {
+    fn get(&self, key: ArchiveKey) -> StorageResult<Arc<T>> {
+        let mut entries = self
+            .0
+            .lock()
+            .map_err(|_| error(&key.path, "archive cache lock poisoned"))?;
+        let value = entries
+            .iter()
+            .position(|(k, _)| k.path == key.path)
+            .and_then(|i| entries.remove(i))
+            .filter(|(k, _)| *k == key)
+            .map_or_default(|(_, v)| v);
+        if entries.len() >= MAX_ARCHIVES {
+            entries.pop_front();
+        }
+        entries.push_back((key, value.clone()));
+        Ok(value)
+    }
+}
+
+struct ZipCheckout {
+    pool: Arc<Mutex<Vec<Zip>>>,
+    archive: Option<Zip>,
+}
+
+impl Drop for ZipCheckout {
+    fn drop(&mut self) {
+        let mut idle = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if idle.len() < MAX_IDLE_ZIPS
+            && let Some(zip) = self.archive.take()
+        {
+            idle.push(zip);
+        }
+    }
+}
+
+/// Clones share bounded archive caches and one streaming solid block decoder.
 #[derive(Clone)]
 pub struct LocalPageReader {
     active: Arc<Mutex<Option<SolidArchive>>>,
+    zips: Arc<ArchiveCache<Mutex<Vec<Zip>>>>,
+    headers: Arc<ArchiveCache<Mutex<Option<Arc<Archive>>>>>,
     budget: usize,
 }
 
@@ -125,6 +208,8 @@ impl LocalPageReader {
     pub fn with_budget_bytes(budget: usize) -> Self {
         Self {
             active: Arc::default(),
+            zips: Arc::default(),
+            headers: Arc::default(),
             budget,
         }
     }
@@ -133,8 +218,9 @@ impl LocalPageReader {
         match location {
             PageLocation::LocalFile { path } => {
                 let p = Path::new(path);
-                let mut file = File::open(p).map_err(|err| StorageError::io(p, err))?;
-                read_bounded(&mut file, MAX_ENCODED_PAGE_BYTES)
+                let file = File::open(p).map_err(|err| StorageError::io(p, err))?;
+                let size = file.metadata().map_err(|e| StorageError::io(p, e))?.len();
+                read_bounded_with_hint(file, Some(size), MAX_ENCODED_PAGE_BYTES)
                     .map_err(|err| StorageError::io(p, err))
             }
             PageLocation::RemoteUrl { .. } => Err(StorageError::UnsupportedLocation),
@@ -144,20 +230,37 @@ impl LocalPageReader {
             } => {
                 let path = Path::new(archive_path);
                 match Format::of(path) {
-                    Some(Format::Zip) => {
-                        let mut zip = open_zip(path)?;
-                        let mut entry = zip.by_name(entry_name).map_err(|err| error(path, err))?;
-                        if entry.size() > MAX_ENCODED_PAGE_BYTES {
-                            return Err(error(path, "encoded page exceeds maximum size limit"));
-                        }
-                        read_bounded(&mut entry, MAX_ENCODED_PAGE_BYTES)
-                            .map_err(|err| error(path, err))
-                    }
+                    Some(Format::Zip) => self.read_zip(path, entry_name),
                     Some(Format::SevenZ) => self.read_7z(path, entry_name),
                     None => Err(error(path, "unsupported archive extension")),
                 }
             }
         }
+    }
+
+    fn read_zip(&self, path: &Path, name: &str) -> StorageResult<Vec<u8>> {
+        let meta = fs::metadata(path).map_err(|e| StorageError::io(path, e))?;
+        let pool = self.zips.get(ArchiveKey::new(path, &meta)?)?;
+        let idle = pool
+            .lock()
+            .map_err(|_| error(path, "zip pool lock poisoned"))?
+            .pop();
+        let archive = match idle {
+            Some(zip) => zip,
+            None => open_zip(path)?,
+        };
+        let mut checkout = ZipCheckout {
+            pool,
+            archive: Some(archive),
+        };
+        let zip = checkout
+            .archive
+            .as_mut()
+            .ok_or_else(|| error(path, "missing zip handle"))?;
+        let entry = zip.by_name(name).map_err(|err| error(path, err))?;
+        let size = entry.size();
+        read_bounded_with_hint(entry, Some(size), MAX_ENCODED_PAGE_BYTES)
+            .map_err(|err| error(path, err))
     }
 
     fn read_7z_oneshot(
@@ -181,9 +284,13 @@ impl LocalPageReader {
         let decoder = BlockDecoder::new(1, block, archive, &password, file);
         let mut output = None;
         decoder
-            .for_each_entries(&mut |_, reader| {
+            .for_each_entries(&mut |entry, reader| {
                 if cursor == index {
-                    output = Some(read_bounded(reader, MAX_ENCODED_PAGE_BYTES)?);
+                    output = Some(read_bounded_with_hint(
+                        reader,
+                        Some(entry.size),
+                        MAX_ENCODED_PAGE_BYTES,
+                    )?);
                     return Ok(false);
                 }
                 cursor += 1;
@@ -194,34 +301,37 @@ impl LocalPageReader {
     }
 
     fn read_7z(&self, path: &Path, name: &str) -> StorageResult<Vec<u8>> {
-        if self.budget == 0 {
-            let mut file = File::open(path).map_err(|err| StorageError::io(path, err))?;
-            let archive =
-                Archive::read(&mut file, &Password::empty()).map_err(|err| error(path, err))?;
+        let mut file = File::open(path).map_err(|err| StorageError::io(path, err))?;
+        let metadata = file.metadata().map_err(|e| StorageError::io(path, e))?;
+        let key = ArchiveKey::new(path, &metadata)?;
+        let modified = key.modified;
+        let slot = self.headers.get(key)?;
+        let archive = {
+            // Serialize only initial header parsing for this archive.
+            let mut header = slot
+                .lock()
+                .map_err(|_| error(path, "7z header lock poisoned"))?;
+            if let Some(archive) = header.as_ref() {
+                archive.clone()
+            } else {
+                let archive =
+                    Archive::read(&mut file, &Password::empty()).map_err(|err| error(path, err))?;
+                header.insert(Arc::new(archive)).clone()
+            }
+        };
+        if !archive.is_solid || self.budget == 0 {
             return Self::read_7z_oneshot(path, &archive, &mut file, name);
         }
         let mut active = self
             .active
             .lock()
             .map_err(|_| error(path, "reader lock poisoned"))?;
-        let metadata = fs::metadata(path).map_err(|err| StorageError::io(path, err))?;
-        let modified = metadata
-            .modified()
-            .map_err(|err| StorageError::io(path, err))?;
         if let Some(solid) = active.as_mut()
             && solid.path == path
             && solid.modified == modified
             && solid.len == metadata.len()
         {
             return solid.read(name, self.budget);
-        }
-
-        *active = None;
-        let mut file = File::open(path).map_err(|err| StorageError::io(path, err))?;
-        let archive =
-            Archive::read(&mut file, &Password::empty()).map_err(|err| error(path, err))?;
-        if !archive.is_solid {
-            return Self::read_7z_oneshot(path, &archive, &mut file, name);
         }
         // Keep the first matching index for each entry name so lookup agrees with discovery deduplication.
         let mut indices = HashMap::new();
@@ -233,7 +343,7 @@ impl LocalPageReader {
                 path: path.to_owned(),
                 modified,
                 len: metadata.len(),
-                archive: Arc::new(archive),
+                archive,
                 indices,
                 stream: None,
                 history: VecDeque::new(),
@@ -309,9 +419,13 @@ impl BlockStream {
                 };
                 let password = Password::empty();
                 let decoder = BlockDecoder::new(1, block, &archive, &password, &mut file);
-                let result = decoder.for_each_entries(&mut |_, reader| {
+                let result = decoder.for_each_entries(&mut |entry, reader| {
                     if target == index {
-                        let bytes = read_bounded(reader, MAX_ENCODED_PAGE_BYTES)?;
+                        let bytes = read_bounded_with_hint(
+                            reader,
+                            Some(entry.size),
+                            MAX_ENCODED_PAGE_BYTES,
+                        )?;
                         if results.send(Ok(bytes)).is_err() {
                             return Ok(false);
                         }
@@ -345,5 +459,93 @@ impl BlockStream {
         self.replies
             .recv()
             .map_err(|_| sevenz_rust2::Error::FileNotFound)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn cbz(path: &Path, data: &[u8]) -> TestResult {
+        let mut writer = ZipWriter::new(File::create(path)?);
+        for (name, bytes) in [("1.png", data), ("2.png", b"second".as_slice())] {
+            writer.start_file(name, SimpleFileOptions::default())?;
+            writer.write_all(bytes)?;
+        }
+        writer.finish()?;
+        Ok(())
+    }
+
+    fn entry(path: &Path, name: &str) -> PageLocation {
+        PageLocation::ArchiveEntry {
+            archive_path: path.to_string_lossy().into_owned(),
+            entry_name: name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn concurrent_cbz_reads_share_a_bounded_pool() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.cbz");
+        cbz(&path, b"first")?;
+        let reader = LocalPageReader::new();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (name, expected) = if i % 2 == 0 {
+                    ("1.png", "first")
+                } else {
+                    ("2.png", "second")
+                };
+                let location = entry(&path, name);
+                let reader = reader.clone();
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..16 {
+                        assert!(matches!(reader.read_page_bytes(&location), Ok(bytes) if bytes == expected.as_bytes()));
+                    }
+                });
+            }
+        });
+        let pool = reader
+            .zips
+            .get(ArchiveKey::new(&path, &fs::metadata(&path)?)?)?;
+        let idle = pool.lock().map_err(|_| "poisoned")?.len();
+        assert!((1..=MAX_IDLE_ZIPS).contains(&idle));
+        Ok(())
+    }
+
+    #[test]
+    fn cbz_replacement_invalidates_idle_handles() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.cbz");
+        cbz(&path, b"first")?;
+        let reader = LocalPageReader::new();
+        let location = entry(&path, "1.png");
+        assert_eq!(reader.read_page_bytes(&location)?, b"first");
+        let replacement = dir.path().join("new.cbz");
+        cbz(&replacement, b"a very different page")?;
+        fs::rename(replacement, &path)?;
+        assert_eq!(reader.read_page_bytes(&location)?, b"a very different page");
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_reads_reject_large_metadata_and_underreported_lengths() -> TestResult {
+        let file = tempfile::NamedTempFile::new()?;
+        file.as_file().set_len(MAX_ENCODED_PAGE_BYTES + 1)?;
+        let location = PageLocation::LocalFile {
+            path: file.path().to_string_lossy().into_owned(),
+        };
+        assert!(matches!(LocalPageReader::new().read_page_bytes(&location),
+            Err(StorageError::Io {source, ..}) if source.kind() == io::ErrorKind::InvalidData));
+        assert!(read_bounded_with_hint(&b"1234"[..], Some(1), 3).is_err());
+        assert_eq!(read_bounded_with_hint(&b"123"[..], None, 3)?, b"123");
+        Ok(())
     }
 }

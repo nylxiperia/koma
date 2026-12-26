@@ -21,7 +21,10 @@ use koma_storage::{
     downloads::{ChapterFiles, DownloadStore},
 };
 use tokio::{
-    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    sync::{
+        Semaphore,
+        mpsc::{self, UnboundedReceiver, UnboundedSender},
+    },
     task::{Id, JoinSet},
 };
 
@@ -32,6 +35,7 @@ mod tests;
 
 const CHAPTER_LIMIT: usize = 2;
 const PAGE_LIMIT: usize = 4;
+const VALIDATE_LIMIT: usize = 2;
 type Key = (ComicId, ChapterId);
 
 fn key(task: &DownloadTask) -> Key {
@@ -66,11 +70,41 @@ pub struct Started {
     pub worker: thread::JoinHandle<()>,
 }
 
-/// Clones capture an inexpensive, immutable snapshot for background reads.
+/// Lightweight handle for background offline-page reads and folder inspection.
 #[derive(Clone)]
+pub struct DownloadReader {
+    store: DownloadStore,
+    commands: UnboundedSender<Command>,
+}
+
+impl DownloadReader {
+    /// For background jobs only. Revalidate the entire chapter on every open.
+    pub fn offline_chapter_pages(&self, task: &DownloadTask) -> Option<Vec<PageRef>> {
+        if task.status != Status::Completed {
+            return None;
+        }
+        match self.store.pages(task) {
+            Ok(pages) => Some(pages),
+            Err(e) => {
+                eprintln!("Opening downloaded chapter: {e}");
+                if self.commands.send(Command::Recheck(key(task))).is_err() {
+                    eprintln!("Download worker stopped");
+                }
+                None
+            }
+        }
+    }
+
+    pub fn checked_dir(&self, task: &DownloadTask) -> Result<PathBuf> {
+        Ok(self.store.checked_dir(task)?)
+    }
+}
+
 pub struct DownloadManager {
-    tasks: Arc<Vec<DownloadTask>>,
-    completed: Arc<HashMap<Key, Chapter>>,
+    tasks: Vec<DownloadTask>,
+    index: HashMap<ComicId, HashMap<ChapterId, usize>>,
+    completed: HashMap<Key, Chapter>,
+    generation: u64,
     store: DownloadStore,
     commands: UnboundedSender<Command>,
 }
@@ -86,8 +120,8 @@ impl DownloadManager {
                 task.error = None;
                 db.upsert_download_task(task)?;
             } else if task.status == Status::Completed {
-                match store.completed_chapter(task) {
-                    Ok((chapter, _)) => {
+                match store.completed_chapter_fast(task) {
+                    Ok(chapter) => {
                         completed.insert(key(task), chapter);
                     }
                     Err(e) => {
@@ -97,6 +131,13 @@ impl DownloadManager {
                     }
                 }
             }
+        }
+        let mut index: HashMap<ComicId, HashMap<ChapterId, usize>> = HashMap::new();
+        for (i, task) in tasks.iter().enumerate() {
+            index
+                .entry(task.comic_id.clone())
+                .or_default()
+                .insert(task.chapter_id.clone(), i);
         }
         let (commands, rx) = mpsc::unbounded_channel();
         let (tx, updates) = mpsc::unbounded_channel();
@@ -113,14 +154,17 @@ impl DownloadManager {
             waiting: VecDeque::new(),
             active: HashMap::new(),
             jobs: JoinSet::new(),
+            validate: Arc::new(Semaphore::new(VALIDATE_LIMIT)),
         };
         let worker = thread::Builder::new()
             .name("koma-downloads".into())
             .spawn(move || runtime.block_on(queue.run(rx)))?;
         Ok(Started {
             manager: Self {
-                tasks: Arc::new(tasks),
-                completed: Arc::new(completed),
+                tasks,
+                index,
+                completed,
+                generation: 0,
                 store,
                 commands,
             },
@@ -129,23 +173,49 @@ impl DownloadManager {
         })
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn reader(&self) -> DownloadReader {
+        DownloadReader {
+            store: self.store.clone(),
+            commands: self.commands.clone(),
+        }
+    }
+
     pub fn tasks(&self) -> &[DownloadTask] {
         &self.tasks
     }
 
     pub fn task(&self, comic: &ComicId, chapter: &ChapterId) -> Option<&DownloadTask> {
-        self.tasks
-            .iter()
-            .find(|t| &t.comic_id == comic && &t.chapter_id == chapter)
+        let &slot = self.index.get(comic)?.get(chapter)?;
+        self.tasks.get(slot)
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        for (i, task) in self.tasks.iter().enumerate() {
+            self.index
+                .entry(task.comic_id.clone())
+                .or_default()
+                .insert(task.chapter_id.clone(), i);
+        }
     }
 
     // The local index is enough to supply the HUD, favorites and detail rows.
     // In particular, do not request a cover or wait for a source to restore.
     pub(crate) fn downloaded_detail(&self, comic: &ComicId) -> Option<ComicDetail> {
-        let title = self
-            .tasks()
-            .iter()
-            .find(|t| &t.comic_id == comic && t.status == Status::Completed)?
+        let slots = self.index.get(comic)?;
+        let title = slots
+            .values()
+            .filter_map(|&i| self.tasks.get(i).map(|task| (i, task)))
+            .filter(|(_, task)| task.status == Status::Completed)
+            .max_by(|(ia, a), (ib, b)| {
+                (a.updated_at_unix, std::cmp::Reverse(*ia))
+                    .cmp(&(b.updated_at_unix, std::cmp::Reverse(*ib)))
+            })?
+            .1
             .comic_title
             .clone();
         let mut chapters = self
@@ -171,30 +241,45 @@ impl DownloadManager {
 
     /// Return the derived directory whose images may have changed.
     pub fn apply(&mut self, update: Update) -> Result<Option<PathBuf>> {
-        let tasks = Arc::make_mut(&mut self.tasks);
         let mut invalidate = None;
         match update {
             Update::Changed(task, chapter) => {
+                let k = key(&task);
                 if let Some(chapter) = chapter {
-                    Arc::make_mut(&mut self.completed).insert(key(&task), *chapter);
+                    self.completed.insert(k, *chapter);
                     invalidate = Some(self.store.chapter_dir(&task.comic_id, &task.chapter_id));
-                } else if self.completed.contains_key(&key(&task)) {
-                    Arc::make_mut(&mut self.completed).remove(&key(&task));
+                } else if self.completed.remove(&k).is_some() {
                     invalidate = Some(self.store.chapter_dir(&task.comic_id, &task.chapter_id));
                 }
-                if let Some(old) = tasks
-                    .iter_mut()
-                    .find(|t| t.comic_id == task.comic_id && t.chapter_id == task.chapter_id)
+                if let Some(&slot) = self
+                    .index
+                    .get(&task.comic_id)
+                    .and_then(|chapters| chapters.get(&task.chapter_id))
                 {
-                    *old = task;
+                    self.tasks[slot] = task;
                 } else {
-                    tasks.push(task);
+                    let slot = self.tasks.len();
+                    self.index
+                        .entry(task.comic_id.clone())
+                        .or_default()
+                        .insert(task.chapter_id.clone(), slot);
+                    self.tasks.push(task);
                 }
+                self.generation += 1;
             }
             Update::Removed((comic, chapter)) => {
-                tasks.retain(|t| t.comic_id != comic || t.chapter_id != chapter);
+                let removed = self
+                    .index
+                    .get(&comic)
+                    .and_then(|chapters| chapters.get(&chapter))
+                    .copied();
+                if let Some(slot) = removed {
+                    self.tasks.remove(slot);
+                    self.rebuild_index();
+                }
                 invalidate = Some(self.store.chapter_dir(&comic, &chapter));
-                Arc::make_mut(&mut self.completed).remove(&(comic, chapter));
+                self.completed.remove(&(comic, chapter));
+                self.generation += 1;
             }
             Update::Error(message) => anyhow::bail!(message),
         }
@@ -202,24 +287,17 @@ impl DownloadManager {
     }
 
     /// For background jobs only. Revalidate the entire chapter on every open.
+    #[cfg(test)]
     pub fn offline_chapter_pages(
         &self,
         comic_id: &ComicId,
         chapter_id: &ChapterId,
     ) -> Option<Vec<PageRef>> {
-        let task = self
-            .task(comic_id, chapter_id)
-            .filter(|t| t.status == Status::Completed)?;
-        match self.store.pages(task) {
-            Ok(pages) => Some(pages),
-            Err(e) => {
-                eprintln!("Opening downloaded chapter: {e}");
-                self.send(Command::Recheck(key(task)));
-                None
-            }
-        }
+        let task = self.task(comic_id, chapter_id)?;
+        self.reader().offline_chapter_pages(task)
     }
 
+    #[cfg(test)]
     pub fn checked_dir(&self, task: &DownloadTask) -> Result<PathBuf> {
         Ok(self.store.checked_dir(task)?)
     }
@@ -293,6 +371,7 @@ struct Queue {
     waiting: VecDeque<Key>,
     active: HashMap<Key, Active>,
     jobs: JoinSet<Result<Reply>>,
+    validate: Arc<Semaphore>,
     tx: UnboundedSender<Update>,
 }
 
@@ -369,8 +448,7 @@ impl Queue {
             self.cancel(&k);
             let message = format!("保存下载任务失败。{e}");
             task.status = Status::Failed;
-            task.error = Some(message.clone());
-            let _ = self.tx.send(Update::Error(message));
+            task.error = Some(message);
         }
         let chapter = if task.status == Status::Completed {
             self.active
@@ -557,7 +635,7 @@ impl Queue {
             Ok(()) if task.total_pages == task.completed_pages => task.status = Status::Completed,
             Ok(()) => {
                 if let Some(sources) = &self.sources {
-                    active.fill(&task, sources, &mut self.jobs);
+                    active.fill(&task, sources, &self.validate, &mut self.jobs);
                 }
             }
         }
@@ -602,6 +680,7 @@ impl Active {
         &mut self,
         task: &DownloadTask,
         sources: &SourceManager,
+        validate: &Arc<Semaphore>,
         jobs: &mut JoinSet<Result<Reply>>,
     ) {
         while self.jobs.len() < PAGE_LIMIT
@@ -609,6 +688,7 @@ impl Active {
         {
             let sources = sources.clone();
             let canceled = self.canceled.clone();
+            let validate = validate.clone();
             let (comic, chapter) = key(task);
             let job = jobs.spawn(async move {
                 let PageLocation::RemoteUrl { source_id, url } = page.location else {
@@ -620,8 +700,13 @@ impl Active {
                     .await
                     .map_err(anyhow::Error::msg)?;
                 ensure!(!canceled.load(Ordering::Acquire), "下载已取消。");
+                let _permit = validate
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("图片校验信号量不可用。{e}"))?;
+                ensure!(!canceled.load(Ordering::Acquire), "下载已取消。");
                 let bytes = tokio::task::spawn_blocking(move || {
-                    koma_imaging::decode_bgra8(&bytes)
+                    koma_imaging::validate_image_bytes(&bytes)
                         .map_err(|e| anyhow::anyhow!("第 {} 页图片解码失败。{e}", index + 1))?;
                     Ok::<_, anyhow::Error>(bytes)
                 })

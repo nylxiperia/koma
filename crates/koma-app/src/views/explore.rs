@@ -1,22 +1,24 @@
 mod panels;
+#[cfg(test)]
+mod tests;
 
 use super::{
     AppShell,
     detail::OpenTarget,
-    grid::{CARD_WIDTH, Grid},
+    grid::{Grid, card_metrics},
     input::{self, Input},
     pages,
 };
 use crate::{
     router::Route,
     sources::{SourceInfo, SourceManager},
-    theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
-    ui::{ContextMenu, ContextMenuExt, button, primary_button, scrollbar},
+    theme::{TEXT_CONTROL, ThemePalette},
+    ui::{ContextMenu, ContextMenuExt, button, scrollbar},
 };
 use gpui::{Div, Entity, ScrollHandle, Task, Window, div, prelude::*, px, rems};
 use koma_core::{
     CategoryCatalog, CategoryItem, CategoryOptionGroup, ComicSummary, ExploreContent,
-    InstalledSourceRecord, OptionChoice, SourceId, SourcePageResult,
+    InstalledSourceRecord, OptionChoice, SourceId,
 };
 pub(super) use panels::SourceSettings;
 use std::collections::{HashMap, HashSet};
@@ -85,10 +87,6 @@ fn visible(group: &CategoryOptionGroup, category: &str) -> bool {
     let matches = |names: &Vec<String>| names.iter().any(|n| n == category);
     group.show_when.as_ref().is_none_or(matches)
         && !group.not_show_when.as_ref().is_some_and(matches)
-}
-
-fn has_more<T>(page: &SourcePageResult<T>) -> bool {
-    page.next_cursor.is_some() || page.max_page.is_some_and(|max| page.page < max)
 }
 
 fn target(item: &CategoryItem) -> &str {
@@ -495,30 +493,9 @@ impl AppShell {
             column = column.child(pills().child(self.source_picker(palette, cx)));
         }
         if state.loaded.is_empty() && state.restoring.is_empty() {
-            column = column.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(12.))
-                    .items_center()
-                    .child("暂无可用的在线漫画源")
-                    .child(
-                        primary_button(
-                            "manage-online",
-                            "前往设置",
-                            palette,
-                            true,
-                            cx.listener(|shell, _, window, cx| shell.manage_sources(window, cx)),
-                        )
-                        .h(crate::ui::CONTROL_HEIGHT)
-                        .px(px(12.))
-                        .text_size(rems(TEXT_CONTROL))
-                        .child("前往设置"),
-                    ),
-            );
+            column = column.child(pages::empty_sources_cta(palette, cx));
         }
-        let line = (self.config.font.base_size_px * 1.4).ceil();
-        let height = (CARD_WIDTH * 1.4).ceil() + 12. + 2. * line;
+        let (line, height) = card_metrics(self.config.font.base_size_px);
         let sections = browser.sections();
         let rows: Vec<_> = sections
             .iter()
@@ -540,7 +517,7 @@ impl AppShell {
                 let comic = &items[i];
                 let id = comic.id.clone();
                 let target = comic.clone();
-                button(
+                let card = button(
                     format!("explore-{index}-{i}"),
                     comic.title.clone(),
                     palette,
@@ -551,34 +528,15 @@ impl AppShell {
                 )
                 .context_menu(cx, move |shell, position| {
                     ContextMenu::new(position).favorite_comic(shell, target.clone())
-                })
-                .flex_col()
-                .items_start()
-                .rounded(px(10.))
-                .w(px(CARD_WIDTH))
-                .h(px(height))
-                .line_height(px(line))
-                .gap(px(4.))
-                .child(self.cover(comic.cover.as_ref(), CARD_WIDTH, palette))
-                .child(
-                    div()
-                        .mt(px(4.))
-                        .w_full()
-                        .truncate()
-                        .text_size(rems(TEXT_BODY))
-                        .child(comic.title.clone()),
+                });
+                self.comic_card(
+                    card,
+                    comic.cover.as_ref(),
+                    comic.title.clone(),
+                    comic.subtitle.clone(),
+                    (line, height),
+                    palette,
                 )
-                .when_some(comic.subtitle.clone(), |el, label| {
-                    el.child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(rems(TEXT_CONTROL))
-                            .text_color(palette.muted)
-                            .child(label),
-                    )
-                })
-                .into_any_element()
             });
             let section = div()
                 .flex()
@@ -602,7 +560,7 @@ impl AppShell {
                     .text_size(rems(TEXT_CONTROL))
                     .child("正在加载…"),
             );
-        } else if matches!(&browser.content,Some(ExploreContent::Paged(p)) if has_more(p)) {
+        } else if matches!(&browser.content,Some(ExploreContent::Paged(p)) if pages::has_more(p)) {
             column = column.child(div().flex().justify_center().child(pages::pill(
                 "more",
                 "加载更多",
@@ -747,199 +705,4 @@ impl AppShell {
 
 fn pills() -> Div {
     pages::header_row()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn startup_isolates_broken_sources_and_resumes_a_remote_favorite() -> anyhow::Result<()> {
-        use koma_core::{AppConfig, ChapterId, ComicId, FavoriteComic, ReadingProgress};
-        use koma_storage::{AppPaths, ConfigStore, LibraryDb};
-        let root = std::env::temp_dir().join(format!("koma-explore-{}", std::process::id()));
-        std::fs::create_dir(&root)?;
-        let paths = AppPaths::under_root(&root);
-        paths.ensure_all()?;
-        let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
-        for name in ["broken", "demo", "disabled"] {
-            db.upsert_installed_source(&InstalledSourceRecord {
-                id: SourceId(name.into()),
-                name: name.into(),
-                version: "1".into(),
-                script_file: format!("{name}-source.js"),
-                source_url: None,
-                enabled: name != "disabled",
-                added_at_unix: 0,
-                sort_order: 0,
-            })?;
-        }
-        std::fs::write(
-            paths.sources_dir().join("demo-source.js"),
-            r#"class Demo extends ComicSource {
-            key="demo"
-            name="Demo"
-            version="1"
-            latest={loadNext:cursor=>({comics:[{id:"book",title:cursor??"First"}],next:cursor?null:"Second"})}
-            comic={
-                loadInfo:id=>({title:"Book",chapters:{Main:{a:"A"},Extras:{b:"B"}}}),
-                loadEp:(id,ep)=>({images:["https://demo/1","https://demo/2"]})
-            }
-        }"#,
-        )?;
-        let id = ComicId {
-            source_id: SourceId("demo".into()),
-            raw_id: "book".into(),
-        };
-        db.add_favorite_comic(&FavoriteComic {
-            summary: ComicSummary {
-                id: id.clone(),
-                title: "Book".into(),
-                subtitle: None,
-                tags: vec![],
-                cover: None,
-            },
-            group_name: None,
-            added_at_unix: 0,
-        })?;
-        db.upsert_reading_progress(&ReadingProgress {
-            comic_title: None,
-            chapter_title: None,
-            cover: None,
-            total_pages: None,
-            comic_id: id.clone(),
-            chapter_id: ChapterId("b".into()),
-            page_index: 1,
-            scroll_fraction: 0.,
-            updated_at_unix: 1,
-        })?;
-        drop(db);
-        gpui_platform::headless().run(move |cx| {
-            let store = ConfigStore::new(paths.config_file());
-            let config = AppConfig {
-                last_tab: koma_core::SidebarTab::Explore,
-                active_source: Some("broken".into()),
-                ..AppConfig::default()
-            };
-            let shell = cx.new(|cx| AppShell::new(config, store, &paths, cx));
-            cx.spawn(async move |cx| {
-                let start = std::time::Instant::now();
-                loop {
-                    let ready = cx.update(|cx| {
-                        let state = &shell.read(cx).explore;
-                        state.installed.len() == 3
-                            && state.restoring.is_empty()
-                            && state.browser.pending.is_none()
-                    });
-                    if ready {
-                        break;
-                    }
-                    assert!(start.elapsed() < std::time::Duration::from_secs(15));
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(10))
-                        .await;
-                }
-                let page = shell.update(cx, |s, cx| {
-                    assert_eq!(s.explore.broken.len(), 1);
-                    assert!(s.explore.broken.contains_key(&SourceId("broken".into())));
-                    assert_eq!(s.explore.active.as_ref(), Some(&id.source_id));
-                    assert_eq!(s.config.active_source.as_deref(), Some("demo"));
-                    assert_eq!(s.refresh_generation(), Some(0));
-                    assert!(!s.gallery.has_remote_favorite(&id));
-                    s.fetch_feed(true, cx);
-                    s.explore.browser.pending.take()
-                });
-                if let Some(page) = page {
-                    page.await;
-                }
-                let detail = shell.update(cx, |s, cx| {
-                    let sections = s.explore.browser.sections();
-                    let titles: Vec<_> = sections[0].1.iter().map(|c| c.title.as_str()).collect();
-                    assert_eq!(titles, ["First", "Second"]);
-                    s.load_detail(id, OpenTarget::Browse, cx);
-                    s.opening.take()
-                });
-                if let Some(detail) = detail {
-                    detail.await;
-                }
-                if let Some(pages) = shell.update(cx, |s, _| s.opening.take()) {
-                    pages.await;
-                }
-                let pending = shell.update(cx, |s, cx| {
-                    assert_eq!(s.history.active_sidebar_route(), &Route::Explore);
-                    assert_eq!(s.chapter_group, 1);
-                    assert_eq!(
-                        s.reader
-                            .as_ref()
-                            .map(super::super::reader::ReaderView::mode),
-                        Some(s.config.default_reading_mode)
-                    );
-                    assert!(s.comic_reading_modes.is_empty());
-                    let saved = s
-                        .reader
-                        .as_ref()
-                        .map(super::super::reader::ReaderView::progress);
-                    assert_eq!(
-                        saved.map(|p| (p.chapter_id.0, p.page_index)),
-                        Some(("b".to_owned(), 1))
-                    );
-                    s.take_pending_saves(cx)
-                });
-                pending.await;
-                cx.update(|cx| cx.quit());
-            })
-            .detach();
-        });
-        let paths = AppPaths::under_root(&root);
-        assert_eq!(
-            ConfigStore::new(paths.config_file())
-                .load()?
-                .active_source
-                .as_deref(),
-            Some("demo")
-        );
-        let row = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?
-            .list_all_reading_progress()?
-            .remove(0);
-        assert_eq!(row.comic_title.as_deref(), Some("Book"));
-        assert_eq!(row.chapter_title.as_deref(), Some("B"));
-        assert_eq!(row.total_pages, Some(2));
-        std::fs::remove_dir_all(root)?;
-        Ok(())
-    }
-    #[test]
-    fn category_visibility_obeys_both_lists() {
-        let mut group = CategoryOptionGroup {
-            options: vec![],
-            show_when: None,
-            not_show_when: None,
-        };
-        assert!(visible(&group, "A"));
-        group.not_show_when = Some(vec!["A".into()]);
-        assert!(!visible(&group, "A"));
-        assert!(visible(&group, "B"));
-        group.show_when = Some(vec!["A".into(), "C".into()]);
-        assert!(!visible(&group, "A"));
-        assert!(!visible(&group, "B"));
-        assert!(visible(&group, "C"));
-    }
-
-    #[test]
-    fn pagination_accepts_page_or_cursor() {
-        let mut p = SourcePageResult {
-            items: vec![1],
-            page: 1,
-            max_page: Some(2),
-            next_cursor: None,
-        };
-        assert!(has_more(&p));
-        p.page = 2;
-        assert!(!has_more(&p));
-        p.next_cursor = Some("token".into());
-        assert!(has_more(&p));
-        p.max_page = None;
-        assert!(has_more(&p));
-        p.next_cursor = None;
-        assert!(!has_more(&p));
-    }
 }
