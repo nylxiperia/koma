@@ -18,7 +18,7 @@ use super::{
 use crate::{
     router::Route,
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
-    ui::{CONTROL_HEIGHT, ContextMenu, ContextMenuExt, button, icon, scrollbar},
+    ui::{CONTROL_HEIGHT, ContextMenu, ContextMenuExt, button, icon, primary_button, scrollbar},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -83,6 +83,17 @@ impl Gallery {
         self.remote_error = None;
         self.comics.scroll.set_offset(point(px(0.), px(0.)));
     }
+}
+
+const STARTUP_503_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(800);
+
+fn is_transient_503(message: &str) -> bool {
+    let bytes = message.as_bytes();
+    bytes.windows(3).enumerate().any(|(i, window)| {
+        window == b"503"
+            && (i == 0 || !bytes[i - 1].is_ascii_digit())
+            && (i + 3 == bytes.len() || !bytes[i + 3].is_ascii_digit())
+    })
 }
 
 fn has_more(page: &SourcePageResult<ComicSummary>) -> bool {
@@ -195,6 +206,17 @@ impl AppShell {
         load_folders: bool,
         cx: &mut Context<Self>,
     ) {
+        self.fetch_remote_favorites_attempt(id, append, load_folders, !append, cx);
+    }
+
+    fn fetch_remote_favorites_attempt(
+        &mut self,
+        id: SourceId,
+        append: bool,
+        load_folders: bool,
+        allow_503_retry: bool,
+        cx: &mut Context<Self>,
+    ) {
         let multi_folder = self
             .explore
             .loaded
@@ -255,6 +277,36 @@ impl AppShell {
                 }
                 shell.gallery.remote_pending = None;
                 shell.gallery.remote_error = None;
+                let transient_503 = match &result {
+                    Ok(payload) => payload
+                        .comics
+                        .as_ref()
+                        .err()
+                        .is_some_and(|err| is_transient_503(err)),
+                    Err(e) => is_transient_503(&e.to_string()),
+                };
+                if allow_503_retry && transient_503 {
+                    let retry_source = source_for_apply.clone();
+                    shell.gallery.remote_pending = Some(cx.spawn(async move |shell, cx| {
+                        cx.background_executor().timer(STARTUP_503_RETRY_DELAY).await;
+                        if let Err(error) = shell.update(cx, |shell, cx| {
+                            if shell.explore.active.as_ref() == Some(&retry_source)
+                                && shell.gallery.remote_gen == generation
+                            {
+                                shell.fetch_remote_favorites_attempt(
+                                    retry_source,
+                                    false,
+                                    load_folders,
+                                    false,
+                                    cx,
+                                );
+                            }
+                        }) {
+                            eprintln!("Retrying favorites sync: {error}");
+                        }
+                    }));
+                    return;
+                }
                 match result {
                     Ok(payload) => {
                         if let Some(folders) = payload.folders {
@@ -555,11 +607,8 @@ impl AppShell {
                     if shell.explore.active.as_ref() == Some(&source) {
                         shell.gallery.remote_folders.retain(|f| f.id != deleted);
                         if shell.gallery.active_folder.as_deref() == Some(deleted.as_str()) {
-                            shell.gallery.active_folder = shell
-                                .gallery
-                                .remote_folders
-                                .first()
-                                .map(|f| f.id.clone());
+                            shell.gallery.active_folder =
+                                shell.gallery.remote_folders.first().map(|f| f.id.clone());
                             shell.reload_favorites(&source, cx);
                         }
                     }
@@ -732,7 +781,7 @@ impl AppShell {
         } else if let Some(info) = self.explore.info() {
             let id = &info.descriptor.id;
             let caps = info.descriptor.capabilities;
-            header_row = header_row.child(self.source_picker(info, palette, cx));
+            header_row = header_row.child(self.source_picker(palette, cx));
             if self.can_sync_source_favorites(id) {
                 if caps.favorites_multi_folder {
                     let folders = &self.gallery.remote_folders;
@@ -767,22 +816,32 @@ impl AppShell {
                         .rounded(px(12.))
                         .bg(palette.surface)
                         .child("登录后可同步云端收藏")
-                        .child(pages::pill(
-                            "login-settings",
-                            "前往设置登录",
-                            false,
-                            palette,
-                            cx.listener(move |shell, _, window, cx| {
-                                shell.navigate(Route::Settings, window, cx);
-                                shell.open_source_settings(source.clone(), cx);
-                            }),
-                        )),
+                        .child(
+                            primary_button(
+                                "login-settings",
+                                "前往设置登录",
+                                palette,
+                                true,
+                                cx.listener(move |shell, _, window, cx| {
+                                    shell.navigate(Route::Settings, window, cx);
+                                    shell.open_source_settings(source.clone(), cx);
+                                }),
+                            )
+                            .h(CONTROL_HEIGHT)
+                            .px(px(12.))
+                            .text_size(rems(TEXT_CONTROL))
+                            .child("前往设置登录"),
+                        ),
                 );
             } else {
                 top_block = top_block
                     .child(header_row)
                     .child("此漫画源不支持云端收藏。");
             }
+        } else if !self.explore.loaded.is_empty() {
+            top_block = top_block.child(header_row.child(self.source_picker(palette, cx)));
+        } else if !self.explore.restoring.is_empty() {
+            top_block = top_block.child(header_row.child("加载中…"));
         } else {
             top_block = top_block.child(header_row).child(
                 div()
@@ -790,13 +849,19 @@ impl AppShell {
                     .items_center()
                     .gap(px(12.))
                     .child("暂无可用的在线漫画源")
-                    .child(pages::pill(
-                        "setup-favorites",
-                        "前往设置",
-                        false,
-                        palette,
-                        cx.listener(|shell, _, window, cx| shell.manage_sources(window, cx)),
-                    )),
+                    .child(
+                        primary_button(
+                            "setup-favorites",
+                            "前往设置",
+                            palette,
+                            true,
+                            cx.listener(|shell, _, window, cx| shell.manage_sources(window, cx)),
+                        )
+                        .h(CONTROL_HEIGHT)
+                        .px(px(12.))
+                        .text_size(rems(TEXT_CONTROL))
+                        .child("前往设置"),
+                    ),
             );
         }
 
@@ -970,12 +1035,6 @@ impl AppShell {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&layout.scroll)
-            .on_scroll(cx.listener(|shell, _, _, cx| {
-                if shell.dropdown.open.is_some() {
-                    shell.dropdown.open = None;
-                    cx.notify();
-                }
-            }))
             .pl(pages::PAGE_PAD_LEFT)
             .pr(pages::PAGE_PAD_RIGHT)
             .pb(px(36.))
@@ -1408,5 +1467,15 @@ mod tests {
         image.source_page_index = Some(5);
         image.source_chapter_id = None;
         assert_eq!(source_page(&image), None);
+    }
+
+    #[test]
+    fn transient_503_matches_standalone_status_code_only() {
+        assert!(is_transient_503("Invalid status code: 503"));
+        assert!(is_transient_503("Invalid Status Code 503"));
+        assert!(is_transient_503("HTTP 503 Service Unavailable"));
+        assert!(!is_transient_503("Invalid status code: 210"));
+        assert!(!is_transient_503("Login expired"));
+        assert!(!is_transient_503("comic 15032 not found"));
     }
 }

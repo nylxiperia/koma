@@ -5,7 +5,8 @@ use gpui::{
     prelude::*, px, rems,
 };
 use koma_core::{
-    AppConfig, ChapterId, ComicDetail, ComicId, FavoriteImage, ReadingMode, ReadingProgress,
+    AppConfig, ChapterId, ComicDetail, ComicId, FavoriteImage, ReadingDirection, ReadingMode,
+    ReadingProgress,
 };
 use koma_storage::{AppPaths, ConfigStore};
 
@@ -59,10 +60,14 @@ pub struct AppShell {
     pub(super) mode_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     mode_listeners: Option<[gpui::Subscription; 2]>,
     pub(super) opening: Option<Task<()>>,
+    pub(super) opening_comic: Option<ComicId>,
+    pub(super) opening_gen: u64,
     pub(super) waiting_for_source: Option<(ComicId, OpenTarget)>,
     pub(crate) media: MediaWindow,
     pub(super) installed_fonts: Vec<String>,
     pub(super) settings: pages::SettingsState,
+    pub(super) history_grid: super::grid::Grid,
+    pub(super) comic_reading_directions: HashMap<ComicId, ReadingDirection>,
     pub(super) comic_reading_modes: HashMap<ComicId, ReadingMode>,
     pub(super) reading_progress: HashMap<ComicId, ReadingProgress>,
     pub(super) favorite_images: Vec<FavoriteImage>,
@@ -111,6 +116,8 @@ impl AppShell {
             mode_bounds: std::rc::Rc::default(),
             mode_listeners: None,
             opening: None,
+            opening_comic: None,
+            opening_gen: 0,
             waiting_for_source: None,
             history: NavigationHistory::starting_at(route_for_tab(config.last_tab)),
             config,
@@ -120,6 +127,8 @@ impl AppShell {
             focus_handle: cx.focus_handle(),
             settings: pages::SettingsState::new(cx, &installed_fonts),
             installed_fonts,
+            history_grid: super::grid::Grid::default(),
+            comic_reading_directions: HashMap::new(),
             comic_reading_modes: HashMap::new(),
             reading_progress: HashMap::new(),
             favorite_images: Vec::new(),
@@ -138,16 +147,29 @@ impl AppShell {
         self.focus_handle.clone()
     }
 
-    pub fn take_pending_saves(&mut self, cx: &mut Context<Self>) -> [Option<Task<()>>; 3] {
+    pub fn take_pending_saves(&mut self, cx: &mut Context<Self>) -> Task<()> {
         if let Some(manager) = &self.downloads {
             manager.pause_all();
         }
-        self.flush_progress(cx);
-        [
-            self.pending_save.take(),
-            self.persistence.pending.take(),
-            self.explore.mutation.take(),
-        ]
+        let shell = cx.entity();
+        cx.spawn(async move |_, cx| {
+            // A mutation may enqueue another mutation or change the active source.
+            // Keep the previous save tails in place until those callbacks finish.
+            while let Some(mutation) = shell.update(cx, |s, _| s.explore.mutation.take()) {
+                mutation.await;
+            }
+            shell.update(cx, Self::flush_progress);
+            loop {
+                let next = shell.update(cx, |s, _| {
+                    s.persistence
+                        .pending
+                        .take()
+                        .or_else(|| s.pending_save.take())
+                });
+                let Some(save) = next else { break };
+                save.await;
+            }
+        })
     }
 
     pub fn change_config(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut AppConfig)) {
@@ -214,9 +236,8 @@ impl AppShell {
             Route::Explore => self.refresh_explore(window, cx),
             Route::ComicDetail(_) => self.refresh_detail(cx),
             Route::Settings => self.show_catalog(cx),
-            _ => return,
+            _ => {}
         }
-        cx.notify();
     }
 
     /// Smoke frames must not overwrite the user's last sidebar tab.
@@ -238,6 +259,36 @@ impl AppShell {
     pub fn forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.history.forward();
         self.activate(window, cx);
+    }
+
+    pub(crate) fn dismiss_lists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu.dismiss();
+        self.dropdown.open = None;
+        self.mode_menu.dismiss();
+        if self.settings.picker_open() {
+            self.settings.dismiss_picker(window, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    // GPUI preserves insertion order within a deferred priority. Place the
+    // shield at the window root before any triggers, outside all scroll masks.
+    fn list_backdrop(priority: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
+        gpui::deferred(
+            div()
+                .absolute()
+                .inset_0()
+                .size_full()
+                .occlude()
+                .on_any_mouse_down(
+                    cx.listener(|shell, _, window, cx| shell.dismiss_lists(window, cx)),
+                )
+                .on_scroll(cx.listener(|shell, _, window, cx| shell.dismiss_lists(window, cx))),
+        )
+        .with_priority(priority)
     }
 
     pub(super) fn dismiss_overlays(&mut self) {
@@ -271,8 +322,7 @@ impl AppShell {
     }
 
     pub(super) fn load_route(&mut self, cx: &mut Context<Self>) {
-        self.opening = None;
-        self.waiting_for_source = None;
+        self.cancel_open();
         self.flush_progress(cx);
         self.reader = None;
         if let Route::Reader {
@@ -359,6 +409,7 @@ impl Render for AppShell {
             self.refresh_spinning = false;
         }
         let content = match self.history.current() {
+            Route::History => self.history_view(palette, window, cx).into_any_element(),
             Route::Favorites => self.favorites_view(palette, window, cx).into_any_element(),
             Route::Explore => self.explore_view(palette, window, cx).into_any_element(),
             Route::Library => self.library_view(palette, window, cx).into_any_element(),
@@ -382,7 +433,10 @@ impl Render for AppShell {
             .overflow_hidden()
             .child(content)
             .when(
-                matches!(self.history.current(), Route::Library | Route::Favorites),
+                matches!(
+                    self.history.current(),
+                    Route::Library | Route::Favorites | Route::History
+                ),
                 |el| {
                     el.when_some(self.open_status(), |el, text| {
                         el.child(
@@ -430,31 +484,23 @@ impl Render for AppShell {
                     return;
                 }
                 if event.keystroke.key == "escape"
-                    && shell.dropdown.open.is_some()
-                    && !shell.context_menu.is_open()
+                    && (shell.context_menu.is_open()
+                        || shell.dropdown.open.is_some()
+                        || shell.mode_menu != super::mode_picker::ModeMenu::Closed)
                 {
-                    shell.dropdown.open = None;
-                    window.focus(&shell.focus_handle(), cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                if event.keystroke.key == "escape" && shell.mode_menu.dismiss() {
-                    window.focus(&shell.focus_handle(), cx);
-                    cx.stop_propagation();
-                    cx.notify();
+                    shell.dismiss_lists(window, cx);
                     return;
                 }
                 if shell.page_input.read(cx).is_focused(window) {
                     return;
                 }
-                if shell.context_menu.is_open() {
-                    if event.keystroke.key == "escape" {
-                        shell.context_menu.dismiss();
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                } else if matches!(shell.history.current(), Route::Explore)
+                if shell.context_menu.is_open()
+                    || shell.settings.picker_open()
+                    || shell.mode_menu != super::mode_picker::ModeMenu::Closed
+                {
+                    return;
+                }
+                if matches!(shell.history.current(), Route::Explore)
                     && event.keystroke.key == "escape"
                 {
                     shell.escape_explore(window, cx);
@@ -481,6 +527,12 @@ impl Render for AppShell {
                     shell.change_config(cx, |config| config.font.ui_family = family);
                 }
             }))
+            .when(
+                self.dropdown.open.is_some()
+                    || self.mode_menu != super::mode_picker::ModeMenu::Closed
+                    || self.settings.picker_open(),
+                |el| el.child(Self::list_backdrop(1, cx)),
+            )
             .child(ui::topbar(
                 &self.history,
                 self.refresh_generation(),
@@ -510,7 +562,8 @@ impl Render for AppShell {
                     }),
             )
             .when(self.context_menu.is_open(), |el| {
-                el.child(self.context_menu.overlay(palette, cx))
+                el.child(Self::list_backdrop(2, cx))
+                    .child(self.context_menu.overlay(palette, cx))
             })
             .when(self.settings.sources.is_dragging(), |el| {
                 el.children(self.source_drag_overlay(palette, cx))
@@ -525,6 +578,167 @@ mod tests {
     use super::*;
     use koma_core::{ChapterId, DownloadStatus, DownloadTask, PageLocation, PageRef, SourceId};
     use koma_storage::{LibraryDb, downloads::DownloadStore};
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn list_backdrops_absorb_outside_clicks(cx: &mut gpui::TestAppContext) {
+        use crate::views::{dropdown::DropdownKind, mode_picker::ModeMenu};
+        use gpui::{Modifiers, MouseButton, point};
+        let Ok(root) = tempfile::tempdir() else {
+            panic!("temp directory")
+        };
+        let paths = AppPaths::under_root(root.path());
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let config = AppConfig {
+                last_tab: koma_core::SidebarTab::Settings,
+                ..AppConfig::default()
+            };
+            let mut shell =
+                AppShell::new(config, ConfigStore::new(paths.config_file()), &paths, cx);
+            shell.persistence.pending = None;
+            window.focus(&shell.focus_handle(), cx);
+            shell
+        });
+        let sidebar = point(px(24.), px(18.));
+        let modifiers = Modifiers::none();
+        for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+            shell.update(cx, |s, cx| {
+                s.dropdown.open = Some(DropdownKind::Style);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("source-popover").is_some());
+            cx.simulate_mouse_down(sidebar, button, modifiers);
+            cx.simulate_mouse_up(sidebar, button, modifiers);
+            shell.read_with(cx, |s, _| {
+                assert!(s.dropdown.open.is_none());
+                assert!(!s.config.sidebar_collapsed);
+            });
+        }
+        let wheel = |position| gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Lines(point(0., -1.)),
+            ..gpui::ScrollEvent::default()
+        };
+        let Some(mode) = cx.debug_bounds("reading-mode") else {
+            panic!("reading mode")
+        };
+        cx.simulate_click(mode.center(), modifiers);
+        let Some(main) = cx.debug_bounds("reading-mode-menu") else {
+            panic!("main panel")
+        };
+        cx.simulate_event(wheel(main.center()));
+        assert!(shell.read_with(cx, |s, _| s.mode_menu == ModeMenu::Closed));
+        cx.simulate_click(mode.center(), modifiers);
+        cx.simulate_click(main.origin + point(px(28.), px(45.)), modifiers);
+        assert!(cx.debug_bounds("continuous-menu").is_some());
+        cx.simulate_click(sidebar, modifiers);
+        shell.read_with(cx, |s, _| {
+            assert!(s.mode_menu == ModeMenu::Closed);
+            assert!(!s.config.sidebar_collapsed);
+        });
+        cx.simulate_click(mode.center(), modifiers);
+        cx.simulate_click(main.origin + point(px(28.), px(45.)), modifiers);
+        let Some(side) = cx.debug_bounds("continuous-menu") else {
+            panic!("submenu")
+        };
+        cx.simulate_click(side.origin + point(px(24.), px(18.)), modifiers);
+        shell.read_with(cx, |s, _| {
+            assert!(s.mode_menu == ModeMenu::Closed);
+            assert_eq!(
+                s.config.default_reading_mode,
+                ReadingMode::HorizontalContinuous
+            );
+        });
+        let Some(font) = cx.debug_bounds("font-trigger") else {
+            panic!("font trigger")
+        };
+        cx.simulate_click(font.center(), modifiers);
+        let Some(panel) = cx.debug_bounds("font-picker") else {
+            panic!("font panel")
+        };
+        cx.simulate_click(panel.origin + point(px(20.), px(18.)), modifiers);
+        assert!(shell.read_with(cx, |s, _| s.settings.picker_open()));
+        cx.simulate_click(sidebar, modifiers);
+        shell.read_with(cx, |s, _| {
+            assert!(!s.settings.picker_open());
+            assert!(!s.config.sidebar_collapsed);
+        });
+        shell.update(cx, |s, cx| {
+            s.dropdown.open = Some(DropdownKind::Style);
+            s.context_menu = ui::ContextMenu::new(point(px(600.), px(300.)))
+                .item("test", |_, _, _| panic!("unexpected action"));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let Some(menu) = cx.debug_bounds("source-popover") else {
+            panic!("dropdown")
+        };
+        cx.simulate_click(menu.origin + point(px(12.), px(45.)), modifiers);
+        shell.read_with(cx, |s, _| {
+            assert!(!s.context_menu.is_open() && s.dropdown.open.is_none());
+            assert_eq!(s.config.theme_style, koma_core::ThemeStyle::Monochrome);
+        });
+        // Exercise the real stacked catalog menu and its destructive confirmation.
+        shell.update(cx, |s, cx| {
+            s.config.custom_catalogs.push(koma_core::CatalogSource {
+                id: "test".into(),
+                name: "Test".into(),
+                url: "https://demo/index.json".into(),
+            });
+            s.show_catalog(cx);
+            s.dropdown.open = Some(DropdownKind::Catalog);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let Some(catalog) = cx.debug_bounds("source-popover") else {
+            panic!("catalog")
+        };
+        let row = catalog.origin + point(px(24.), px(18.));
+        cx.simulate_mouse_down(row, MouseButton::Right, modifiers);
+        cx.simulate_mouse_up(row, MouseButton::Right, modifiers);
+        let Some(context) = cx.debug_bounds("context-menu") else {
+            panic!("context")
+        };
+        cx.simulate_event(wheel(context.center()));
+        assert!(shell.read_with(cx, |s, _| !s.context_menu.is_open()));
+        shell.update(cx, |s, cx| {
+            s.dropdown.open = Some(DropdownKind::Catalog);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_down(row, MouseButton::Right, modifiers);
+        cx.simulate_mouse_up(row, MouseButton::Right, modifiers);
+        cx.simulate_click(context.center(), modifiers);
+        shell.read_with(cx, |s, _| {
+            assert!(matches!(
+                s.dialog,
+                Some(crate::views::dialogs::Dialog::DeleteCatalog { .. })
+            ));
+            assert!(!s.context_menu.is_open() && s.dropdown.open.is_none());
+        });
+        cx.simulate_keystrokes("escape");
+        for scroll in [true, false] {
+            shell.update(cx, |s, cx| {
+                s.dropdown.open = Some(DropdownKind::Catalog);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            if scroll {
+                cx.simulate_event(gpui::ScrollEvent {
+                    position: sidebar,
+                    delta: gpui::ScrollDelta::Lines(point(0., -1.)),
+                    ..gpui::ScrollEvent::default()
+                });
+            } else {
+                cx.simulate_keystrokes("escape");
+            }
+            assert!(shell.read_with(cx, |s, _| s.dropdown.open.is_none() && s.dialog.is_none()));
+        }
+        // A normal click on the exact same control must work after dismissal.
+        cx.simulate_click(sidebar, modifiers);
+        assert!(shell.read_with(cx, |s, _| s.config.sidebar_collapsed));
+    }
 
     #[test]
     fn restart_restores_only_last_sidebar_tab() -> anyhow::Result<()> {
@@ -723,6 +937,10 @@ mod tests {
         task.completed_pages = 1;
         db.upsert_download_task(&task)?;
         let saved = ReadingProgress {
+            comic_title: None,
+            chapter_title: None,
+            cover: None,
+            total_pages: None,
             comic_id: comic_id.clone(),
             chapter_id: ChapterId("undownloaded".into()),
             page_index: 8,
@@ -805,9 +1023,7 @@ mod tests {
                         ));
                         s.take_pending_saves(cx)
                     });
-                for save in pending.into_iter().flatten() {
-                    save.await;
-                }
+                pending.await;
                 shell.update(cx, AppShell::close_services).await;
                 cx.update(|cx| cx.quit());
             })

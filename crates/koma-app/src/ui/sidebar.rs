@@ -36,9 +36,10 @@ impl SidebarDrag {
     }
 }
 
-const MAIN_ROUTES: [Route; 4] = [
+const MAIN_ROUTES: [Route; 5] = [
     Route::Explore,
     Route::Favorites,
+    Route::History,
     Route::Downloads,
     Route::Library,
 ];
@@ -198,6 +199,7 @@ fn route_icon(route: &Route) -> &'static str {
         }
         Route::Favorites => "M6 3h12q1 0 1 1v17l-7-5-7 5V4q0-1 1-1z",
         Route::Explore => "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0 M16.5 7.5l-3 6-6 3 3-6z",
+        Route::History => "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0 M12 6v6l4 2.5",
         Route::Downloads => "M12 3v12 M7 10l5 5 5-5 M4 15v4q0 1 1 1h14q1 0 1-1v-4",
         Route::Settings => {
             "M3 7h4m4 0h10 M3 17h10m4 0h4 M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"
@@ -213,7 +215,7 @@ mod tests {
     fn main_navigation_ends_with_local_library() {
         assert_eq!(
             MAIN_ROUTES.map(|route| route.label()),
-            ["探索", "收藏", "下载", "本地"]
+            ["探索", "收藏", "历史", "下载", "本地"]
         );
     }
 

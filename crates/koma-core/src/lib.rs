@@ -11,8 +11,8 @@ pub mod reader;
 pub mod source;
 
 pub use config::{
-    AppConfig, CatalogSource, FontConfig, ReadingAxis, ReadingMode, SidebarTab, ThemeMode,
-    ThemeStyle,
+    AppConfig, CatalogSource, FontConfig, ReadingAxis, ReadingDirection, ReadingMode, SidebarTab,
+    ThemeMode, ThemeStyle,
 };
 pub use error::{CoreError, CoreResult};
 pub use model::{

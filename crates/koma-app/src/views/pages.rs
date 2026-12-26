@@ -1,10 +1,7 @@
 mod fonts;
 
-use std::{cell::Cell, rc::Rc};
-
 use gpui::{
-    App, Bounds, Div, FocusHandle, FontWeight, Pixels, ScrollHandle, Window, div, prelude::*, px,
-    rems,
+    App, Div, FocusHandle, FontWeight, Pixels, ScrollHandle, Window, div, prelude::*, px, rems,
 };
 use koma_core::FontConfig;
 
@@ -99,15 +96,6 @@ fn settings_page(
             .pb(px(56.));
         viewport
             .track_scroll(&shell.settings.scroll)
-            .on_scroll(cx.listener(|shell, _, window, cx| {
-                if shell.dropdown.open.is_some() {
-                    shell.dropdown.open = None;
-                    cx.notify();
-                }
-                if shell.settings.picker.is_some() {
-                    shell.settings.dismiss_picker(window, cx);
-                }
-            }))
             .children(settings(shell, palette, window, cx))
             .into_any_element()
     };
@@ -141,7 +129,6 @@ pub(super) struct SettingsState {
     scroll: ScrollHandle,
     appearance: FocusHandle,
     font_trigger: FocusHandle,
-    trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
     picker: Option<fonts::FontPicker>,
     reading: FocusHandle,
     source_section: FocusHandle,
@@ -157,7 +144,6 @@ impl SettingsState {
             scroll: ScrollHandle::new(),
             appearance: cx.focus_handle(),
             font_trigger: cx.focus_handle().tab_stop(true),
-            trigger_bounds: Rc::default(),
             picker: None,
             reading: cx.focus_handle(),
             source_section: cx.focus_handle(),
@@ -186,7 +172,6 @@ impl SettingsState {
     pub fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<AppShell>) {
         self.close_picker();
         window.focus(&self.font_trigger, cx);
-        cx.notify();
     }
 
     pub fn handle_key(
@@ -322,6 +307,29 @@ fn settings(
         section(false, "阅读")
             .track_focus(&state.reading)
             .child(row("阅读模式", picker))
+            .child(row(
+                "阅读方向",
+                segmented(
+                    [
+                        koma_core::ReadingDirection::Ltr,
+                        koma_core::ReadingDirection::Rtl,
+                    ]
+                    .map(|d| (d.label(), d)),
+                    config.default_reading_direction,
+                    palette,
+                    cx,
+                    |shell, direction, cx| {
+                        shell.change_config(cx, |c| c.default_reading_direction = direction);
+                    },
+                ),
+            ))
+            .child(
+                div()
+                    .mb(px(8.))
+                    .text_size(rems(TEXT_CONTROL))
+                    .text_color(palette.muted)
+                    .child("默认阅读模式与方向仅对未单独设置过的漫画生效。"),
+            )
             .child(row("图片缓存", cache)),
         section(false, "漫画源")
             .track_focus(&state.source_section)

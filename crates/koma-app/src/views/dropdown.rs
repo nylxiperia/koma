@@ -9,7 +9,6 @@ use gpui::{
     deferred, div, point, prelude::*, px, rems, size,
 };
 use koma_core::{FavoriteFolder, SourceId, ThemeStyle};
-use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DropdownKind {
@@ -34,7 +33,7 @@ impl Dropdown {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Choice {
-    Source(SourceId),
+    Source(Option<SourceId>),
     Folder(SourceId, FavoriteFolder),
     Catalog(Option<String>),
     Style(ThemeStyle),
@@ -121,15 +120,12 @@ impl AppShell {
         .child("+ 新建收藏夹")
     }
 
-    pub(super) fn source_picker(
-        &self,
-        info: &SourceInfo,
-        palette: ThemePalette,
-        cx: &Context<Self>,
-    ) -> Div {
+    pub(super) fn source_picker(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
         self.dropdown_view(
-            &Choice::Source(info.descriptor.id.clone()),
-            info.descriptor.name.clone(),
+            &Choice::Source(self.explore.active.clone()),
+            self.explore
+                .info()
+                .map_or_else(|| "加载中…".into(), |info| info.descriptor.name.clone()),
             palette,
             cx,
         )
@@ -160,7 +156,7 @@ impl AppShell {
                 .installed
                 .iter()
                 .filter(|r| r.id != SourceId::local() && self.explore.loaded.contains_key(&r.id))
-                .map(|r| (Choice::Source(r.id.clone()), r.name.clone()))
+                .map(|r| (Choice::Source(Some(r.id.clone())), r.name.clone()))
                 .collect(),
             Choice::Folder(source, _) => self
                 .gallery
@@ -188,7 +184,8 @@ impl AppShell {
     fn choose(&mut self, choice: Choice, cx: &mut Context<Self>) {
         match choice {
             Choice::Style(style) => self.change_config(cx, |cfg| cfg.theme_style = style),
-            Choice::Source(id) => self.select_source(Some(id), cx),
+            Choice::Source(Some(id)) => self.select_source(Some(id), cx),
+            Choice::Source(None) => cx.notify(),
             Choice::Folder(source, folder) => self.select_folder(source, folder.id, cx),
             Choice::Catalog(id) => {
                 self.change_config(cx, |cfg| cfg.active_catalog = id);
@@ -207,8 +204,6 @@ impl AppShell {
         let state = &self.dropdown;
         let kind = current.kind();
         let open = state.open == Some(kind);
-        let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-        let trigger_bounds = bounds.clone();
         let chevron = if open {
             "M6 15l6-6 6 6"
         } else {
@@ -232,6 +227,7 @@ impl AppShell {
                 cx.notify();
             }),
         )
+        .debug_selector(move || trigger_id.into())
         .aria_expanded(open)
         .h(CONTROL_HEIGHT)
         .px(px(11.))
@@ -242,130 +238,110 @@ impl AppShell {
         .text_size(rems(TEXT_CONTROL))
         .child(div().min_w_0().truncate().child(label))
         .child(icon(chevron, palette.muted, 11.));
-        div()
-            .flex()
-            .min_w_0()
-            .on_children_prepainted(move |children, _, _| {
-                if let Some(trigger) = children.first() {
-                    trigger_bounds.set(*trigger);
-                }
-            })
-            .child(trigger)
-            .when(open, |el| {
-                let folders = match current {
-                    Choice::Folder(id, _) => self
-                        .explore
-                        .loaded
-                        .get(id)
-                        .map(|info| (id, info.descriptor.capabilities)),
-                    _ => None,
-                };
-                let create = folders.filter(|(_, caps)| caps.favorites_can_add_folder);
-                let can_delete = folders.is_some_and(|(_, caps)| caps.favorites_can_delete_folder);
-                let rows =
-                    self.choices(current)
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (choice, name))| {
-                            let selected = *current == choice;
-                            let target = choice.clone();
-                            let remove_name = name.clone();
-                            button(
-                                ("source-choice", i),
-                                name.clone(),
-                                palette,
-                                true,
-                                cx.listener(move |shell, _, window, cx| {
-                                    window.focus(&shell.focus_handle(), cx);
-                                    shell.dropdown.open = None;
-                                    if !selected {
-                                        shell.choose(choice.clone(), cx);
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |shell, event: &gpui::MouseDownEvent, _, cx| {
-                                    if let Some(menu) =
-                                        target.catalog_menu(&remove_name, event.position)
-                                    {
-                                        cx.stop_propagation();
-                                        shell.context_menu = menu;
-                                        cx.notify();
-                                    } else if let Some(dialog) = target.folder_dialog(can_delete) {
-                                        cx.stop_propagation();
-                                        shell.open_dialog(dialog, cx);
-                                    }
-                                }),
-                            )
-                            .aria_selected(selected)
-                            .rounded_full()
-                            .w_full()
-                            .h(CONTROL_HEIGHT)
-                            .px(px(10.))
-                            .child(div().flex_1().min_w_0().truncate().child(name))
-                        });
-                let panel = popover("source-popover", palette)
-                    .w(px(if matches!(current, Choice::Style(_)) {
-                        156.
-                    } else {
-                        224.
-                    }))
-                    .on_mouse_down_out(cx.listener(
-                        move |shell, event: &gpui::MouseDownEvent, _, cx| {
-                            let inside_menu = shell.context_menu.is_open()
-                                && shell.context_menu.contains(event.position);
-                            if !inside_menu && !bounds.get().contains(&event.position) {
-                                shell.dropdown.open = None;
+        div().flex().min_w_0().child(trigger).when(open, |el| {
+            let folders = match current {
+                Choice::Folder(id, _) => self
+                    .explore
+                    .loaded
+                    .get(id)
+                    .map(|info| (id, info.descriptor.capabilities)),
+                _ => None,
+            };
+            let create = folders.filter(|(_, caps)| caps.favorites_can_add_folder);
+            let can_delete = folders.is_some_and(|(_, caps)| caps.favorites_can_delete_folder);
+            let rows = self
+                .choices(current)
+                .into_iter()
+                .enumerate()
+                .map(|(i, (choice, name))| {
+                    let selected = *current == choice;
+                    let target = choice.clone();
+                    let remove_name = name.clone();
+                    button(
+                        ("source-choice", i),
+                        name.clone(),
+                        palette,
+                        true,
+                        cx.listener(move |shell, _, window, cx| {
+                            window.focus(&shell.focus_handle(), cx);
+                            shell.dropdown.open = None;
+                            if selected {
                                 cx.notify();
+                            } else {
+                                shell.choose(choice.clone(), cx);
                             }
-                        },
-                    ))
-                    .child(
-                        div()
-                            .id("source-choices")
-                            .track_scroll(&state.scroll)
-                            .flex()
-                            .flex_col()
-                            .max_h(px(240.))
-                            .overflow_y_scroll()
-                            .children(rows)
-                            .when_some(create, |list, (source, _)| {
-                                list.child(
-                                    div()
-                                        .flex_none()
-                                        .h(px(1.))
-                                        .mx(px(10.))
-                                        .my(px(4.))
-                                        .bg(palette.rule),
-                                )
-                                .child(
-                                    self.create_folder_button(source.clone(), palette, cx)
-                                        .w_full(),
-                                )
-                            }),
+                        }),
                     )
-                    .child(scrollbar("source-picker-scrollbar", &state.scroll, palette));
-                let menu = anchored()
-                    .position_mode(AnchoredPositionMode::Local)
-                    .anchor(Anchor::TopLeft)
-                    .attach(
-                        Bounds::new(point(px(0.), px(0.)), size(px(0.), CONTROL_HEIGHT)),
-                        Anchor::BottomLeft,
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |shell, event: &gpui::MouseDownEvent, _, cx| {
+                            if let Some(menu) = target.catalog_menu(&remove_name, event.position) {
+                                cx.stop_propagation();
+                                shell.context_menu = menu;
+                                cx.notify();
+                            } else if let Some(dialog) = target.folder_dialog(can_delete) {
+                                cx.stop_propagation();
+                                shell.open_dialog(dialog, cx);
+                            }
+                        }),
                     )
-                    .offset(point(px(0.), px(6.)))
-                    .snap_to_window_with_margin(px(12.))
-                    .child(panel);
-                el.child(
+                    .aria_selected(selected)
+                    .rounded_full()
+                    .w_full()
+                    .h(CONTROL_HEIGHT)
+                    .px(px(10.))
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                });
+            let panel = popover("source-popover", palette)
+                .w(px(if matches!(current, Choice::Style(_)) {
+                    156.
+                } else {
+                    224.
+                }))
+                .child(
                     div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_0()
-                        .child(deferred(menu)),
+                        .id("source-choices")
+                        .track_scroll(&state.scroll)
+                        .flex()
+                        .flex_col()
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .children(rows)
+                        .when_some(create, |list, (source, _)| {
+                            list.child(
+                                div()
+                                    .flex_none()
+                                    .h(px(1.))
+                                    .mx(px(10.))
+                                    .my(px(4.))
+                                    .bg(palette.rule),
+                            )
+                            .child(
+                                self.create_folder_button(source.clone(), palette, cx)
+                                    .w_full(),
+                            )
+                        }),
                 )
-            })
+                .child(scrollbar("source-picker-scrollbar", &state.scroll, palette));
+            let menu = anchored()
+                .position_mode(AnchoredPositionMode::Local)
+                .anchor(Anchor::TopLeft)
+                .attach(
+                    Bounds::new(point(px(0.), px(0.)), size(px(0.), CONTROL_HEIGHT)),
+                    Anchor::BottomLeft,
+                )
+                .offset(point(px(0.), px(6.)))
+                .snap_to_window_with_margin(px(12.))
+                .child(panel);
+            el.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_0()
+                    .child(deferred(menu).with_priority(1)),
+            )
+        })
     }
 }
 

@@ -5,7 +5,10 @@ use reqwest::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc2822};
@@ -78,7 +81,18 @@ struct State {
 }
 
 #[derive(Default)]
-pub(super) struct HostControls(Mutex<State>);
+pub(super) struct HostControls {
+    state: Mutex<State>,
+    // Monotonic ms since process start; 0 means no active cooldown.
+    cooldown_deadline_ms: AtomicU64,
+}
+
+fn epoch_ms(at: Instant) -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = *START.get_or_init(Instant::now);
+    let ms = at.saturating_duration_since(start).as_millis();
+    u64::try_from(ms).unwrap_or(u64::MAX).max(1)
+}
 
 fn retry_after(header: Option<&HeaderValue>) -> Duration {
     let secs = header
@@ -86,6 +100,17 @@ fn retry_after(header: Option<&HeaderValue>) -> Duration {
         .and_then(|s| retry_seconds(s.trim(), OffsetDateTime::now_utc()))
         .unwrap_or(15);
     Duration::from_secs(secs.clamp(2, 300))
+}
+
+pub(super) fn transient_retry_delay(header: Option<&HeaderValue>) -> Option<Duration> {
+    let Some(header) = header else {
+        return Some(Duration::from_millis(500));
+    };
+    let secs = header
+        .to_str()
+        .ok()
+        .and_then(|s| retry_seconds(s.trim(), OffsetDateTime::now_utc()))?;
+    (secs <= 3).then(|| Duration::from_secs(secs))
 }
 
 fn retry_seconds(value: &str, now: OffsetDateTime) -> Option<u64> {
@@ -121,18 +146,39 @@ impl State {
 
 impl HostControls {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn set_cooldown(&self, host: &str, until: Instant) {
+        let mut state = self.state();
+        let entry = state.host(host);
+        entry.cooldown_until = entry.cooldown_until.max(Some(until));
+        let deadline = epoch_ms(until);
+        self.cooldown_deadline_ms
+            .fetch_max(deadline, Ordering::Relaxed);
+    }
+
     pub(super) fn is_rate_limited(&self) -> bool {
-        let now = Instant::now();
-        let mut limited = false;
-        for host in self.state().hosts.values_mut() {
-            limited |= host.cooldown(now).is_some();
+        let deadline = self.cooldown_deadline_ms.load(Ordering::Relaxed);
+        if deadline == 0 {
+            return false;
         }
-        limited
+        let now = Instant::now();
+        if epoch_ms(now) < deadline {
+            return true;
+        }
+        let mut state = self.state();
+        let mut max_until: Option<Instant> = None;
+        for host in state.hosts.values_mut() {
+            if let Some(until) = host.cooldown(now) {
+                max_until = max_until.max(Some(until));
+            }
+        }
+        let next = max_until.map_or(0, epoch_ms);
+        self.cooldown_deadline_ms.store(next, Ordering::Relaxed);
+        next != 0
     }
 
     pub(super) fn snapshot(&self) -> DiagnosticsSnapshot {
@@ -189,9 +235,7 @@ impl InFlight<'_> {
         self.status = response.status().as_u16();
         if response.status() == StatusCode::TOO_MANY_REQUESTS {
             let until = Instant::now() + retry_after(response.headers().get(RETRY_AFTER));
-            let mut state = self.controls.state();
-            let host = state.host(&self.host);
-            host.cooldown_until = host.cooldown_until.max(Some(until));
+            self.controls.set_cooldown(&self.host, until);
         }
     }
 }
@@ -245,13 +289,16 @@ mod tests {
             .acquire("active".into(), RequestLane::Media)
             .await?;
         let waiting = controls.state().host("waiting").api.clone();
-        let mut state = controls.state();
-        state.host("cooling").cooldown_until = Some(Instant::now() + Duration::from_secs(60));
-        state.host("expired").cooldown_until = Some(Instant::now());
-        drop(state);
+        controls.set_cooldown("cooling", Instant::now() + Duration::from_secs(60));
+        controls.set_cooldown("expired", Instant::now());
         assert!(controls.is_rate_limited());
         let mut state = controls.state();
-        assert!(state.hosts["expired"].cooldown_until.is_none());
+        assert!(
+            state
+                .hosts
+                .get_mut("expired")
+                .is_some_and(|h| h.cooldown(Instant::now()).is_none())
+        );
         for i in 0..HOST_PRUNE_THRESHOLD {
             state.host(&i.to_string());
         }
@@ -293,12 +340,7 @@ mod tests {
             _ = &mut queued => panic!("third API request was not queued"),
             () = std::future::ready(()) => {}
         }
-        controls
-            .state()
-            .hosts
-            .entry("a".into())
-            .or_default()
-            .cooldown_until = Some(Instant::now() + Duration::from_secs(10));
+        controls.set_cooldown("a", Instant::now() + Duration::from_secs(10));
         drop(first);
         assert!(matches!(
             queued.await,
@@ -311,6 +353,7 @@ mod tests {
             .entry("a".into())
             .or_default()
             .cooldown_until = Some(Instant::now());
+        controls.cooldown_deadline_ms.store(1, Ordering::Relaxed);
         assert!(!controls.is_rate_limited());
         drop(acquire().await?);
         Ok(())

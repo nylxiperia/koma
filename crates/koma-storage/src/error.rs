@@ -19,6 +19,9 @@ pub enum StorageError {
     #[error("local source credentials remain after logout")]
     SourceAuthNotCleared,
 
+    #[error("installed source changed during update")]
+    StaleSourceUpdate,
+
     #[error("source order must contain every installed source exactly once")]
     InvalidSourceOrder,
 

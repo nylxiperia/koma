@@ -270,6 +270,19 @@ impl AppShell {
         }
     }
 
+    pub(super) fn cancel_open(&mut self) {
+        self.opening_gen += 1;
+        self.opening = None;
+        self.opening_comic = None;
+        self.waiting_for_source = None;
+    }
+
+    fn begin_open(&mut self, comic: &ComicId) -> u64 {
+        self.cancel_open();
+        self.opening_comic = Some(comic.clone());
+        self.opening_gen
+    }
+
     // The shell owns a single navigation task. Replacing or dropping it
     // cancels delivery of results from a previous click or history entry.
     pub(super) fn load_detail(
@@ -282,7 +295,7 @@ impl AppShell {
         let sources = self.sources.clone();
         let fallback = self.downloaded_detail(&comic);
         cx.notify();
-        self.waiting_for_source = None;
+        let generation = self.begin_open(&comic);
         let requested = match (&target, self.history.current()) {
             (OpenTarget::Page(chapter, _), _)
             | (
@@ -300,7 +313,6 @@ impl AppShell {
                 requested.is_some_and(|id| !detail.chapters.iter().any(|c| &c.id == id))
             })
         {
-            self.opening = None;
             self.waiting_for_source = Some((comic, target));
             return;
         }
@@ -321,7 +333,11 @@ impl AppShell {
                 })
                 .await;
             if let Err(error) = shell.update(cx, |shell, cx| {
+                if shell.opening_gen != generation {
+                    return;
+                }
                 shell.opening = None;
+                shell.opening_comic = None;
                 let partial = result.is_err();
                 let result = result.or_else(|error| {
                     if fallback.is_some() {
@@ -374,6 +390,7 @@ impl AppShell {
     ) {
         let sources = self.sources.clone();
         let downloads = self.downloads.clone();
+        let generation = self.begin_open(&comic);
         self.opening = Some(cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -394,7 +411,11 @@ impl AppShell {
                 })
                 .await;
             if let Err(error) = shell.update(cx, |shell, cx| {
+                if shell.opening_gen != generation {
+                    return;
+                }
                 shell.opening = None;
+                shell.opening_comic = None;
                 match result {
                     Ok((comic, chapter, pages)) if !pages.is_empty() => {
                         let saved = shell
@@ -415,8 +436,15 @@ impl AppShell {
                             .get(&comic)
                             .copied()
                             .unwrap_or(shell.config.default_reading_mode);
-                        shell.reader = Some(ReaderView::new(comic, chapter, pages, mode, position));
-                        shell.schedule_progress(cx);
+                        let direction = shell
+                            .comic_reading_directions
+                            .get(&comic)
+                            .copied()
+                            .unwrap_or(shell.config.default_reading_direction);
+                        let mut reader = ReaderView::new(comic, chapter, pages, mode, position);
+                        reader.set_direction(direction);
+                        shell.reader = Some(reader);
+                        shell.begin_progress(cx);
                     }
                     Ok(_) => shell.toast.show("本话没有可阅读的页面。".into(), cx),
                     Err(error) => shell.toast.show(format!("无法打开章节。{error}"), cx),
@@ -541,6 +569,7 @@ impl AppShell {
                         }
                     }),
                 )
+                .debug_selector(|| "detail-read".into())
                 .h(CONTROL_HEIGHT)
                 .px(px(12.))
                 .child(label),
@@ -952,6 +981,10 @@ mod tests {
         let first = chapter_route(&id, &detail.chapters[0].id);
         let second = detail.chapters[1].id.clone();
         let progress = ReadingProgress {
+            comic_title: None,
+            chapter_title: None,
+            cover: None,
+            total_pages: None,
             comic_id: id.clone(),
             chapter_id: second.clone(),
             page_index: 13,
@@ -1072,6 +1105,10 @@ mod tests {
                 s.reading_progress.insert(
                     id.clone(),
                     ReadingProgress {
+                        comic_title: None,
+                        chapter_title: None,
+                        cover: None,
+                        total_pages: None,
                         comic_id: id.clone(),
                         chapter_id: ChapterId("main-12".into()),
                         page_index: 2,
@@ -1114,13 +1151,7 @@ mod tests {
                 let _ = s.detail_content(palette, None, cx);
             });
             cx.spawn(async move |cx| {
-                for task in shell
-                    .update(cx, AppShell::take_pending_saves)
-                    .into_iter()
-                    .flatten()
-                {
-                    task.await;
-                }
+                shell.update(cx, AppShell::take_pending_saves).await;
                 shell.update(cx, AppShell::close_services).await;
                 cx.update(|cx| cx.quit());
             })

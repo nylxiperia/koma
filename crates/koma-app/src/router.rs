@@ -5,6 +5,7 @@ pub enum Route {
     #[default]
     Library,
     Favorites,
+    History,
     Explore,
     Downloads,
     Settings,
@@ -19,7 +20,12 @@ impl Route {
     pub const fn is_sidebar_tab(&self) -> bool {
         matches!(
             self,
-            Self::Library | Self::Favorites | Self::Explore | Self::Downloads | Self::Settings
+            Self::Library
+                | Self::Favorites
+                | Self::History
+                | Self::Explore
+                | Self::Downloads
+                | Self::Settings
         )
     }
 
@@ -27,6 +33,7 @@ impl Route {
         match self {
             Self::Library | Self::ComicDetail(_) | Self::Reader { .. } => "本地",
             Self::Favorites => "收藏",
+            Self::History => "历史",
             Self::Explore => "探索",
             Self::Downloads => "下载",
             Self::Settings => "设置",
@@ -38,6 +45,7 @@ pub const fn route_for_tab(tab: SidebarTab) -> Route {
     match tab {
         SidebarTab::Library => Route::Library,
         SidebarTab::Favorites => Route::Favorites,
+        SidebarTab::History => Route::History,
         SidebarTab::Explore => Route::Explore,
         SidebarTab::Downloads => Route::Downloads,
         SidebarTab::Settings => Route::Settings,
@@ -47,6 +55,7 @@ pub const fn route_for_tab(tab: SidebarTab) -> Route {
 pub const fn tab_for_route(route: &Route) -> SidebarTab {
     match route {
         Route::Favorites => SidebarTab::Favorites,
+        Route::History => SidebarTab::History,
         Route::Explore => SidebarTab::Explore,
         Route::Downloads => SidebarTab::Downloads,
         Route::Settings => SidebarTab::Settings,
@@ -152,6 +161,7 @@ mod tests {
         let visits = [
             Route::Favorites,
             Route::Explore,
+            Route::History,
             Route::Downloads,
             Route::Settings,
         ];
@@ -261,6 +271,7 @@ mod tests {
         for origin in [
             Route::Explore,
             Route::Favorites,
+            Route::History,
             Route::Downloads,
             Route::Library,
             Route::Settings,

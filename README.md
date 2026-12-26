@@ -19,9 +19,10 @@ Koma focuses on quiet editorial typography, GPU-accelerated rendering, and respo
   - Clean rounded-paper interface with **Default (Monochrome)** and **Flexoki** themes, both sharing instant Light / Dark switching.
   - Custom UI font selector (with live system font previews & search) and scalable typography.
 - **Smooth Reading Experience**
-  - Paged and Continuous (Horizontal & Vertical) reading modes with per-comic persistence and topbar chapter navigation (`上一章` / `下一章`).
+  - Paged and Continuous (Horizontal & Vertical) reading modes with global & per-comic **LTR / RTL** reading direction switching, topbar chapter navigation (`上一章` / `下一章`), and 3-zone paged tap navigation.
+  - Dedicated **History** tab (`历史`) preserving reading progress, titles, and covers across restarts, alongside persisted last active tab and manga source.
   - Independent, opaque page thumbnail sidebar with direct page jumping and decoupled scrolling.
-  - Precision touchpad threshold protection and custom draggable overlay scrollbars.
+  - Custom draggable overlay scrollbars and unified non-click-through list popovers.
   - Decodes JPEG, PNG, WebP, GIF, BMP, AVIF, and JPEG XL (`.jxl`) natively, plus local folders, `.zip`/`.cbz`, and `.7z`/`.cb7` archives.
 - **Venera `.js` Source Ecosystem**
   - Embedded QuickJS (`rquickjs`) runtime with OXC AST transforms for Venera-compatible comic source scripts.

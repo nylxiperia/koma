@@ -11,7 +11,7 @@ use crate::{
     router::Route,
     sources::{SourceInfo, SourceManager},
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
-    ui::{ContextMenu, ContextMenuExt, button, scrollbar},
+    ui::{ContextMenu, ContextMenuExt, button, primary_button, scrollbar},
 };
 use gpui::{Div, Entity, ScrollHandle, Task, Window, div, prelude::*, px, rems};
 use koma_core::{
@@ -31,6 +31,7 @@ pub(super) struct Explore {
     browser: Browser,
     pub(super) mutation: Option<Task<()>>,
     mutation_gen: u64,
+    source_selection_gen: u64,
 }
 
 #[derive(Default)]
@@ -294,7 +295,18 @@ impl AppShell {
     }
 
     pub(super) fn select_source(&mut self, id: Option<SourceId>, cx: &mut Context<Self>) {
+        self.explore.source_selection_gen += 1;
+        self.activate_source(id, cx);
+    }
+
+    fn activate_source(&mut self, id: Option<SourceId>, cx: &mut Context<Self>) {
         self.dropdown.open = None;
+        let active = id.as_ref().map(|source| source.0.clone());
+        if (active.is_some() || self.explore.restoring.is_empty())
+            && self.config.active_source != active
+        {
+            self.change_config(cx, |config| config.active_source = active);
+        }
         self.explore.active = id;
         self.gallery.reset_remote();
         self.start_favorites(cx);
@@ -432,12 +444,6 @@ impl AppShell {
             .flex_1()
             .min_h_0()
             .items_start()
-            .on_scroll(cx.listener(|shell, _, _, cx| {
-                if shell.dropdown.open.is_some() {
-                    shell.dropdown.open = None;
-                    cx.notify();
-                }
-            }))
             .overflow_y_scroll()
             .pl(pages::PAGE_PAD_LEFT)
             .pr(pages::PAGE_PAD_RIGHT)
@@ -485,6 +491,8 @@ impl AppShell {
                 Some(Mode::Categories) => column = column.child(self.categories(palette, cx)),
                 _ => {}
             }
+        } else if !state.loaded.is_empty() {
+            column = column.child(pills().child(self.source_picker(palette, cx)));
         }
         if state.loaded.is_empty() && state.restoring.is_empty() {
             column = column.child(
@@ -494,13 +502,19 @@ impl AppShell {
                     .gap(px(12.))
                     .items_center()
                     .child("暂无可用的在线漫画源")
-                    .child(pages::pill(
-                        "manage-online",
-                        "前往设置",
-                        false,
-                        palette,
-                        cx.listener(|shell, _, window, cx| shell.manage_sources(window, cx)),
-                    )),
+                    .child(
+                        primary_button(
+                            "manage-online",
+                            "前往设置",
+                            palette,
+                            true,
+                            cx.listener(|shell, _, window, cx| shell.manage_sources(window, cx)),
+                        )
+                        .h(crate::ui::CONTROL_HEIGHT)
+                        .px(px(12.))
+                        .text_size(rems(TEXT_CONTROL))
+                        .child("前往设置"),
+                    ),
             );
         }
         let line = (self.config.font.base_size_px * 1.4).ceil();
@@ -609,7 +623,7 @@ impl AppShell {
     fn running_head(&self, info: &SourceInfo, palette: ThemePalette, cx: &Context<Self>) -> Div {
         let browser = &self.explore.browser;
         let head = pills()
-            .child(self.source_picker(info, palette, cx))
+            .child(self.source_picker(palette, cx))
             .children(modes(info).map(|mode| {
                 pages::pill(
                     mode.label(),
@@ -789,6 +803,10 @@ mod tests {
             added_at_unix: 0,
         })?;
         db.upsert_reading_progress(&ReadingProgress {
+            comic_title: None,
+            chapter_title: None,
+            cover: None,
+            total_pages: None,
             comic_id: id.clone(),
             chapter_id: ChapterId("b".into()),
             page_index: 1,
@@ -800,6 +818,7 @@ mod tests {
             let store = ConfigStore::new(paths.config_file());
             let config = AppConfig {
                 last_tab: koma_core::SidebarTab::Explore,
+                active_source: Some("broken".into()),
                 ..AppConfig::default()
             };
             let shell = cx.new(|cx| AppShell::new(config, store, &paths, cx));
@@ -824,6 +843,7 @@ mod tests {
                     assert_eq!(s.explore.broken.len(), 1);
                     assert!(s.explore.broken.contains_key(&SourceId("broken".into())));
                     assert_eq!(s.explore.active.as_ref(), Some(&id.source_id));
+                    assert_eq!(s.config.active_source.as_deref(), Some("demo"));
                     assert_eq!(s.refresh_generation(), Some(0));
                     assert!(!s.gallery.has_remote_favorite(&id));
                     s.fetch_feed(true, cx);
@@ -865,13 +885,25 @@ mod tests {
                     );
                     s.take_pending_saves(cx)
                 });
-                for task in pending.into_iter().flatten() {
-                    task.await;
-                }
+                pending.await;
                 cx.update(|cx| cx.quit());
             })
             .detach();
         });
+        let paths = AppPaths::under_root(&root);
+        assert_eq!(
+            ConfigStore::new(paths.config_file())
+                .load()?
+                .active_source
+                .as_deref(),
+            Some("demo")
+        );
+        let row = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?
+            .list_all_reading_progress()?
+            .remove(0);
+        assert_eq!(row.comic_title.as_deref(), Some("Book"));
+        assert_eq!(row.chapter_title.as_deref(), Some("B"));
+        assert_eq!(row.total_pages, Some(2));
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

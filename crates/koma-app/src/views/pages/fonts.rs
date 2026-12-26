@@ -84,10 +84,11 @@ pub(super) fn trigger(
                         }
                     }));
                 shell.settings.picker = Some(picker);
-                cx.notify();
             }
+            cx.notify();
         }),
     )
+    .debug_selector(|| "font-trigger".into())
     .track_focus(&shell.settings.font_trigger)
     .aria_expanded(open)
     .h(height)
@@ -106,15 +107,9 @@ pub(super) fn trigger(
     )
     .child(icon(chevron, palette.muted, 11.));
 
-    let bounds = shell.settings.trigger_bounds.clone();
     div()
         .flex()
         .min_w_0()
-        .on_children_prepainted(move |children, _, _| {
-            if let Some(trigger) = children.first() {
-                bounds.set(*trigger);
-            }
-        })
         .child(button)
         .when_some(shell.settings.picker.as_ref(), |el, picker| {
             let focused = window.is_some_and(|window| picker.search_focused(window));
@@ -136,7 +131,7 @@ pub(super) fn trigger(
                     .top_0()
                     .right_0()
                     .size_0()
-                    .child(deferred(menu)),
+                    .child(deferred(menu).with_priority(1)),
             )
         })
 }
@@ -428,9 +423,12 @@ impl FontPicker {
                 MouseButton::Left,
                 cx.listener(|shell, _, window, cx| {
                     if let Some(picker) = &mut shell.settings.picker {
+                        let redraw = !picker.search_focused(window) || !picker.caret_visible;
                         window.focus(&picker.search_focus, cx);
                         picker.reset_caret(cx);
-                        cx.notify();
+                        if redraw {
+                            cx.notify();
+                        }
                     }
                 }),
             )
@@ -509,15 +507,6 @@ impl FontPicker {
             .track_focus(&self.panel_focus)
             .w(px(264.))
             .overflow_hidden()
-            .on_mouse_down_out(
-                cx.listener(|shell, event: &gpui::MouseDownEvent, window, cx| {
-                    // Let a second trigger click toggle once, on release.
-                    let trigger = shell.settings.trigger_bounds.get();
-                    if !trigger.contains(&event.position) {
-                        shell.settings.dismiss_picker(window, cx);
-                    }
-                }),
-            )
             .child(search)
             .when(self.filtered.is_empty(), |el| {
                 el.child(

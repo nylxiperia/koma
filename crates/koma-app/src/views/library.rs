@@ -18,7 +18,7 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct Library {
-    comics: Vec<ComicSummary>,
+    pub(super) comics: Vec<ComicSummary>,
     scan: Option<Task<()>>,
     pub(super) managing: bool,
     grid: Grid,
@@ -412,6 +412,10 @@ mod tests {
         };
         let comic = make("b");
         let progress = ReadingProgress {
+            comic_title: None,
+            chapter_title: None,
+            cover: None,
+            total_pages: None,
             comic_id: comic.id.clone(),
             chapter_id: ChapterId(".".into()),
             page_index: 13,

@@ -1,8 +1,6 @@
-use std::{cell::Cell, rc::Rc};
-
 use gpui::{
-    Anchor, AnchoredPositionMode, Bounds, Div, MouseDownEvent, Pixels, ScrollEvent, anchored,
-    canvas, deferred, div, point, prelude::*, px, rems, size,
+    Anchor, AnchoredPositionMode, Bounds, Div, Pixels, anchored, deferred, div, point, prelude::*,
+    px, rems, size,
 };
 use koma_core::ReadingMode;
 
@@ -43,6 +41,13 @@ fn submenu_target(panel: Bounds<Pixels>) -> Bounds<Pixels> {
 }
 
 impl AppShell {
+    fn open_continuous_menu(&mut self, cx: &mut Context<Self>) {
+        if self.mode_menu == ModeMenu::Main {
+            self.mode_menu = ModeMenu::Continuous;
+            cx.notify();
+        }
+    }
+
     pub(super) fn mode_picker(
         &self,
         target: Target,
@@ -74,6 +79,7 @@ impl AppShell {
                 cx.notify();
             }),
         )
+        .debug_selector(|| "reading-mode".into())
         .aria_expanded(open)
         .h(CONTROL_HEIGHT)
         .px(px(11.))
@@ -99,10 +105,6 @@ impl AppShell {
             return root;
         }
         let submenu = self.mode_menu == ModeMenu::Continuous;
-        let trigger_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-        let side_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-        let trigger_hit = trigger_bounds.clone();
-        let side_hit = side_bounds.clone();
         let choice = |value: ReadingMode, selected: bool| {
             button(
                 value.as_str(),
@@ -133,15 +135,11 @@ impl AppShell {
             "连续",
             palette,
             true,
-            cx.listener(|shell, _, _, cx| {
-                shell.mode_menu = ModeMenu::Continuous;
-                cx.notify();
-            }),
+            cx.listener(|shell, _, _, cx| shell.open_continuous_menu(cx)),
         )
         .on_hover(cx.listener(|shell, over: &bool, _, cx| {
-            if *over && shell.mode_menu == ModeMenu::Main {
-                shell.mode_menu = ModeMenu::Continuous;
-                cx.notify();
+            if *over {
+                shell.open_continuous_menu(cx);
             }
         }))
         .aria_expanded(submenu)
@@ -154,36 +152,11 @@ impl AppShell {
         .child("连续")
         .child(icon("M9 5l7 7-7 7", palette.ink, 13.));
 
-        let scroll = cx.listener(|shell, _: &ScrollEvent, _, cx| {
-            if shell.mode_menu.dismiss() {
-                cx.notify();
-            }
-        });
         let main_bounds = self.mode_bounds.clone();
         let target_bounds = main_bounds.get();
         let panel = popover("reading-mode-menu", palette)
+            .on_scroll(cx.listener(|shell, _, window, cx| shell.dismiss_lists(window, cx)))
             .w(px(112.))
-            .on_mouse_down_out(cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
-                if !(trigger_hit.get().contains(&event.position)
-                    || submenu && side_hit.get().contains(&event.position))
-                {
-                    shell.mode_menu.dismiss();
-                    cx.notify();
-                }
-            }))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |_, (), window, _| {
-                        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                            if phase.capture() {
-                                scroll(event, window, cx);
-                            }
-                        });
-                    },
-                )
-                .absolute(),
-            )
             .child(
                 choice(ReadingMode::HorizontalPaged, !mode.is_continuous()).on_hover(cx.listener(
                     |shell, over: &bool, _, cx| {
@@ -196,13 +169,16 @@ impl AppShell {
             )
             .child(continuous)
             .when(submenu && target_bounds.size.width > px(0.), |panel| {
-                let side = popover("continuous-menu", palette).w(px(136.)).children(
-                    [
-                        ReadingMode::HorizontalContinuous,
-                        ReadingMode::VerticalContinuous,
-                    ]
-                    .map(|value| choice(value, mode == value)),
-                );
+                let side = popover("continuous-menu", palette)
+                    .on_scroll(cx.listener(|shell, _, window, cx| shell.dismiss_lists(window, cx)))
+                    .w(px(136.))
+                    .children(
+                        [
+                            ReadingMode::HorizontalContinuous,
+                            ReadingMode::VerticalContinuous,
+                        ]
+                        .map(|value| choice(value, mode == value)),
+                    );
                 // Attach to the second row, including the panel padding. GPUI flips
                 // the attachment to the left when there is no space on the right.
                 panel.child(
@@ -211,15 +187,7 @@ impl AppShell {
                         .attach(submenu_target(target_bounds), Anchor::TopRight)
                         .offset(point(px(4.), px(0.)))
                         .snap_to_window_with_margin(px(12.))
-                        .child(
-                            div()
-                                .on_children_prepainted(move |children, _, _| {
-                                    if let Some(bounds) = children.first() {
-                                        side_bounds.set(*bounds);
-                                    }
-                                })
-                                .child(side),
-                        ),
+                        .child(side),
                 )
             });
         let right = matches!(target, Target::Reader);
@@ -248,19 +216,14 @@ impl AppShell {
                     })
                     .child(panel),
             );
-        root.on_children_prepainted(move |children, _, _| {
-            if let Some(bounds) = children.first() {
-                trigger_bounds.set(*bounds);
-            }
-        })
-        .child(
+        root.child(
             div()
                 .absolute()
                 .top_0()
                 .size_0()
                 .when(right, Styled::right_0)
                 .when(!right, Styled::left_0)
-                .child(deferred(menu)),
+                .child(deferred(menu).with_priority(1)),
         )
     }
 }

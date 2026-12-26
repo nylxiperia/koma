@@ -1,6 +1,6 @@
 use koma_core::{
     ChapterId, ComicId, CoreError, CoreResult, DownloadStatus, DownloadTask, InstalledSourceRecord,
-    ReadingMode, SourceId, SourceStateStore,
+    ReadingDirection, ReadingMode, SourceId, SourceStateStore,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -60,6 +60,24 @@ pub(super) const SCHEMA_V5: &str = "
     );
     PRAGMA user_version = 5;";
 
+// Allow direction-only overrides to inherit the global mode. Rebuild
+// the v3 table to remove the NOT NULL constraint on reading_mode.
+pub(super) const SCHEMA_V6: &str = "
+    ALTER TABLE reading_progress ADD COLUMN comic_title TEXT;
+    ALTER TABLE reading_progress ADD COLUMN chapter_title TEXT;
+    ALTER TABLE reading_progress ADD COLUMN cover_json TEXT;
+    ALTER TABLE reading_progress ADD COLUMN total_pages INTEGER;
+    ALTER TABLE comic_reading_modes RENAME TO modes_v5;
+    CREATE TABLE comic_reading_modes (
+        source_id TEXT NOT NULL, raw_id TEXT NOT NULL,
+        reading_mode TEXT, updated_at_unix INTEGER NOT NULL,
+        PRIMARY KEY (source_id, raw_id)
+    );
+    INSERT INTO comic_reading_modes SELECT source_id, raw_id, reading_mode, updated_at_unix FROM modes_v5;
+    DROP TABLE modes_v5;
+    ALTER TABLE comic_reading_modes ADD COLUMN reading_direction TEXT;
+    PRAGMA user_version = 6;";
+
 fn bump_generation(db: &Connection, source: &str) -> rusqlite::Result<i64> {
     db.query_row(
         "INSERT INTO source_epochs(source_key,generation) VALUES (?,1)
@@ -104,16 +122,46 @@ impl LibraryDb {
 
     pub fn get_comic_reading_mode(&self, comic_id: &ComicId) -> StorageResult<Option<ReadingMode>> {
         Ok(self.connection()?.query_row(
-            "SELECT source_id, raw_id, reading_mode FROM comic_reading_modes WHERE source_id=? AND raw_id=?",
+            "SELECT source_id, raw_id, reading_mode FROM comic_reading_modes WHERE reading_mode IS NOT NULL AND source_id=? AND raw_id=?",
             [&comic_id.source_id.0, &comic_id.raw_id], reading_mode
         ).optional()?)
     }
 
     pub fn list_all_comic_reading_modes(&self) -> StorageResult<HashMap<ComicId, ReadingMode>> {
         let db = self.connection()?;
-        db.prepare("SELECT source_id, raw_id, reading_mode FROM comic_reading_modes")?
+        db.prepare("SELECT source_id, raw_id, reading_mode FROM comic_reading_modes WHERE reading_mode IS NOT NULL")?
             .query_and_then([], |row| Ok((comic_id_from_row(row)?, reading_mode(row)?)))?
             .collect()
+    }
+
+    pub fn save_comic_reading_direction(
+        &self,
+        comic_id: &ComicId,
+        direction: ReadingDirection,
+        updated_at_unix: i64,
+    ) -> StorageResult<()> {
+        self.connection()?.execute(
+            "INSERT INTO comic_reading_modes (source_id, raw_id, reading_direction, updated_at_unix)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(source_id, raw_id) DO UPDATE SET
+                reading_direction = excluded.reading_direction, updated_at_unix = excluded.updated_at_unix",
+            params![comic_id.source_id.0, comic_id.raw_id, direction.as_str(), updated_at_unix],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_all_comic_reading_directions(
+        &self,
+    ) -> StorageResult<HashMap<ComicId, ReadingDirection>> {
+        let db = self.connection()?;
+        db.prepare("SELECT source_id, raw_id, reading_direction FROM comic_reading_modes WHERE reading_direction IS NOT NULL")?
+            .query_and_then([], |row| {
+                let code: String = row.get(2)?;
+                let direction = ReadingDirection::decode(&code).ok_or_else(|| rusqlite::Error::FromSqlConversionFailure(
+                    2, rusqlite::types::Type::Text, format!("unknown reading direction: {code}").into()
+                ))?;
+                Ok((comic_id_from_row(row)?, direction))
+            })?.collect()
     }
 
     pub fn upsert_installed_source(&self, record: &InstalledSourceRecord) -> StorageResult<()> {
@@ -128,8 +176,32 @@ impl LibraryDb {
         data: &HashMap<String, Option<Value>>,
         settings: &HashMap<String, Value>,
     ) -> StorageResult<()> {
+        self.commit_source_install_checked(record, catalog_url, data, settings, None)
+    }
+
+    /// Recheck the update origin in the same transaction as publication.
+    pub fn commit_source_install_checked(
+        &self,
+        record: &InstalledSourceRecord,
+        catalog_url: Option<&str>,
+        data: &HashMap<String, Option<Value>>,
+        settings: &HashMap<String, Value>,
+        expected: Option<(&InstalledSourceRecord, Option<&str>)>,
+    ) -> StorageResult<()> {
         let mut db = self.connection()?;
         let tx = db.transaction()?;
+        if let Some((old, attribution)) = expected
+            && (old.id != record.id || !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM installed_sources LEFT JOIN source_epochs USING(source_key)
+                 WHERE source_key=? AND source_url IS ? AND catalog_url IS ?
+                 AND script_file=? AND version=? AND enabled=? AND sort_order=? AND added_at_unix=? AND name=?)",
+                params![old.id.0, old.source_url, attribution, old.script_file, old.version,
+                        old.enabled, old.sort_order, old.added_at_unix, old.name],
+                |row| row.get::<_, bool>(0),
+            )?)
+        {
+            return Err(StorageError::StaleSourceUpdate);
+        }
         Self::write_record(&tx, record)?;
         let epoch = bump_generation(&tx, &record.id.0)?;
         tx.execute(

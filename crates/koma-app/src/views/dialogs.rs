@@ -13,6 +13,7 @@ use gpui::{Div, Entity, Window, div, prelude::*, px};
 use koma_core::{AppConfig, CatalogSource, ComicId, FavoriteFolder, SourceId};
 
 pub(super) enum Dialog {
+    ClearHistory,
     Import {
         name: Entity<Input>,
         url: Entity<Input>,
@@ -49,9 +50,10 @@ impl Dialog {
             Self::Choose { comic, .. } => Some(&comic.source_id),
             Self::Replace { change, .. } => match change.as_ref() {
                 Change::Replace { source_id, .. } => Some(source_id),
+                Change::ConfirmUpdate { record, .. } => Some(&record.id),
                 _ => None,
             },
-            Self::Import { .. } | Self::DeleteCatalog { .. } => None,
+            Self::ClearHistory | Self::Import { .. } | Self::DeleteCatalog { .. } => None,
         }
     }
 
@@ -233,6 +235,7 @@ impl AppShell {
                     );
                 }
             }
+            Dialog::ClearHistory => self.remove_history(None, cx),
             Dialog::DeleteCatalog { id, .. } => {
                 self.change_config(cx, |cfg| {
                     cfg.custom_catalogs.retain(|c| c.id != id);
@@ -315,6 +318,12 @@ impl AppShell {
                     .child(div().text_color(palette.muted).child("即将安装"))
                     .child(incoming.clone()),
                 Some("确认替换"),
+            ),
+            Dialog::ClearHistory => (
+                "清空历史",
+                None,
+                body.child("清空所有阅读记录和进度？此操作无法撤销。"),
+                Some("清空"),
             ),
             Dialog::DeleteCatalog { name, .. } => (
                 "移除仓库",

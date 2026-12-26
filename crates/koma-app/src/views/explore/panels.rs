@@ -22,6 +22,31 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn update_notice(name: &str, version: &str) -> String {
+    let version = version.trim();
+    let prefix = if version.starts_with(['v', 'V']) {
+        ""
+    } else {
+        "v"
+    };
+    format!("「{name}」已是最新版本（{prefix}{version}）。")
+}
+
+// Wait for higher-priority candidates to settle so worker scheduling
+// cannot change either the selection or the persisted fallback.
+fn restored_source(
+    records: &[InstalledSourceRecord],
+    preferred: Option<&str>,
+    restoring: &std::collections::HashSet<SourceId>,
+    loaded: impl Fn(&SourceId) -> bool,
+) -> Option<SourceId> {
+    let candidates = records
+        .iter()
+        .filter(|r| r.enabled && (restoring.contains(&r.id) || loaded(&r.id)));
+    let winner = candidates.min_by_key(|r| Some(r.id.0.as_str()) != preferred)?;
+    loaded(&winner.id).then(|| winner.id.clone())
+}
+
 const SHIFT_ANIM_MS: u64 = 160;
 const ROW_GAP: f32 = 6.;
 
@@ -227,9 +252,6 @@ impl AppShell {
                             shell.media.invalidate_source(&id, cx);
                             shell.invalidate_source_dialog(&id);
                             shell.explore.loaded.insert(id.clone(), info);
-                            if shell.explore.active.is_none() {
-                                shell.select_source(Some(id.clone()), cx);
-                            }
                         }
                         Err(e) => {
                             let message = format!("无法加载「{name}」。{e}");
@@ -238,11 +260,34 @@ impl AppShell {
                             shell.explore.broken.insert(id, message);
                         }
                     }
+                    shell.select_restored_source(cx);
                 },
             )
             .detach();
         }
         self.explore.installed = records;
+        self.select_restored_source(cx);
+    }
+
+    fn select_restored_source(&mut self, cx: &mut Context<Self>) {
+        let state = &self.explore;
+        if state.active.is_some() {
+            return;
+        }
+        let preferred = self.config.active_source.as_deref();
+        let next = restored_source(&state.installed, preferred, &state.restoring, |id| {
+            state.loaded.contains_key(id)
+        });
+        if next.is_some()
+            || (state.restoring.is_empty()
+                && preferred.is_some()
+                && !state
+                    .installed
+                    .iter()
+                    .any(|r| r.enabled && Some(r.id.0.as_str()) == preferred))
+        {
+            self.activate_source(next, cx);
+        }
     }
 
     fn choose_script(&mut self, cx: &mut Context<Self>) {
@@ -286,7 +331,16 @@ impl AppShell {
         }
         self.settings.sources.drag = None;
         let dialog_gen = self.dialog_gen;
+        let check_update = matches!(
+            change,
+            Change::CheckUpdate { .. } | Change::ConfirmUpdate { .. }
+        );
+        let checked_record = match &change {
+            Change::CheckUpdate { record, .. } => Some(record.clone()),
+            _ => None,
+        };
         let operation = self.explore.mutation_gen + 1;
+        let selection_gen = self.explore.source_selection_gen;
         let pending = self.explore.restoring.clone();
         self.mutate_source(
             cx,
@@ -294,6 +348,10 @@ impl AppShell {
             move |shell, result, cx| {
                 let state = &mut shell.explore;
                 let (id, record, info) = match result {
+                    Ok(ImportOutcome::UpToDate { name, version }) => {
+                        shell.toast.show(update_notice(&name, &version), cx);
+                        return;
+                    }
                     Ok(ImportOutcome::NeedsReplaceConfirmation {
                         existing_name,
                         incoming_name,
@@ -328,17 +386,28 @@ impl AppShell {
                             "{incoming_name} · {incoming_version}\n{}",
                             catalog
                                 .as_ref()
-                                .map_or("本地导入", |entry| entry.catalog_url.as_str())
+                                .map(|entry| entry.catalog_url.as_str())
+                                .or_else(|| checked_record.as_ref()?.source_url.as_deref())
+                                .unwrap_or("本地导入")
                         );
+                        let change = if let Some(record) = checked_record {
+                            Change::ConfirmUpdate {
+                                record,
+                                script,
+                                catalog,
+                            }
+                        } else {
+                            Change::Replace {
+                                source_id,
+                                script,
+                                catalog,
+                            }
+                        };
                         shell.open_dialog(
                             Dialog::Replace {
                                 existing,
                                 incoming,
-                                change: Box::new(Change::Replace {
-                                    source_id,
-                                    script,
-                                    catalog,
-                                }),
+                                change: Box::new(change),
                             },
                             cx,
                         );
@@ -369,14 +438,21 @@ impl AppShell {
                 shell.media.invalidate_source(&id, cx);
                 if let Some(info) = info {
                     state.loaded.insert(id.clone(), info);
-                    shell.select_source(Some(id.clone()), cx);
+                    if (!check_update && state.source_selection_gen == selection_gen)
+                        || state.active.as_ref() == Some(&id)
+                        || (state.active.is_none() && state.restoring.is_empty())
+                    {
+                        shell.activate_source(Some(id.clone()), cx);
+                    }
                 } else if state.active.as_ref() == Some(&id) {
                     let next = state
                         .installed
                         .iter()
                         .find(|r| state.loaded.contains_key(&r.id))
                         .map(|r| r.id.clone());
-                    shell.select_source(next, cx);
+                    shell.activate_source(next, cx);
+                } else {
+                    shell.select_restored_source(cx);
                 }
             },
         );
@@ -504,10 +580,21 @@ impl AppShell {
         if active == "local" {
             return None;
         }
-        self.config
-            .custom_catalogs
-            .iter()
-            .find(|c| c.id == active)
+        self.config.custom_catalogs.iter().find(|c| c.id == active)
+    }
+
+    fn update_catalog_urls(&self) -> Vec<String> {
+        let active = self.active_remote_catalog();
+        active
+            .into_iter()
+            .chain(
+                self.config
+                    .custom_catalogs
+                    .iter()
+                    .filter(|c| active.is_none_or(|a| a.id != c.id)),
+            )
+            .map(|c| c.url.clone())
+            .collect()
     }
 
     pub(in crate::views) fn show_catalog(&mut self, cx: &mut Context<Self>) {
@@ -932,13 +1019,21 @@ impl AppShell {
                 }
             }
             Some(Panel::Catalog { .. }) if self.active_remote_catalog().is_none() => {
-                column = column.child(pages::header_row().child(pages::pill(
-                    "local-import",
-                    "导入 .js 文件",
-                    false,
-                    palette,
-                    cx.listener(|shell, _, _, cx| shell.choose_script(cx)),
-                )));
+                column = column.child(
+                    pages::header_row().child(
+                        primary_button(
+                            "local-import",
+                            "导入 .js 文件",
+                            palette,
+                            true,
+                            cx.listener(|shell, _, _, cx| shell.choose_script(cx)),
+                        )
+                        .h(CONTROL_HEIGHT)
+                        .px(px(12.))
+                        .text_size(rems(TEXT_CONTROL))
+                        .child("导入 .js 文件"),
+                    ),
+                );
                 let mut empty = true;
                 for record in self
                     .explore
@@ -963,11 +1058,10 @@ impl AppShell {
                     );
                 }
                 if empty {
-                    rows = rows.child(
-                        div()
-                            .text_color(palette.muted)
-                            .child("暂未导入本地脚本，也可点击上方「添加源 / 仓库」导入在线仓库。"),
-                    );
+                    rows =
+                        rows.child(div().text_color(palette.muted).child(
+                            "暂未导入本地脚本，也可点击上方「添加源 / 仓库」导入在线仓库。",
+                        ));
                 }
             }
             Some(Panel::Catalog { filter, entries }) => {
@@ -1048,12 +1142,6 @@ impl AppShell {
             .child(
                 div()
                     .id("source-rows")
-                    .on_scroll(cx.listener(|shell, _, _, cx| {
-                        if shell.dropdown.open.is_some() {
-                            shell.dropdown.open = None;
-                            cx.notify();
-                        }
-                    }))
                     .track_scroll(&state.scroll)
                     .flex()
                     .flex_col()
@@ -1162,7 +1250,7 @@ impl AppShell {
                             },
                         ))
                         .child(
-                            button(
+                            primary_button(
                                 "source-login",
                                 "登录",
                                 palette,
@@ -1212,7 +1300,7 @@ impl AppShell {
             let id_btn = id.clone();
             box_el = box_el.child(
                 div().flex().justify_end().child(
-                    button(
+                    primary_button(
                         "source-cookie-login",
                         "验证并登录",
                         palette,
@@ -1344,7 +1432,9 @@ impl AppShell {
             ("toggle", i)
         };
         let switch = if r.enabled {
-            primary_button(toggle_id, label, palette, enabled, action).justify_end()
+            button(toggle_id, label, palette, enabled, action)
+                .bg(palette.hover)
+                .justify_end()
         } else {
             button(toggle_id, label, palette, enabled, action)
                 .border_1()
@@ -1354,7 +1444,7 @@ impl AppShell {
         .h(px(20.))
         .px(px(if r.enabled { 3. } else { 2. }))
         .child(div().size(px(14.)).rounded_full().bg(if r.enabled {
-            palette.on_accent
+            palette.ink
         } else {
             palette.muted
         }));
@@ -1410,9 +1500,22 @@ impl AppShell {
             .child(switch)
             .when(enabled, |el| {
                 let target = r.clone();
-                el.context_menu(cx, move |_, position| {
+                el.context_menu(cx, move |shell, position| {
                     let record = target.clone();
-                    ContextMenu::new(position).item("卸载", move |shell, _, cx| {
+                    let mut menu = ContextMenu::new(position);
+                    if record.source_url.is_some() || !shell.config.custom_catalogs.is_empty() {
+                        let check = record.clone();
+                        menu = menu.item("检查更新", move |shell, _, cx| {
+                            shell.change_source(
+                                Change::CheckUpdate {
+                                    record: check.clone(),
+                                    catalog_urls: shell.update_catalog_urls(),
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    menu.item("卸载", move |shell, _, cx| {
                         shell.change_source(Change::Remove(record.clone()), cx);
                     })
                 })
@@ -1662,13 +1765,7 @@ mod tests {
                 assert!(s.toast.message.is_none());
             });
             cx.spawn(async move |cx| {
-                for task in shell
-                    .update(cx, AppShell::take_pending_saves)
-                    .into_iter()
-                    .flatten()
-                {
-                    task.await;
-                }
+                shell.update(cx, AppShell::take_pending_saves).await;
                 shell.update(cx, AppShell::close_services).await;
                 cx.update(|cx| cx.quit());
             })
@@ -1720,6 +1817,209 @@ mod tests {
             (200., 2),
         ] {
             assert_eq!(state.drag_target(px(y)), Some(target));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn manual_picker_works_while_preferred_source_restores(cx: &mut gpui::TestAppContext) {
+        use crate::{router::Route, sources::SourceInfo};
+        use koma_core::{SourceDescriptor, SourceKind};
+        let Ok(root) = tempfile::tempdir() else {
+            panic!("temp dir")
+        };
+        let paths = AppPaths::under_root(root.path());
+        let a = SourceId("alpha".into());
+        let b = SourceId("beta".into());
+        let info = |id: &SourceId| SourceInfo {
+            descriptor: SourceDescriptor {
+                id: id.clone(),
+                name: id.0.clone(),
+                version: "1".into(),
+                kind: SourceKind::VeneraJs,
+                capabilities: koma_core::SourceCapabilities::default(),
+            },
+            settings: vec![],
+            pages: vec![],
+            search: vec![],
+            account: koma_core::SourceAccountSpec::default(),
+            account_status: crate::sources::AccountStatus::default(),
+        };
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let config = AppConfig {
+                active_source: Some(a.0.clone()),
+                ..AppConfig::default()
+            };
+            let mut s = AppShell::new(config, ConfigStore::new(paths.config_file()), &paths, cx);
+            s.persistence.pending = None;
+            for id in [&a, &b] {
+                s.explore.installed.push(InstalledSourceRecord {
+                    id: id.clone(),
+                    name: id.0.clone(),
+                    version: "1".into(),
+                    script_file: format!("{}.js", id.0),
+                    source_url: None,
+                    enabled: true,
+                    added_at_unix: 1,
+                    sort_order: 0,
+                });
+            }
+            s.explore.restoring.insert(a.clone());
+            s.explore.loaded.insert(b.clone(), info(&b));
+            s.select_restored_source(cx);
+            s.navigate(Route::Explore, window, cx);
+            s
+        });
+        assert!(shell.read_with(cx, |s, _| s.explore.active.is_none()));
+        assert!(cx.debug_bounds("source-picker").is_some());
+        shell.update(cx, |s, cx| {
+            s.history.navigate(Route::Favorites);
+            s.load_route(cx);
+        });
+        cx.run_until_parked();
+        let Some(trigger) = cx.debug_bounds("source-picker") else {
+            panic!("favorites picker")
+        };
+        cx.simulate_click(trigger.center(), gpui::Modifiers::none());
+        let Some(menu) = cx.debug_bounds("source-popover") else {
+            panic!("choices")
+        };
+        cx.simulate_click(
+            menu.origin + gpui::point(px(24.), px(18.)),
+            gpui::Modifiers::none(),
+        );
+        shell.update(cx, |s, cx| {
+            assert_eq!(s.explore.active.as_ref(), Some(&b));
+            s.explore.restoring.remove(&a);
+            s.explore.loaded.insert(a.clone(), info(&a));
+            s.select_restored_source(cx);
+            assert_eq!(s.explore.active.as_ref(), Some(&b));
+            assert_eq!(s.config.active_source.as_deref(), Some("beta"));
+
+            // If the active source is removed while another restore is pending,
+            // a failed last restore must clear the obsolete preference.
+            s.explore.loaded.clear();
+            s.explore.installed.retain(|r| r.id != b);
+            s.explore.restoring.insert(a.clone());
+            s.activate_source(None, cx);
+            assert_eq!(s.config.active_source.as_deref(), Some("beta"));
+            s.explore.restoring.remove(&a);
+            s.select_restored_source(cx);
+            assert_eq!(s.config.active_source, None);
+        });
+    }
+
+    #[test]
+    fn mutations_respect_newer_selections_and_shutdown_persists_the_last_install()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths::under_root(root.path());
+        paths.ensure_all()?;
+        let script = |name: &str| root.path().join(format!("{name}.js"));
+        for name in ["alpha", "beta", "gamma", "delta"] {
+            std::fs::write(
+                script(name),
+                format!(
+                    r#"class Demo extends ComicSource {{
+                key="{name}"
+                name="{name}"
+                version="1"
+            }}"#
+                ),
+            )?;
+        }
+        let files = ["alpha", "beta", "gamma", "delta"].map(script);
+        let store = ConfigStore::new(paths.config_file());
+        let saved = store.clone();
+        gpui_platform::headless().run(move |cx| {
+            let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
+            cx.spawn(async move |cx| {
+                if let Some(start) = shell.update(cx, |s, _| s.persistence.pending.take()) {
+                    start.await;
+                }
+                let [a, b, c, d] = files;
+                for script in [a, b] {
+                    if let Some(task) = shell.update(cx, |s, cx| {
+                        s.change_source(Change::Import(script), cx);
+                        s.explore.mutation.take()
+                    }) {
+                        task.await;
+                    }
+                }
+                if let Some(task) = shell.update(cx, |s, cx| {
+                    s.change_source(Change::Import(c), cx);
+                    s.select_source(Some(SourceId("alpha".into())), cx);
+                    s.explore.mutation.take()
+                }) {
+                    task.await;
+                }
+                shell
+                    .update(cx, |s, cx| {
+                        assert!(s.explore.loaded.contains_key(&SourceId("gamma".into())));
+                        assert_eq!(s.config.active_source.as_deref(), Some("alpha"));
+                        s.change_source(Change::Import(d), cx);
+                        s.take_pending_saves(cx)
+                    })
+                    .await;
+                shell.update(cx, AppShell::close_services).await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert_eq!(saved.load()?.active_source.as_deref(), Some("delta"));
+        Ok(())
+    }
+
+    #[test]
+    fn preferred_source_waits_for_restore_then_falls_back_in_installed_order() {
+        let [a, b, c] = ["a", "b", "c"].map(|key| SourceId(key.into()));
+        let mut records = [&c, &a, &b].map(|id| InstalledSourceRecord {
+            id: id.clone(),
+            name: id.0.clone(),
+            version: "1".into(),
+            script_file: String::new(),
+            source_url: None,
+            enabled: true,
+            added_at_unix: 1,
+            sort_order: 0,
+        });
+        let choose =
+            |rows: &[InstalledSourceRecord], key, pending: &[SourceId], ready: &[&SourceId]| {
+                restored_source(rows, key, &pending.iter().cloned().collect(), |id| {
+                    ready.contains(&id)
+                })
+            };
+        assert_eq!(
+            choose(&records, Some("a"), &[a.clone(), c.clone()], &[&b]),
+            None
+        );
+        assert_eq!(
+            choose(&records, Some("a"), std::slice::from_ref(&c), &[&a, &b]),
+            Some(a.clone())
+        );
+        assert_eq!(choose(&records, Some("a"), &[], &[&b]), Some(b.clone()));
+        assert_eq!(
+            choose(&records, None, std::slice::from_ref(&c), &[&b]),
+            None
+        );
+        assert_eq!(
+            choose(&records, Some("missing"), &[], &[&b, &c]),
+            Some(c.clone())
+        );
+        records[1].enabled = false;
+        assert_eq!(choose(&records, Some("a"), &[], &[&a, &b]), Some(b));
+    }
+
+    #[test]
+    fn up_to_date_notice_prefixes_only_bare_versions() {
+        for version in ["2", "v2", "V2"] {
+            assert_eq!(
+                update_notice("Demo", version),
+                format!(
+                    "「Demo」已是最新版本（{}2）。",
+                    if version == "V2" { "V" } else { "v" }
+                )
+            );
         }
     }
 
@@ -1878,7 +2178,7 @@ mod tests {
                         ThemePalette::from(s.config.theme),
                         cx,
                     );
-                    s.select_source(None, cx);
+                    s.activate_source(None, cx);
                     assert!(s.dropdown.open.is_none());
                     s.mode_menu = crate::views::mode_picker::ModeMenu::Continuous;
                     s.open_source_settings(id.clone(), cx);

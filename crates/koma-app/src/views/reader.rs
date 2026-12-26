@@ -8,7 +8,7 @@ use gpui::{
 };
 use koma_core::{
     Chapter, ChapterId, ComicId, FavoriteImage, FavoriteImageId, PageLocation, PageRef,
-    ReaderState, ReadingAxis, ReadingMode, ReadingProgress, model::PageId,
+    ReaderState, ReadingAxis, ReadingDirection, ReadingMode, ReadingProgress, model::PageId,
 };
 use koma_storage::{FavoriteImageMeta, LibraryDb, content_hash_hex};
 
@@ -24,6 +24,8 @@ use crate::{
 
 pub(super) struct ReaderView {
     state: ReaderState,
+    direction: ReadingDirection,
+    strip_limit: f32,
     drawer_open: bool,
     thumb_scroll: UniformListScrollHandle,
     thumb_range: Cell<Range<usize>>,
@@ -50,6 +52,8 @@ struct Strip {
 }
 
 const ESTIMATED_ASPECT: f32 = 5. / 7.;
+// Mirroring a fractional offset twice can land just to either side of an edge.
+const EDGE_EPSILON: f32 = 0.01;
 
 impl Strip {
     fn layout(pages: &[PageRef], cross: f32, horizontal: bool) -> Self {
@@ -79,9 +83,20 @@ impl Strip {
 
     fn page_at(&self, position: f32) -> usize {
         self.edges
-            .partition_point(|&edge| edge <= position)
+            .partition_point(|&edge| edge <= position + EDGE_EPSILON)
             .saturating_sub(1)
             .min(self.edges.len().saturating_sub(2))
+    }
+
+    fn position(&self, distance: f32) -> (usize, f32) {
+        let page = self.page_at(distance);
+        let within = distance - self.edges[page];
+        let fraction = if distance <= self.edges[page] + EDGE_EPSILON {
+            0.
+        } else {
+            (within / self.extent(page)).min(1.)
+        };
+        (page, fraction)
     }
 
     fn extent(&self, index: usize) -> f32 {
@@ -99,8 +114,7 @@ impl Strip {
     }
 
     fn remap(&self, new: &Self, position: f32) -> f32 {
-        let index = self.page_at(position);
-        let fraction = (position - self.edges[index]) / self.extent(index);
+        let (index, fraction) = self.position(position);
         new.edges[index] + fraction * new.extent(index)
     }
 }
@@ -137,13 +151,20 @@ enum Command {
     SetZoom(f32),
 }
 
-fn shortcut(key: &str, mode: ReadingMode) -> Option<Command> {
-    let horizontal = !mode.is_continuous() || mode.axis() == ReadingAxis::Horizontal;
+fn horizontal_turn(right: bool, direction: ReadingDirection) -> Command {
+    if right == (direction == ReadingDirection::Ltr) {
+        Command::Next
+    } else {
+        Command::Previous
+    }
+}
+
+fn shortcut(key: &str, mode: ReadingMode, direction: ReadingDirection) -> Option<Command> {
     let vertical = !mode.is_continuous() || mode.axis() == ReadingAxis::Vertical;
     Some(match key {
-        "left" | "a" if horizontal => Command::Previous,
+        "left" | "a" => horizontal_turn(false, direction),
         "up" | "w" | "pageup" if vertical => Command::Previous,
-        "right" | "d" if horizontal => Command::Next,
+        "right" | "d" => horizontal_turn(true, direction),
         "down" | "s" | "pagedown" if vertical => Command::Next,
         "space" => Command::Next,
         "home" => Command::First,
@@ -194,11 +215,14 @@ fn page_from_fraction(fraction: f32, total: usize) -> usize {
     ((fraction.clamp(0., 1.) * last as f32).round() as usize).min(last)
 }
 
-fn page_turn(x: f32, left: f32, width: f32) -> Command {
-    if x - left < width * 0.5 {
-        Command::Previous
+fn page_turn(x: f32, left: f32, width: f32, direction: ReadingDirection) -> Option<Command> {
+    let local = x - left;
+    if local < width / 3. {
+        Some(horizontal_turn(false, direction))
+    } else if local > 2. * width / 3. {
+        Some(horizontal_turn(true, direction))
     } else {
-        Command::Next
+        None
     }
 }
 
@@ -214,6 +238,8 @@ impl ReaderView {
         let current = state.current_page();
         Self {
             state,
+            direction: ReadingDirection::Ltr,
+            strip_limit: 0.,
             drawer_open: false,
             thumb_scroll: UniformListScrollHandle::new(),
             thumb_range: Cell::default(),
@@ -251,6 +277,10 @@ impl ReaderView {
     pub(super) fn progress(&self) -> ReadingProgress {
         let id = self.page_id();
         ReadingProgress {
+            comic_title: None,
+            chapter_title: None,
+            cover: None,
+            total_pages: Some(self.pages.len()),
             comic_id: id.comic_id,
             chapter_id: id.chapter_id,
             page_index: id.index,
@@ -318,6 +348,39 @@ impl ReaderView {
         }
     }
 
+    pub(super) fn set_direction(&mut self, direction: ReadingDirection) {
+        if self.direction != direction {
+            self.direction = direction;
+            self.turn_pixels = 0.;
+            if self.mode() == ReadingMode::HorizontalContinuous {
+                self.pending_target = Some(self.state.current_page());
+            }
+        }
+    }
+
+    fn reversed(&self) -> bool {
+        self.direction == ReadingDirection::Rtl && self.mode() == ReadingMode::HorizontalContinuous
+    }
+
+    // Prefix sums and saved fractions always run in reading order. Only
+    // the GPUI scroll handle measures from the physical left edge.
+    fn mirror(&self, distance: f32) -> f32 {
+        if self.reversed() {
+            self.strip_limit - distance
+        } else {
+            distance
+        }
+    }
+
+    fn distance(&self) -> f32 {
+        let offset = self.scroll.offset();
+        let physical = match self.mode().axis() {
+            ReadingAxis::Horizontal => -offset.x,
+            ReadingAxis::Vertical => -offset.y,
+        };
+        self.mirror(f32::from(physical)).clamp(0., self.strip_limit)
+    }
+
     fn anchor_current(&mut self) {
         self.hint = None;
         self.pending_target = Some(self.state.current_page());
@@ -356,35 +419,24 @@ impl ReaderView {
     fn scroll_strip(&mut self, offset: Point<Pixels>) {
         self.scroll.set_offset(offset);
         self.pending_target = None;
-        let distance = match self.state.mode().axis() {
-            ReadingAxis::Horizontal => -offset.x,
-            ReadingAxis::Vertical => -offset.y,
-        };
         if !self.strip.edges.is_empty() {
-            self.follow_offset(f32::from(distance));
+            self.follow_offset(self.distance());
         }
     }
 
     fn follow_offset(&mut self, distance: f32) {
-        let page = self.strip.page_at(distance);
+        let (page, fraction) = self.strip.position(distance);
         if page != self.state.current_page() {
             self.hint = None;
         }
         self.set_current(page);
-        self.fraction =
-            ((distance - self.strip.edges[page]) / self.strip.extent(page)).clamp(0., 1.);
+        self.fraction = fraction;
     }
 
     fn wheel(&mut self, event: &ScrollEvent) {
         let delta = event.delta.pixel_delta(px(36.));
-        let mut offset = self.scroll.offset();
-        let max = self.scroll.max_offset();
-        let horizontal = self.state.mode().axis() == ReadingAxis::Horizontal;
-        let amount = if delta.y.abs() >= delta.x.abs() {
-            delta.y
-        } else {
-            delta.x
-        };
+        let vertical = delta.y.abs() >= delta.x.abs();
+        let amount = if vertical { delta.y } else { delta.x };
         if amount == px(0.) {
             return;
         }
@@ -396,54 +448,58 @@ impl ReaderView {
             });
             return;
         }
-
-        if self.state.mode().is_continuous() {
-            let (dx, dy) = if horizontal {
-                if event.modifiers.shift {
-                    (px(0.), amount)
-                } else {
-                    (amount, px(0.))
-                }
-            } else if event.modifiers.shift {
-                (amount, px(0.))
-            } else {
-                (delta.x, delta.y)
+        let mut offset = self.scroll.offset();
+        let max = self.scroll.max_offset();
+        if self.mode().is_continuous() {
+            let horizontal = self.mode().axis() == ReadingAxis::Horizontal;
+            let (dx, dy) = match (horizontal, event.modifiers.shift) {
+                (true, true) => (px(0.), amount),
+                (true, false) if self.reversed() && vertical => (-amount, px(0.)),
+                (true, false) | (false, true) => (amount, px(0.)),
+                (false, false) => (delta.x, delta.y),
             };
             offset.x = (offset.x + dx).clamp(-max.x, px(0.));
             offset.y = (offset.y + dy).clamp(-max.y, px(0.));
-            self.scroll_strip(offset);
-        } else {
-            // When zoomed, let wheel motion pan the image until its edge.
-            let pan_x = event.modifiers.shift || delta.x.abs() > delta.y.abs() || max.y == px(0.);
-            let old = offset;
-            if pan_x {
-                offset.x = (offset.x + amount).clamp(-max.x, px(0.));
-            } else {
-                offset.y = (offset.y + amount).clamp(-max.y, px(0.));
+            if offset != self.scroll.offset() {
+                self.scroll_strip(offset);
             }
-            if offset != old {
+            return;
+        }
+
+        // Pan a zoomed page first. Wheel Y always advances downwards,
+        // while wheel X follows the same physical mapping as arrow keys.
+        let old = offset;
+        if event.modifiers.shift || !vertical || max.y == px(0.) {
+            offset.x = (offset.x + amount).clamp(-max.x, px(0.));
+        } else {
+            offset.y = (offset.y + amount).clamp(-max.y, px(0.));
+        }
+        if offset != old {
+            self.turn_pixels = 0.;
+            self.pending_target = None;
+            self.scroll.set_offset(offset);
+            return;
+        }
+        let amount = f32::from(if !vertical && self.direction == ReadingDirection::Rtl {
+            -amount
+        } else {
+            amount
+        });
+        if matches!(event.delta, ScrollDelta::Pixels(_)) {
+            if self.turn_pixels * amount < 0. {
                 self.turn_pixels = 0.;
-                self.pending_target = None;
-                self.scroll.set_offset(offset);
+            }
+            self.turn_pixels += amount;
+            if self.turn_pixels.abs() < 48. {
                 return;
             }
-            let amount = f32::from(amount);
-            if matches!(event.delta, ScrollDelta::Pixels(_)) {
-                if self.turn_pixels * amount < 0. {
-                    self.turn_pixels = 0.;
-                }
-                self.turn_pixels += amount;
-                if self.turn_pixels.abs() < 48. {
-                    return;
-                }
-            }
-            self.turn_pixels = 0.;
-            self.command(if amount < 0. {
-                Command::Next
-            } else {
-                Command::Previous
-            });
         }
+        self.turn_pixels = 0.;
+        self.command(if amount < 0. {
+            Command::Next
+        } else {
+            Command::Previous
+        });
     }
 
     fn update_dimensions(&mut self, media: &MediaWindow) -> bool {
@@ -574,12 +630,9 @@ impl ReaderView {
         let cross = if horizontal { across } else { across.min(920.) } * self.state.zoom();
         let resized = (self.strip.cross - cross).abs() > f32::EPSILON;
         let offset = self.scroll.offset();
-        let (primary, secondary) = if horizontal {
-            (-offset.x, -offset.y)
-        } else {
-            (-offset.y, -offset.x)
-        };
-        let mut distance = f32::from(primary);
+        let secondary = if horizontal { -offset.y } else { -offset.x };
+        // Convert with the previous limit before remapping or resizing.
+        let mut distance = self.distance();
         // Scrolling alone needs only a binary search. Rebuild the prefix
         // sums when zoom, viewport or actual dimensions change.
         if changed || resized || self.strip.edges.is_empty() {
@@ -590,6 +643,7 @@ impl ReaderView {
             self.strip = next;
         }
         let limit = (self.strip.total() - span).max(0.);
+        self.strip_limit = limit;
         let aligning = self.pending_target.is_some();
         if let Some(target) = self.pending_target {
             // Reapply the logical anchor as estimated pages acquire real dimensions.
@@ -613,7 +667,7 @@ impl ReaderView {
         } else {
             f32::from(secondary)
         };
-        let scroll = axis_size(horizontal, -distance, -pan);
+        let scroll = axis_size(horizontal, -self.mirror(distance), -pan);
         self.scroll.set_offset(point(scroll.width, scroll.height));
 
         self.strip.window(distance, span)
@@ -640,6 +694,7 @@ impl ReaderView {
             .flex_none()
             .items_center()
             .when(horizontal, Styled::flex_row)
+            .when(self.reversed(), Styled::flex_row_reverse)
             .when(!horizontal, Styled::flex_col)
             .w(dimensions.width.max(px(view.width)))
             .h(dimensions.height.max(px(view.height)))
@@ -726,6 +781,25 @@ fn matches_page(image: &FavoriteImage, page: &PageId) -> bool {
 }
 
 impl AppShell {
+    fn toggle_direction(&mut self, cx: &mut Context<Self>) {
+        let Some(reader) = &mut self.reader else {
+            return;
+        };
+        let page = reader.page_id();
+        let direction = reader.direction.toggled();
+        reader.set_direction(direction);
+        self.page_hint(&page, direction.label(), cx);
+        let comic = page.comic_id;
+        self.comic_reading_directions
+            .insert(comic.clone(), direction);
+        self.write_db(
+            cx,
+            "保存漫画阅读方向",
+            move |db| Ok(db.save_comic_reading_direction(&comic, direction, timestamp())?),
+            |_, _, _| {},
+        );
+    }
+
     pub(super) fn set_comic_reading_mode(&mut self, mode: ReadingMode, cx: &mut Context<Self>) {
         let Some(reader) = &mut self.reader else {
             return;
@@ -937,6 +1011,19 @@ impl AppShell {
         );
     }
 
+    fn reader_neighbors(&self) -> [Option<&ChapterId>; 2] {
+        match (self.history.current(), &self.detail) {
+            (
+                Route::Reader {
+                    comic_id,
+                    chapter_id,
+                },
+                Some(detail),
+            ) if *comic_id == detail.summary.id => adjacent_chapters(&detail.chapters, chapter_id),
+            _ => [None, None],
+        }
+    }
+
     fn reader_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(reader) = &mut self.reader {
             reader.command(command);
@@ -973,7 +1060,7 @@ impl AppShell {
                 self.back(window, cx);
             }
         } else if let Some(reader) = &self.reader
-            && let Some(command) = shortcut(key, reader.mode())
+            && let Some(command) = shortcut(key, reader.mode(), reader.direction)
         {
             self.reader_command(command, window, cx);
         } else {
@@ -1024,10 +1111,10 @@ impl AppShell {
         };
         let content = content
             .on_scroll(cx.listener(|shell, event: &ScrollEvent, _, cx| {
+                cx.stop_propagation();
                 if let Some(reader) = &mut shell.reader {
                     reader.wheel(event);
                     shell.schedule_progress(cx);
-                    cx.stop_propagation();
                     cx.notify();
                 }
             }))
@@ -1035,8 +1122,17 @@ impl AppShell {
                 el.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |shell, event: &MouseDownEvent, window, cx| {
-                        let command = page_turn(f32::from(event.position.x), 0., view.width);
-                        shell.reader_command(command, window, cx);
+                        if let Some(reader) = &mut shell.reader {
+                            let left = if reader.drawer_open { DRAWER_WIDTH } else { 0. };
+                            if let Some(command) = page_turn(
+                                f32::from(event.position.x),
+                                left,
+                                view.width - left,
+                                reader.direction,
+                            ) {
+                                shell.reader_command(command, window, cx);
+                            }
+                        }
                     }),
                 )
             });
@@ -1465,16 +1561,7 @@ impl AppShell {
         window: Option<&Window>,
         cx: &Context<Self>,
     ) -> Div {
-        let neighbors = match (self.history.current(), &self.detail) {
-            (
-                Route::Reader {
-                    comic_id,
-                    chapter_id,
-                },
-                Some(detail),
-            ) if *comic_id == detail.summary.id => adjacent_chapters(&detail.chapters, chapter_id),
-            _ => [None, None],
-        };
+        let neighbors = self.reader_neighbors();
         let bar = div()
             .flex()
             .flex_1()
@@ -1519,28 +1606,30 @@ impl AppShell {
                         pages::mono(&self.settings).child(reader.page_label())
                     }),
                 )
-                .children(["上一章", "下一章"].into_iter().zip(neighbors).map(
-                    |(label, chapter)| {
-                        let chapter = chapter.cloned();
-                        button(
-                            label,
-                            label,
-                            palette,
-                            chapter.is_some(),
-                            cx.listener(move |shell, _, window, cx| {
-                                if let Some(id) = chapter.clone()
-                                    && shell.history.replace_chapter(id)
-                                {
-                                    // Route activation flushes the outgoing reader before loading pages.
-                                    shell.activate(window, cx);
-                                }
-                            }),
-                        )
-                        .h(CONTROL_HEIGHT)
-                        .px(px(10.))
-                        .child(label)
-                    },
-                ))
+                .children(
+                    ["上一章", "下一章"].into_iter().zip(neighbors).filter_map(
+                        |(label, chapter)| {
+                            let chapter = chapter?.clone();
+                            Some(
+                                button(
+                                    label,
+                                    label,
+                                    palette,
+                                    true,
+                                    cx.listener(move |shell, _, window, cx| {
+                                        if shell.history.replace_chapter(chapter.clone()) {
+                                            shell.activate(window, cx);
+                                        }
+                                    }),
+                                )
+                                .debug_selector(move || label.into())
+                                .h(CONTROL_HEIGHT)
+                                .px(px(10.))
+                                .child(label),
+                            )
+                        },
+                    ),
+                )
             })
             .child(
                 div()
@@ -1560,7 +1649,9 @@ impl AppShell {
                 label,
                 palette,
                 true,
-                cx.listener(move |shell, _, window, cx| shell.reader_command(command, window, cx)),
+                cx.listener(move |shell, _, window, cx| {
+                    shell.reader_command(command, window, cx);
+                }),
             )
             .h_full()
             .justify_center()
@@ -1595,7 +1686,26 @@ impl AppShell {
             .child(pages::mono(&self.settings).child(percent))
             .into_any_element()
         };
-        bar.child(picker).child(
+        let path = match reader.direction {
+            ReadingDirection::Ltr => "M4 4v16 M8 12h13 M15 6l6 6-6 6",
+            ReadingDirection::Rtl => "M20 4v16 M16 12H3 M9 6l-6 6 6 6",
+        };
+        let flip = button(
+            "toggle-reading-direction",
+            format!("阅读方向：{}", reader.direction.label()),
+            palette,
+            true,
+            cx.listener(|shell, _, window, cx| {
+                window.focus(&shell.focus_handle(), cx);
+                shell.toggle_direction(cx);
+            }),
+        )
+        .h(CONTROL_HEIGHT)
+        .w(CONTROL_HEIGHT)
+        .justify_center()
+        .debug_selector(|| "direction".into())
+        .child(crate::ui::icon(path, palette.ink, 18.));
+        bar.child(picker).child(flip).child(
             pages::track()
                 .child(zoom("缩小", Command::Out).w(CONTROL_HEIGHT).child("−"))
                 .child(zoom_value)
@@ -1723,14 +1833,207 @@ mod tests {
     }
 
     #[test]
-    fn paged_click_uses_the_canvas_midpoint_with_or_without_drawer() {
+    fn paged_click_has_inclusive_dead_middle_in_both_directions() {
         for left in [0., DRAWER_WIDTH] {
-            let width = 1024. - left;
-            let midpoint = left + width / 2.;
-            assert_eq!(page_turn(left, left, width), Command::Previous);
-            assert_eq!(page_turn(midpoint - 1., left, width), Command::Previous);
-            assert_eq!(page_turn(midpoint, left, width), Command::Next);
-            assert_eq!(page_turn(1023., left, width), Command::Next);
+            for dir in [ReadingDirection::Ltr, ReadingDirection::Rtl] {
+                for x in [300., 450., 600.] {
+                    assert_eq!(page_turn(left + x, left, 900., dir), None);
+                }
+                let (prev, next) = if dir == ReadingDirection::Ltr {
+                    (Command::Previous, Command::Next)
+                } else {
+                    (Command::Next, Command::Previous)
+                };
+                assert_eq!(page_turn(left + 299., left, 900., dir), Some(prev));
+                assert_eq!(page_turn(left + 601., left, 900., dir), Some(next));
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn reader_hud_only_renders_available_chapter_buttons(cx: &mut gpui::TestAppContext) {
+        use koma_core::{ComicDetail, ComicSummary};
+        use koma_storage::{AppPaths, ConfigStore};
+
+        let Ok(root) = tempfile::tempdir() else {
+            panic!("temp dir")
+        };
+        let paths = AppPaths::under_root(root.path());
+        let (shell, cx) = cx.add_window_view(|_, cx| {
+            let mut shell = AppShell::new(
+                koma_core::AppConfig::default(),
+                ConfigStore::new(paths.config_file()),
+                &paths,
+                cx,
+            );
+            shell.persistence.pending = None;
+            shell
+        });
+        for (count, current, expected) in [
+            (3, 0, [false, true]),
+            (3, 1, [true, true]),
+            (3, 2, [true, false]),
+            (1, 0, [false, false]),
+        ] {
+            shell.update(cx, |s, cx| {
+                let id = ComicId {
+                    source_id: SourceId::local(),
+                    raw_id: "book".into(),
+                };
+                let chapter_id = ChapterId(current.to_string());
+                s.reader = Some(ReaderView::new(
+                    id.clone(),
+                    chapter_id.clone(),
+                    vec![page(0)],
+                    ReadingMode::HorizontalPaged,
+                    (0, 0.),
+                ));
+                s.history.navigate(Route::Reader {
+                    comic_id: id.clone(),
+                    chapter_id,
+                });
+                s.detail = Some(ComicDetail {
+                    summary: ComicSummary {
+                        id,
+                        title: "Book".into(),
+                        subtitle: None,
+                        cover: None,
+                        tags: vec![],
+                    },
+                    description: None,
+                    authors: vec![],
+                    chapters: (0..count)
+                        .map(|order| Chapter {
+                            id: ChapterId(order.to_string()),
+                            title: order.to_string(),
+                            order,
+                            group: None,
+                            page_count: Some(1),
+                            is_downloaded: true,
+                        })
+                        .collect(),
+                });
+                assert_eq!(s.reader_neighbors().map(|id| id.is_some()), expected);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                ["上一章", "下一章"].map(|label| cx.debug_bounds(label).is_some()),
+                expected
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn mode_menu_blocks_reader_shortcuts(cx: &mut gpui::TestAppContext) {
+        use koma_storage::{AppPaths, ConfigStore};
+        let Ok(root) = tempfile::tempdir() else {
+            panic!("temp dir")
+        };
+        let paths = AppPaths::under_root(root.path());
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let mut shell = AppShell::new(
+                koma_core::AppConfig::default(),
+                ConfigStore::new(paths.config_file()),
+                &paths,
+                cx,
+            );
+            shell.persistence.pending = None;
+            let view = reader(5, ReadingMode::HorizontalPaged);
+            let page = view.page_id();
+            shell.history.navigate(Route::Reader {
+                comic_id: page.comic_id,
+                chapter_id: page.chapter_id,
+            });
+            shell.reader = Some(view);
+            window.focus(&shell.focus_handle(), cx);
+            shell
+        });
+        let Some(button) = cx.debug_bounds("reading-mode") else {
+            panic!("mode trigger")
+        };
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        for key in ["right", "space", "=", "-"] {
+            cx.simulate_keystrokes(key);
+            shell.read_with(cx, |s, _| {
+                assert!(s.mode_menu != crate::views::mode_picker::ModeMenu::Closed);
+                let Some(view) = &s.reader else {
+                    panic!("reader")
+                };
+                assert_eq!(view.state.current_page(), 0);
+                assert!((view.state.zoom() - 1.).abs() < f32::EPSILON);
+            });
+        }
+        cx.simulate_keystrokes("escape right");
+        assert!(shell.read_with(cx, |s, _| {
+            s.reader
+                .as_ref()
+                .is_some_and(|v| v.state.current_page() == 1)
+        }));
+    }
+
+    #[test]
+    fn fractional_rtl_jump_stays_exact_across_renders_resize_and_zoom() {
+        let mut view = reader(10, ReadingMode::HorizontalContinuous);
+        for page in &mut view.pages {
+            page.width = Some(800);
+            page.height = Some(1120);
+        }
+        view.set_direction(ReadingDirection::Rtl);
+        view.jump_to(2);
+        for (width, height, zoom) in [(1280., 684., 1.), (1024., 717., 1.), (1024., 717., 1.3)] {
+            view.command(Command::SetZoom(zoom));
+            for _ in 0..5 {
+                view.layout_strip(size(width, height), false);
+                assert_eq!(view.strip.page_at(view.strip.edges[2] - 0.01), 2);
+                view.scroll_strip(view.scroll.offset());
+                assert_eq!(view.state.current_page(), 2);
+                assert_eq!(view.fraction.to_bits(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_rtl_mirrors_offsets_but_preserves_logical_ranges_and_fraction() {
+        let mut r = reader(30, ReadingMode::HorizontalContinuous);
+        r.set_direction(ReadingDirection::Rtl);
+        let view = size(500., 200.);
+        assert_eq!(r.layout_strip(view, false), 0..7);
+        assert_eq!(r.scroll.offset().x, px(-2500.));
+        r.command(horizontal_turn(false, r.direction));
+        r.layout_strip(view, false);
+        assert_eq!(r.scroll.offset().x, px(-2400.));
+        r.scroll_strip(point(px(-1950.), px(0.)));
+        assert_eq!(r.state.current_page(), 5);
+        assert!((r.fraction - 0.5).abs() < 0.001);
+        r.pages[5].width = Some(800);
+        assert_eq!(r.layout_strip(view, true), 3..12);
+        assert_eq!(r.scroll.offset().x, px(-2000.));
+        r.layout_strip(size(600., 200.), false);
+        assert_eq!(r.scroll.offset().x, px(-1900.));
+        r.jump_to(10);
+        r.layout_strip(view, false);
+        assert_eq!(r.scroll.offset().x, px(-1500.));
+        r.set_direction(ReadingDirection::Ltr);
+        r.layout_strip(view, false);
+        assert_eq!(r.scroll.offset().x, px(-1100.));
+        assert_eq!(r.state.current_page(), 10);
+    }
+
+    #[test]
+    fn paged_wheel_only_mirrors_the_horizontal_axis() {
+        for mode in [ReadingMode::HorizontalPaged, ReadingMode::VerticalPaged] {
+            let mut r = reader(4, mode);
+            r.set_direction(ReadingDirection::Rtl);
+            for (x, y, index) in [(0., -1., 1), (1., 0., 2), (-1., 0., 1), (0., 1., 0)] {
+                r.wheel(&ScrollEvent {
+                    delta: ScrollDelta::Lines(point(x, y)),
+                    ..ScrollEvent::default()
+                });
+                assert_eq!(r.state.current_page(), index);
+            }
         }
     }
 
@@ -1905,13 +2208,7 @@ mod tests {
                 }
             });
             cx.spawn(async move |cx| {
-                for task in shell
-                    .update(cx, AppShell::take_pending_saves)
-                    .into_iter()
-                    .flatten()
-                {
-                    task.await;
-                }
+                shell.update(cx, AppShell::take_pending_saves).await;
                 shell.update(cx, AppShell::close_services).await;
                 cx.update(|cx| cx.quit());
             })
@@ -2220,26 +2517,54 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_follow_axis_only_in_continuous_mode() {
+    fn horizontal_shortcuts_follow_direction_and_vertical_keys_follow_axis() {
         for mode in ReadingMode::ALL {
-            let horizontal = mode != ReadingMode::VerticalContinuous;
+            assert_eq!(
+                shortcut("left", mode, ReadingDirection::Rtl),
+                Some(Command::Next)
+            );
+            assert_eq!(
+                shortcut("right", mode, ReadingDirection::Rtl),
+                Some(Command::Previous)
+            );
             let vertical = mode != ReadingMode::HorizontalContinuous;
             for key in ["left", "a"] {
-                assert_eq!(shortcut(key, mode), horizontal.then_some(Command::Previous));
+                assert_eq!(
+                    shortcut(key, mode, ReadingDirection::Ltr),
+                    Some(Command::Previous)
+                );
             }
             for key in ["right", "d"] {
-                assert_eq!(shortcut(key, mode), horizontal.then_some(Command::Next));
+                assert_eq!(
+                    shortcut(key, mode, ReadingDirection::Ltr),
+                    Some(Command::Next)
+                );
             }
             for key in ["up", "w", "pageup"] {
-                assert_eq!(shortcut(key, mode), vertical.then_some(Command::Previous));
+                assert_eq!(
+                    shortcut(key, mode, ReadingDirection::Ltr),
+                    vertical.then_some(Command::Previous)
+                );
             }
             for key in ["down", "s", "pagedown"] {
-                assert_eq!(shortcut(key, mode), vertical.then_some(Command::Next));
+                assert_eq!(
+                    shortcut(key, mode, ReadingDirection::Ltr),
+                    vertical.then_some(Command::Next)
+                );
             }
-            assert_eq!(shortcut("space", mode), Some(Command::Next));
-            assert_eq!(shortcut("h", mode), None);
-            assert_eq!(shortcut("=", mode), Some(Command::In));
-            assert_eq!(shortcut("0", mode), Some(Command::Reset));
+            assert_eq!(
+                shortcut("space", mode, ReadingDirection::Ltr),
+                Some(Command::Next)
+            );
+            assert_eq!(shortcut("h", mode, ReadingDirection::Ltr), None);
+            assert_eq!(
+                shortcut("=", mode, ReadingDirection::Ltr),
+                Some(Command::In)
+            );
+            assert_eq!(
+                shortcut("0", mode, ReadingDirection::Ltr),
+                Some(Command::Reset)
+            );
         }
     }
 }

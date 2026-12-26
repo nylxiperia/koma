@@ -220,7 +220,7 @@ impl VeneraSource {
                     let budget = Budget::new(deadline, closed);
                     let context = budget.context()?;
                     if let Some(installed) = &state {
-                        worker_http.restore_cookies(installed);
+                        worker_http.restore_cookies(installed, strict_init == Some(true));
                     }
                     Ok((rt, budget, context, Host::new(state, worker_http)))
                 };
@@ -269,6 +269,10 @@ impl VeneraSource {
         self.http.is_rate_limited()
     }
 
+    pub fn same_worker(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.worker, &other.worker)
+    }
+
     /// Retired workers can still have outstanding image requests. Their
     /// responses must never write cookies back after removal or replacement.
     pub fn detach_cookies(&self) {
@@ -282,9 +286,13 @@ impl VeneraSource {
     }
 
     /// Serialize the store switch with cookie writes from init jobs.
-    /// Return true from the commit to inherit the live cookie snapshot.
-    pub fn commit_candidate<E>(&self, commit: impl FnOnce() -> Result<bool, E>) -> Result<(), E> {
-        self.http.commit_candidate(commit)
+    /// Merge the trusted snapshot only after isolated initialization succeeded.
+    pub fn commit_candidate<E: From<SourceJsError>>(
+        &self,
+        live: Option<Value>,
+        commit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.http.commit_candidate(live, commit)
     }
 
     pub fn clear_cookies(&self) -> SourceJsResult<()> {

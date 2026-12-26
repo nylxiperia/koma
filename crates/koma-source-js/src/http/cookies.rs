@@ -29,7 +29,7 @@ pub(crate) struct CookieInput {
     path: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct PersistedCookie {
     name: String,
     value: String,
@@ -44,7 +44,9 @@ struct PersistedCookie {
 
 impl PersistedCookie {
     fn snapshot_jar(jar: &Jar) -> Vec<Self> {
-        jar.iter_unexpired().filter_map(Self::snapshot).collect()
+        let mut entries: Vec<_> = jar.iter_unexpired().filter_map(Self::snapshot).collect();
+        entries.sort();
+        entries
     }
 
     fn snapshot(cookie: &cookie_store::Cookie<'_>) -> Option<Self> {
@@ -116,10 +118,41 @@ fn raw_cookie(name: &str, value: &str) -> SourceJsResult<RawCookie<'static>> {
     Ok(RawCookie::new(name.to_owned(), value.to_owned()))
 }
 
+fn remove_domain(jar: &mut Jar, url: &Url) {
+    let keys: Vec<_> = jar
+        .iter_any()
+        .filter(|c| c.domain.matches(url))
+        .filter_map(|c| {
+            Some((
+                c.domain.as_cow()?.into_owned(),
+                String::from(&c.path),
+                c.name().to_owned(),
+            ))
+        })
+        .collect();
+    for (host, path, name) in keys {
+        jar.remove(&host, &path, &name);
+    }
+}
+
+// An isolated init cannot see live credentials. Remember explicit deletions
+// even when there was no matching cookie in the candidate jar.
+enum Deletion {
+    Domain(Url),
+    Key(String, String, String),
+}
+
+#[derive(Default)]
+struct Writer {
+    state: Option<InstalledState>,
+    deletions: Option<Vec<Deletion>>,
+    last_persisted: Option<Vec<PersistedCookie>>,
+}
+
 #[derive(Default)]
 pub(super) struct Cookies {
     jar: Mutex<Jar>,
-    writer: Mutex<Option<InstalledState>>,
+    writer: Mutex<Writer>,
 }
 
 impl Cookies {
@@ -129,7 +162,7 @@ impl Cookies {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn writer(&self) -> MutexGuard<'_, Option<InstalledState>> {
+    fn writer(&self) -> MutexGuard<'_, Writer> {
         self.writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -137,15 +170,20 @@ impl Cookies {
 
     // All mutations take the writer before the jar. Readers can continue
     // using the jar during storage I/O.
-    fn persist_live(&self, writer: Option<&InstalledState>) -> SourceJsResult<()> {
-        if let Some(state) = writer {
-            let snapshot = PersistedCookie::snapshot_jar(&self.jar());
-            Self::persist(state, snapshot)?;
+    fn persist_live(&self, writer: &mut Writer) -> SourceJsResult<()> {
+        let Some(state) = writer.state.as_ref() else {
+            return Ok(());
+        };
+        let snapshot = PersistedCookie::snapshot_jar(&self.jar());
+        if writer.last_persisted.as_ref() == Some(&snapshot) {
+            return Ok(());
         }
+        Self::persist(state, &snapshot)?;
+        writer.last_persisted = Some(snapshot);
         Ok(())
     }
 
-    fn persist(state: &InstalledState, snapshot: Vec<PersistedCookie>) -> SourceJsResult<()> {
+    fn persist(state: &InstalledState, snapshot: &[PersistedCookie]) -> SourceJsResult<()> {
         if snapshot.is_empty() {
             state.store.delete_data(&state.id.0, COOKIE_STORE_KEY)
         } else {
@@ -166,6 +204,10 @@ impl Cookies {
                 eprintln!("无法读取漫画源 Cookie，将使用空会话。");
                 None
             });
+        *self.jar() = Self::restore(saved);
+    }
+
+    fn restore(saved: Option<Value>) -> Jar {
         let mut jar = Jar::default();
         if let Some(Value::Array(entries)) = saved {
             for entry in entries {
@@ -174,13 +216,13 @@ impl Cookies {
                 }
             }
         }
-        *self.jar() = jar;
+        jar
     }
 }
 
 impl CookieStore for Cookies {
     fn set_cookies(&self, headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
-        let writer = self.writer();
+        let mut writer = self.writer();
         let mut changed = false;
         {
             let mut jar = self.jar();
@@ -188,11 +230,22 @@ impl CookieStore for Cookies {
                 if let Ok(text) = header.to_str()
                     && let Ok(raw) = RawCookie::parse(text)
                 {
+                    if let Some(deletions) = &mut writer.deletions
+                        && let Ok(cookie) = cookie_store::Cookie::try_from_raw_cookie(&raw, url)
+                        && let Some(host) = cookie.domain.as_cow()
+                        && cookie.is_expired()
+                    {
+                        deletions.push(Deletion::Key(
+                            host.into_owned(),
+                            (&cookie.path).into(),
+                            cookie.name().into(),
+                        ));
+                    }
                     changed |= insert(&mut jar, &raw, url).is_ok();
                 }
             }
         }
-        if changed && self.persist_live(writer.as_ref()).is_err() {
+        if changed && self.persist_live(&mut writer).is_err() {
             eprintln!("无法保存漫画源 Cookie。");
         }
     }
@@ -213,31 +266,55 @@ impl CookieStore for Cookies {
 }
 
 impl HttpClient {
-    pub(crate) fn restore_cookies(&self, state: &InstalledState) {
+    pub(crate) fn restore_cookies(&self, state: &InstalledState, candidate: bool) {
         let active = self.active();
         let mut writer = active.cookies.writer();
         active.cookies.reload(state);
-        *writer = Some(state.clone());
+        writer.state = Some(state.clone());
+        writer.deletions = candidate.then(Vec::new);
+        writer.last_persisted = Some(PersistedCookie::snapshot_jar(&active.cookies.jar()));
     }
 
-    pub(crate) fn commit_candidate<E>(
+    pub(crate) fn commit_candidate<E: From<SourceJsError>>(
         &self,
-        commit: impl FnOnce() -> Result<bool, E>,
+        live: Option<Value>,
+        commit: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
         let active = self.active();
-        let writer = active.cookies.writer();
-        if commit()?
-            && let Some(state) = writer.as_ref()
+        let mut writer = active.cookies.writer();
+        if let (Some(saved), Some(deletions), Some(state)) =
+            (live, &writer.deletions, &writer.state)
         {
-            active.cookies.reload(state);
+            let mut merged = Cookies::restore(Some(saved));
+            for deletion in deletions {
+                match deletion {
+                    Deletion::Domain(url) => remove_domain(&mut merged, url),
+                    Deletion::Key(host, path, name) => {
+                        merged.remove(host, path, name);
+                    }
+                }
+            }
+            // Insertion replaces only the matching (domain, path, name).
+            for cookie in PersistedCookie::snapshot_jar(&active.cookies.jar()) {
+                cookie.restore(&mut merged);
+            }
+            let merged_snapshot = PersistedCookie::snapshot_jar(&merged);
+            Cookies::persist(state, &merged_snapshot)?;
+            commit()?;
+            *active.cookies.jar() = merged;
+            writer.last_persisted = Some(merged_snapshot);
+        } else {
+            commit()?;
         }
+        writer.deletions = None;
         Ok(())
     }
 
     pub(crate) fn detach_cookies(&self) {
         let active = self.active();
         let mut writer = active.cookies.writer();
-        writer.take();
+        writer.state.take();
+        writer.last_persisted = None;
         active.cookies.jar().clear();
     }
 
@@ -248,7 +325,8 @@ impl HttpClient {
         let active = self.active();
         let mut writer = active.cookies.writer();
         let result = commit()?;
-        writer.take();
+        writer.state.take();
+        writer.last_persisted = None;
         active.cookies.jar().clear();
         Ok(result)
     }
@@ -269,7 +347,7 @@ impl HttpClient {
     pub(crate) fn set_js_cookies(&self, url: &str, cookies: &[CookieInput]) -> SourceJsResult<()> {
         let url = self.target(Url::parse(url)?)?;
         let active = self.active();
-        let writer = active.cookies.writer();
+        let mut writer = active.cookies.writer();
         let mut staged = active.cookies.jar().clone();
         let mut changed = false;
         for input in cookies {
@@ -313,8 +391,12 @@ impl HttpClient {
             changed = true;
         }
         if changed {
-            if let Some(state) = writer.as_ref() {
-                Cookies::persist(state, PersistedCookie::snapshot_jar(&staged))?;
+            let snapshot = PersistedCookie::snapshot_jar(&staged);
+            if let Some(state) = writer.state.as_ref()
+                && writer.last_persisted.as_ref() != Some(&snapshot)
+            {
+                Cookies::persist(state, &snapshot)?;
+                writer.last_persisted = Some(snapshot);
             }
             *active.cookies.jar() = staged;
         }
@@ -340,25 +422,15 @@ impl HttpClient {
     pub fn delete_cookies(&self, url: &str) -> SourceJsResult<()> {
         let url = self.target(Url::parse(url)?)?;
         let active = self.active();
-        let writer = active.cookies.writer();
+        let mut writer = active.cookies.writer();
         {
             let mut jar = active.cookies.jar();
-            let keys: Vec<_> = jar
-                .iter_any()
-                .filter(|c| c.domain.matches(&url))
-                .filter_map(|c| {
-                    Some((
-                        c.domain.as_cow()?.into_owned(),
-                        String::from(&c.path),
-                        c.name().to_owned(),
-                    ))
-                })
-                .collect();
-            for (host, path, name) in keys {
-                jar.remove(&host, &path, &name);
+            remove_domain(&mut jar, &url);
+            if let Some(deletions) = &mut writer.deletions {
+                deletions.push(Deletion::Domain(url));
             }
         }
-        active.cookies.persist_live(writer.as_ref())
+        active.cookies.persist_live(&mut writer)
     }
 
     pub fn clear_all_cookies(&self) -> SourceJsResult<()> {
@@ -368,11 +440,11 @@ impl HttpClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Drain the old writer and permanently disconnect in-flight responses.
         let previous = std::mem::take(&mut *active);
-        let state = previous.cookies.writer().take();
+        let state = previous.cookies.writer().state.take();
         previous.cookies.jar().clear();
         let mut writer = active.cookies.writer();
-        *writer = state;
-        active.cookies.persist_live(writer.as_ref())
+        writer.state = state;
+        active.cookies.persist_live(&mut writer)
     }
 }
 

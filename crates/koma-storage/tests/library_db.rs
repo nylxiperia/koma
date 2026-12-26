@@ -8,7 +8,8 @@ use std::{
 
 use koma_core::{
     ChapterId, ComicId, ComicSummary, CoreError, DownloadStatus, DownloadTask, FavoriteComic,
-    InstalledSourceRecord, PageLocation, ReadingMode, ReadingProgress, SourceId, SourceStateStore,
+    InstalledSourceRecord, PageLocation, ReadingDirection, ReadingMode, ReadingProgress, SourceId,
+    SourceStateStore,
 };
 use koma_storage::{
     AppPaths, FavoriteImageMeta, LibraryDb, StorageError, StorageResult, content_hash_hex,
@@ -60,7 +61,7 @@ fn open_creates_wal_schema_once_and_preserves_rows() -> TestResult {
     let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     assert_eq!(mode, "wal");
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     for name in [
         "idx_favorite_comics_added",
         "idx_reading_progress_updated",
@@ -93,14 +94,14 @@ fn failed_migration_rolls_back_and_newer_schemas_are_preserved() -> TestResult {
         |r| r.get(0),
     )?;
     assert_eq!(tables, 1);
-    conn.execute_batch("PRAGMA user_version = 6;")?;
+    conn.execute_batch("PRAGMA user_version = 7;")?;
     assert!(matches!(
         open(&paths),
-        Err(StorageError::UnsupportedSchema(6))
+        Err(StorageError::UnsupportedSchema(7))
     ));
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        6
+        7
     );
     Ok(())
 }
@@ -147,11 +148,54 @@ fn comic_upserts_preserve_source_identity_metadata_and_sort_order() -> TestResul
 }
 
 #[test]
+fn history_metadata_is_chapter_scoped_and_bad_covers_are_optional() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::under_root(tmp.path());
+    let db = open(&paths)?;
+    let mut row = ReadingProgress {
+        comic_title: Some("Book".into()),
+        chapter_title: Some("First".into()),
+        cover: Some(PageLocation::LocalFile {
+            path: "cover.png".into(),
+        }),
+        total_pages: Some(12),
+        comic_id: comic_id("demo"),
+        chapter_id: ChapterId("1".into()),
+        page_index: 0,
+        scroll_fraction: 0.,
+        updated_at_unix: 1,
+    };
+    db.upsert_reading_progress(&row)?;
+    let other = ReadingProgress {
+        comic_id: comic_id("other"),
+        updated_at_unix: 2,
+        ..row.clone()
+    };
+    db.upsert_reading_progress(&other)?;
+    row.chapter_id = ChapterId("2".into());
+    row.chapter_title = None;
+    row.total_pages = None;
+    db.upsert_reading_progress(&row)?;
+    assert_eq!(db.get_reading_progress(&row.comic_id)?.as_ref(), Some(&row));
+    Connection::open(paths.library_db())?.execute(
+        "UPDATE reading_progress SET cover_json='{' WHERE source_id=?",
+        [&row.comic_id.source_id.0],
+    )?;
+    row.cover = None;
+    assert_eq!(db.list_all_reading_progress()?, [other, row]);
+    Ok(())
+}
+
+#[test]
 fn reading_positions_round_trip_exactly_and_clamp_on_overwrite() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let paths = AppPaths::under_root(tmp.path());
     let db = open(&paths)?;
     let mut progress = ReadingProgress {
+        comic_title: None,
+        chapter_title: None,
+        cover: None,
+        total_pages: None,
         comic_id: comic_id("local"),
         chapter_id: ChapterId("第1话".into()),
         page_index: 17,
@@ -195,8 +239,12 @@ fn reading_positions_round_trip_exactly_and_clamp_on_overwrite() -> TestResult {
         db.list_all_reading_progress()?,
         [progress.clone(), other.clone()]
     );
-    assert!(db.delete_reading_progress(&progress.comic_id)?);
-    assert!(!db.delete_reading_progress(&progress.comic_id)?);
+    db.delete_reading_progress(&progress.comic_id)?;
+    assert_eq!(
+        db.list_all_reading_progress()?,
+        std::slice::from_ref(&other)
+    );
+    db.delete_reading_progress(&progress.comic_id)?;
     assert_eq!(db.get_reading_progress(&progress.comic_id)?, None);
     assert_eq!(db.list_all_reading_progress()?, [other]);
     Ok(())
@@ -427,6 +475,7 @@ fn migrate_v1_preserves_library_and_adds_source_state() -> TestResult {
     assert!(paths.sources_dir().is_dir());
     let saved = comic("local", "Old", 2);
     open(&paths)?.add_favorite_comic(&saved)?;
+    revert_v6(&Connection::open(paths.library_db())?)?;
     Connection::open(paths.library_db())?.execute_batch(
         "DROP TABLE source_epochs; DROP TABLE installed_sources; DROP TABLE source_settings; DROP TABLE source_kv;
          DROP TABLE download_tasks; DROP TABLE comic_reading_modes; PRAGMA user_version=1;",
@@ -551,6 +600,7 @@ fn v3_conflict_rolls_back_intermediate_v2_tables() -> TestResult {
     let saved = comic("local", "Book", 1);
     open(&paths)?.add_favorite_comic(&saved)?;
     let conn = Connection::open(paths.library_db())?;
+    revert_v6(&conn)?;
     // Leave a conflicting v3 table so the migration fails after all v2 steps.
     conn.execute_batch(
         "DROP TABLE source_epochs; DROP TABLE installed_sources; DROP TABLE source_settings; DROP TABLE source_kv;
@@ -574,6 +624,7 @@ fn migrate_v4_does_not_infer_catalog_trust_from_a_download_url() -> TestResult {
     let paths = AppPaths::under_root(tmp.path());
     drop(open(&paths)?);
     let conn = Connection::open(paths.library_db())?;
+    revert_v6(&conn)?;
     conn.execute_batch(
         "DROP TABLE source_epochs;
          INSERT INTO installed_sources VALUES
@@ -610,6 +661,7 @@ fn migrate_v3_preserves_source_order_and_reorders_atomically() -> TestResult {
     let paths = AppPaths::under_root(tmp.path());
     drop(open(&paths)?);
     let conn = Connection::open(paths.library_db())?;
+    revert_v6(&conn)?;
     conn.execute_batch(
         "DROP TABLE source_epochs; ALTER TABLE installed_sources DROP COLUMN sort_order;
          INSERT INTO installed_sources VALUES
@@ -625,7 +677,7 @@ fn migrate_v3_preserves_source_order_and_reorders_atomically() -> TestResult {
     assert_eq!(version()?, 3);
     conn.execute_batch("DROP TRIGGER fail_rank;")?;
     let db = open(&paths)?;
-    assert_eq!(version()?, 5);
+    assert_eq!(version()?, 6);
     let original = db.list_installed_sources()?;
     let positions = |rows: &[InstalledSourceRecord]| {
         rows.iter()
@@ -663,6 +715,7 @@ fn migrate_v2_preserves_source_state_and_stores_modes_per_comic() -> TestResult 
     let paths = AppPaths::under_root(tmp.path());
     open(&paths)?.save_data("demo", "key", &true.into())?;
     let conn = Connection::open(paths.library_db())?;
+    revert_v6(&conn)?;
     conn.execute_batch(
         "DROP TABLE comic_reading_modes;
         DROP TABLE source_epochs; ALTER TABLE installed_sources DROP COLUMN sort_order; PRAGMA user_version=2;",
@@ -670,7 +723,7 @@ fn migrate_v2_preserves_source_state_and_stores_modes_per_comic() -> TestResult 
     let db = open(&paths)?;
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        5
+        6
     );
     assert_eq!(db.load_data("demo", "key")?, Some(true.into()));
     let local = comic_id("local");
@@ -695,5 +748,71 @@ fn migrate_v2_preserves_source_state_and_stores_modes_per_comic() -> TestResult 
         )?,
         3
     );
+    Ok(())
+}
+
+fn revert_v6(conn: &Connection) -> TestResult {
+    conn.execute_batch("ALTER TABLE reading_progress DROP COLUMN comic_title;
+        ALTER TABLE reading_progress DROP COLUMN chapter_title;
+        ALTER TABLE reading_progress DROP COLUMN cover_json;
+        ALTER TABLE reading_progress DROP COLUMN total_pages;
+        DROP TABLE comic_reading_modes;
+        CREATE TABLE comic_reading_modes(source_id TEXT NOT NULL, raw_id TEXT NOT NULL,
+            reading_mode TEXT NOT NULL, updated_at_unix INTEGER NOT NULL, PRIMARY KEY(source_id, raw_id));
+        PRAGMA user_version=5;")?;
+    Ok(())
+}
+
+#[test]
+fn migrate_v5_to_v6_preserves_progress_and_modes() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let paths = AppPaths::under_root(tmp.path());
+    drop(open(&paths)?);
+    let conn = Connection::open(paths.library_db())?;
+    revert_v6(&conn)?;
+    conn.execute_batch(
+        "INSERT INTO reading_progress VALUES ('demo','a','ch',7,0.5,11);
+        INSERT INTO comic_reading_modes VALUES ('demo','a','vertical_paged',9);",
+    )?;
+    let db = open(&paths)?;
+    let mut row = db.list_all_reading_progress()?.remove(0);
+    let id = row.comic_id.clone();
+    assert_eq!(
+        (row.page_index, row.updated_at_unix, row.cover.clone()),
+        (7, 11, None)
+    );
+    assert_eq!(
+        db.get_comic_reading_mode(&id)?,
+        Some(ReadingMode::VerticalPaged)
+    );
+    assert!(db.list_all_comic_reading_directions()?.is_empty());
+    db.save_comic_reading_direction(&id, ReadingDirection::Rtl, 12)?;
+    assert_eq!(
+        db.get_comic_reading_mode(&id)?,
+        Some(ReadingMode::VerticalPaged)
+    );
+    db.upsert_comic_reading_mode(&id, ReadingMode::HorizontalContinuous, 13)?;
+    let other = comic_id("local");
+    db.save_comic_reading_direction(&other, ReadingDirection::Ltr, 14)?;
+    assert_eq!(db.get_comic_reading_mode(&other)?, None);
+    assert_eq!(db.list_all_comic_reading_modes()?.len(), 1);
+    let directions = open(&paths)?.list_all_comic_reading_directions()?;
+    assert_eq!(directions[&id], ReadingDirection::Rtl);
+    assert_eq!(directions[&other], ReadingDirection::Ltr);
+    let legacy = row.clone();
+    row.comic_title = Some("漫画".into());
+    row.chapter_title = Some("序章".into());
+    row.cover = Some(PageLocation::LocalFile {
+        path: "test.png".into(),
+    });
+    row.total_pages = Some(20);
+    db.upsert_reading_progress(&row)?;
+    db.upsert_reading_progress(&legacy)?;
+    assert_eq!(db.list_all_reading_progress()?, [row.clone()]);
+    row.comic_id = other;
+    db.upsert_reading_progress(&row)?;
+    db.clear_all_reading_progress()?;
+    assert_eq!(open(&paths)?.list_all_reading_progress()?, []);
+    assert_eq!(db.list_all_comic_reading_modes()?.len(), 1);
     Ok(())
 }

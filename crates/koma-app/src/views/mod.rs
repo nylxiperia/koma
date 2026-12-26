@@ -5,6 +5,7 @@ mod dropdown;
 mod explore;
 mod favorites;
 mod grid;
+mod history;
 mod input;
 mod library;
 mod mode_picker;

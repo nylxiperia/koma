@@ -8,8 +8,8 @@ use cookies::Cookies;
 pub use cookies::{COOKIE_STORE_KEY, Cookie};
 use encoding_rs::{Encoding, UTF_8};
 use reqwest::{
-    Client, Method, Response,
-    header::{CONTENT_TYPE, USER_AGENT},
+    Client, Method, Response, StatusCode,
+    header::{CONTENT_TYPE, RETRY_AFTER, USER_AGENT},
 };
 use std::{
     collections::HashMap,
@@ -243,10 +243,21 @@ impl HttpClient {
     }
 
     pub(crate) async fn fetch_text(&self, url: &str) -> SourceJsResult<String> {
-        let (response, _flight) = self
-            .send(Method::GET, url, &HashMap::new(), None, RequestLane::Api)
-            .await?;
-        read_text(response.error_for_status()?).await
+        for attempt in 0..2 {
+            let (response, flight) = self
+                .send(Method::GET, url, &HashMap::new(), None, RequestLane::Api)
+                .await?;
+            if attempt == 0 && response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                let delay = controls::transient_retry_delay(response.headers().get(RETRY_AFTER));
+                drop(flight);
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
+            return read_text(response.error_for_status()?).await;
+        }
+        Err(SourceJsError::Invalid("unexpected empty retry loop".into()))
     }
 }
 
@@ -395,6 +406,35 @@ mod tests {
         assert_eq!(client.get_cookies(base)?.len(), 1);
         client.clear_all_cookies()?;
         assert!(client.get_cookies(base)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_text_retries_once_on_transient_503() -> SourceJsResult<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let client = HttpClient::for_loopback(listener.local_addr()?)?;
+        let server = async {
+            for reply in [
+                "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+            ] {
+                let (socket, _) = listener.accept().await?;
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await? != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                reader.get_mut().write_all(reply.as_bytes()).await?;
+            }
+            SourceJsResult::Ok(())
+        };
+        let (body, ()) = tokio::try_join!(client.fetch_text("https://catalog.example/index.json"), server)?;
+        assert_eq!(body, "ok");
+        assert_eq!(client.diagnostics_snapshot().total_requests, 2);
         Ok(())
     }
 }

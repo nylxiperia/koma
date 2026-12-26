@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed={}", icon_path.display());
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".into());
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.0".into());
     let (major, minor, patch, build) = parse_version(&version);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);

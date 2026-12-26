@@ -23,6 +23,16 @@ fn catalog_url(input: &str) -> SourceJsResult<url::Url> {
     Ok(url)
 }
 
+/// Catalog entries are single filenames resolved against the index directory.
+pub fn matches_catalog_origin(index: &str, script: &str) -> bool {
+    let (Ok(index), Ok(script)) = (catalog_url(index), catalog_url(script)) else {
+        return false;
+    };
+    index
+        .join(".")
+        .is_ok_and(|base| script.join(".").is_ok_and(|dir| dir == base))
+}
+
 pub fn parse_venera_index(
     json: &str,
     base_raw_url: &str,

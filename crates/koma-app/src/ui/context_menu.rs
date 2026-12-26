@@ -1,8 +1,7 @@
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 use gpui::{
-    Bounds, MouseButton, MouseDownEvent, Pixels, Point, ScrollEvent, Window, anchored, canvas,
-    deferred, div, prelude::*, px,
+    MouseButton, MouseDownEvent, Pixels, Point, Window, anchored, deferred, div, prelude::*, px,
 };
 
 use super::{CONTROL_HEIGHT, button, popover};
@@ -18,7 +17,6 @@ enum Entry {
 #[derive(Default)]
 pub struct ContextMenu {
     position: Point<Pixels>,
-    bounds: Rc<Cell<Bounds<Pixels>>>,
     entries: Vec<Entry>,
 }
 
@@ -64,10 +62,6 @@ impl ContextMenu {
         !self.entries.is_empty()
     }
 
-    pub fn contains(&self, position: Point<Pixels>) -> bool {
-        self.bounds.get().contains(&position)
-    }
-
     pub fn dismiss(&mut self) -> bool {
         let open = self.is_open();
         self.entries.clear();
@@ -75,31 +69,9 @@ impl ContextMenu {
     }
 
     pub fn overlay(&self, palette: ThemePalette, cx: &Context<AppShell>) -> impl IntoElement {
-        // Capture wheel events before the underlying view consumes them.
-        let scroll = cx.listener(|shell, _: &ScrollEvent, _, cx| {
-            if shell.context_menu.dismiss() {
-                cx.notify();
-            }
-        });
         let panel = popover("context-menu", palette)
+            .on_scroll(cx.listener(|shell, _, window, cx| shell.dismiss_lists(window, cx)))
             .min_w(px(176.))
-            .on_mouse_down_out(cx.listener(|shell, _, _, cx| {
-                shell.context_menu.dismiss();
-                cx.notify();
-            }))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |_, (), window, _| {
-                        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                            if phase.capture() {
-                                scroll(event, window, cx);
-                            }
-                        });
-                    },
-                )
-                .absolute(),
-            )
             .children(self.entries.iter().enumerate().map(|(i, entry)| {
                 match entry {
                     Entry::Separator => div()
@@ -136,19 +108,11 @@ impl ContextMenu {
                     }
                 }
             }));
-        let bounds = self.bounds.clone();
-        let measured = div()
-            .on_children_prepainted(move |children, _, _| {
-                if let Some(panel) = children.first() {
-                    bounds.set(*panel);
-                }
-            })
-            .child(panel);
         deferred(
             anchored()
                 .position(self.position)
                 .snap_to_window_with_margin(px(10.))
-                .child(measured),
+                .child(panel),
         )
         .with_priority(2)
     }
@@ -191,12 +155,6 @@ mod tests {
             .item("second", |_, _, _| {});
         assert!(menu.is_open());
         assert_eq!(menu.position, position);
-        menu.bounds.set(Bounds::new(
-            point(px(10.), px(20.)),
-            gpui::size(px(100.), px(70.)),
-        ));
-        assert!(menu.contains(position));
-        assert!(!menu.contains(point(px(120.), px(80.))));
         assert!(menu.dismiss());
         assert!(!menu.is_open());
         assert!(!menu.dismiss());

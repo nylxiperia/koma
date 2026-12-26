@@ -91,7 +91,7 @@ fn migrate(connection: &mut Connection) -> StorageResult<()> {
                 ON favorite_images(source_id, comic_raw_id, chapter_id, page_index);
             PRAGMA user_version = 1;",
         )?,
-        1..=5 => {}
+        1..=6 => {}
         _ => return Err(StorageError::UnsupportedSchema(version)),
     }
     if version < 2 {
@@ -105,6 +105,9 @@ fn migrate(connection: &mut Connection) -> StorageResult<()> {
     }
     if version < 5 {
         tx.execute_batch(sources::SCHEMA_V5)?;
+    }
+    if version < 6 {
+        tx.execute_batch(sources::SCHEMA_V6)?;
     }
     tx.commit()?;
     Ok(())
@@ -128,7 +131,7 @@ impl LibraryDb {
         connection.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
         let current_version: i64 =
             connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if current_version > 5 {
+        if current_version > 6 {
             return Err(StorageError::UnsupportedSchema(current_version));
         }
 
@@ -263,14 +266,25 @@ impl LibraryDb {
         };
         self.connection()?.execute(
             "INSERT INTO reading_progress
-                (source_id, raw_id, chapter_id, page_index, scroll_fraction, updated_at_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                (source_id, raw_id, chapter_id, page_index, scroll_fraction, updated_at_unix, comic_title, chapter_title, cover_json, total_pages)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(source_id, raw_id) DO UPDATE SET
                 chapter_id = excluded.chapter_id, page_index = excluded.page_index,
-                scroll_fraction = excluded.scroll_fraction, updated_at_unix = excluded.updated_at_unix",
+                scroll_fraction = excluded.scroll_fraction, updated_at_unix = excluded.updated_at_unix,
+                comic_title = COALESCE(excluded.comic_title, comic_title),
+                chapter_title = CASE WHEN reading_progress.chapter_id = excluded.chapter_id
+                    THEN COALESCE(excluded.chapter_title, reading_progress.chapter_title)
+                    ELSE excluded.chapter_title END,
+                cover_json = COALESCE(excluded.cover_json, cover_json),
+                total_pages = CASE WHEN reading_progress.chapter_id = excluded.chapter_id
+                    THEN COALESCE(excluded.total_pages, reading_progress.total_pages)
+                    ELSE excluded.total_pages END",
             params![
                 progress.comic_id.source_id.0, progress.comic_id.raw_id, progress.chapter_id.0,
                 PageIndex(progress.page_index), fraction, progress.updated_at_unix,
+                progress.comic_title, progress.chapter_title,
+                progress.cover.as_ref().map(serde_json::to_string).transpose()?,
+                progress.total_pages.map(PageIndex),
             ],
         )?;
         Ok(())
@@ -283,7 +297,7 @@ impl LibraryDb {
         Ok(self
             .connection()?
             .query_row(
-                "SELECT source_id, raw_id, chapter_id, page_index, scroll_fraction, updated_at_unix
+                "SELECT source_id, raw_id, chapter_id, page_index, scroll_fraction, updated_at_unix, comic_title, chapter_title, cover_json, total_pages
                  FROM reading_progress WHERE source_id = ?1 AND raw_id = ?2",
                 [&comic_id.source_id.0, &comic_id.raw_id],
                 progress_from_row,
@@ -294,7 +308,7 @@ impl LibraryDb {
     pub fn list_all_reading_progress(&self) -> StorageResult<Vec<ReadingProgress>> {
         let connection = self.connection()?;
         let mut statement = connection.prepare(
-            "SELECT source_id, raw_id, chapter_id, page_index, scroll_fraction, updated_at_unix
+            "SELECT source_id, raw_id, chapter_id, page_index, scroll_fraction, updated_at_unix, comic_title, chapter_title, cover_json, total_pages
              FROM reading_progress ORDER BY updated_at_unix DESC",
         )?;
         Ok(statement
@@ -302,11 +316,18 @@ impl LibraryDb {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn delete_reading_progress(&self, comic_id: &ComicId) -> StorageResult<bool> {
-        Ok(self.connection()?.execute(
+    pub fn delete_reading_progress(&self, comic_id: &ComicId) -> StorageResult<()> {
+        self.connection()?.execute(
             "DELETE FROM reading_progress WHERE source_id = ?1 AND raw_id = ?2",
             [&comic_id.source_id.0, &comic_id.raw_id],
-        )? != 0)
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_all_reading_progress(&self) -> StorageResult<()> {
+        self.connection()?
+            .execute("DELETE FROM reading_progress", [])?;
+        Ok(())
     }
 
     /// The first save owns the metadata and extension, including on file repair.
@@ -540,6 +561,18 @@ fn progress_from_row(row: &Row<'_>) -> rusqlite::Result<ReadingProgress> {
         page_index: row.get::<_, PageIndex>(3)?.0,
         scroll_fraction: row.get(4)?,
         updated_at_unix: row.get(5)?,
+        comic_title: row.get(6)?,
+        chapter_title: row.get(7)?,
+        cover: row.get::<_, Option<String>>(8)?.and_then(|json| {
+            match serde_json::from_str(&json) {
+                Ok(cover) => Some(cover),
+                Err(error) => {
+                    eprintln!("Ignoring invalid reading_progress.cover_json: {error}");
+                    None
+                }
+            }
+        }),
+        total_pages: row.get::<_, Option<PageIndex>>(9)?.map(|index| index.0),
     })
 }
 

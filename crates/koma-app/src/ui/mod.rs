@@ -27,6 +27,7 @@ pub(crate) const CONTROL_HEIGHT: gpui::Pixels = px(28.);
 pub fn popover(id: &'static str, palette: ThemePalette) -> Stateful<Div> {
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .flex()
         .flex_col()
         .rounded(px(12.))

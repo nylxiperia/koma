@@ -9,7 +9,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -34,7 +34,7 @@ pub struct SourceManager {
     sources_dir: PathBuf,
     source_epochs: Arc<papaya::HashMap<SourceId, i64>>,
     metadata: Arc<metadata::MetadataCache>,
-    registry: Arc<Mutex<HashMap<SourceId, LoadedSource>>>,
+    registry: Arc<papaya::HashMap<SourceId, LoadedSource>>,
 }
 
 #[derive(Clone)]
@@ -69,11 +69,24 @@ pub enum Change {
         entry: SourceCatalogEntry,
         overwrite: bool,
     },
+    CheckUpdate {
+        record: InstalledSourceRecord,
+        catalog_urls: Vec<String>,
+    },
+    ConfirmUpdate {
+        record: InstalledSourceRecord,
+        script: String,
+        catalog: Option<Box<SourceCatalogEntry>>,
+    },
     Toggle(InstalledSourceRecord),
     Remove(InstalledSourceRecord),
 }
 
 pub enum ImportOutcome {
+    UpToDate {
+        name: String,
+        version: String,
+    },
     NeedsReplaceConfirmation {
         existing_name: String,
         incoming_name: String,
@@ -92,6 +105,8 @@ enum Origin<'a> {
     Local,
     Confirmed(&'a SourceId, Option<&'a SourceCatalogEntry>),
     Catalog(&'a SourceCatalogEntry),
+    Installed(&'a InstalledSourceRecord),
+    ApprovedUpdate(&'a InstalledSourceRecord, Option<&'a SourceCatalogEntry>),
 }
 
 struct SourceStore(Arc<LibraryDb>);
@@ -180,7 +195,8 @@ impl SwitchableSourceStore {
         store: SourceStore,
         record: &InstalledSourceRecord,
         catalog: Option<&str>,
-    ) -> Result<bool> {
+        expected: Option<(&InstalledSourceRecord, Option<&str>)>,
+    ) -> Result<()> {
         let mut phase = self
             .phase
             .write()
@@ -200,10 +216,9 @@ impl SwitchableSourceStore {
         let data = &data;
         store
             .0
-            .commit_source_install(record, catalog, data, &staged.settings)?;
-        let inherit_cookies = !staged.data.contains_key(COOKIE_STORE_KEY);
+            .commit_source_install_checked(record, catalog, data, &staged.settings, expected)?;
         *phase = StorePhase::Live(store);
-        Ok(inherit_cookies)
+        Ok(())
     }
 
     fn write_data(&self, source: &str, key: &str, value: Option<&Value>) -> CoreResult<()> {
@@ -456,8 +471,7 @@ impl SourceManager {
 
     pub(crate) fn source_and_epoch(&self, id: &SourceId) -> Result<LoadedSource> {
         self.registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pin()
             .get(id)
             .cloned()
             .with_context(|| format!("漫画源「{}」未安装、未启用或尚未加载。", id.0))
@@ -479,9 +493,9 @@ impl SourceManager {
         let epoch = self.cache_generation(&info.descriptor.id);
         let previous = self
             .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(info.descriptor.id.clone(), LoadedSource { source, epoch });
+            .pin()
+            .insert(info.descriptor.id.clone(), LoadedSource { source, epoch })
+            .cloned();
         if let Some(previous) = previous {
             previous.source.detach_cookies();
         }
@@ -520,29 +534,23 @@ impl SourceManager {
     }
 
     fn unload(&self, id: &SourceId) {
-        let previous = self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(id);
+        let previous = self.registry.pin().remove(id).cloned();
         if let Some(previous) = previous {
             previous.source.detach_cookies();
         }
     }
 
     fn retire_on_commit(&self, id: &SourceId, commit: impl FnOnce() -> Result<()>) -> Result<()> {
-        let mut registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(loaded) = registry.get(id) {
+        let current = self.registry.pin().get(id).cloned();
+        if let Some(loaded) = current {
             loaded.source.retire_on_commit(commit)?;
-            let retired = registry.remove(id);
-            drop(registry);
-            drop(retired);
+            let _ = self
+                .registry
+                .pin()
+                .remove_if(id, |_, entry| entry.source.same_worker(&loaded.source));
+            drop(loaded);
             Ok(())
         } else {
-            drop(registry);
             commit()
         }
     }
@@ -608,6 +616,47 @@ impl SourceManager {
                     .block_on(fetch_source_script(&self.http, &entry.download_url))?;
                 self.install(script, Origin::Catalog(&entry), overwrite, now, pending)
             }
+            Change::ConfirmUpdate {
+                record,
+                script,
+                catalog,
+            } => self.install(
+                script,
+                Origin::ApprovedUpdate(&record, catalog.as_deref()),
+                true,
+                now,
+                pending,
+            ),
+            Change::CheckUpdate {
+                record,
+                catalog_urls,
+            } => {
+                ensure!(
+                    self.installed()?.contains(&record),
+                    "已安装的漫画源已更改，请重试。"
+                );
+                let entry = catalog_urls.iter().find_map(|url| {
+                    self.catalog(url)
+                        .ok()?
+                        .into_iter()
+                        .find(|entry| entry.key == record.id.0)
+                });
+                let (url, origin) = if let Some(entry) = &entry {
+                    (entry.download_url.as_str(), Origin::Catalog(entry))
+                } else {
+                    let url = record
+                        .source_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|url| !url.is_empty())
+                        .context("该漫画源没有更新地址。")?;
+                    (url, Origin::Installed(&record))
+                };
+                let script = self
+                    .runtime
+                    .block_on(fetch_source_script(&self.http, url))?;
+                self.install(script, origin, true, now, pending)
+            }
             Change::Toggle(mut record) => {
                 record.enabled = !record.enabled;
                 if record.enabled {
@@ -665,36 +714,53 @@ impl SourceManager {
         let script_file = script_filename(&meta.id.0)?;
         let records = self.installed()?;
         let previous = records.iter().find(|r| r.id == meta.id);
-        let catalog = match origin {
-            Origin::Local => None,
+        let (catalog, update) = match origin {
+            Origin::Local => (None, None),
+            Origin::Installed(record) => (None, Some(record)),
+            Origin::ApprovedUpdate(record, catalog) => (catalog, Some(record)),
             Origin::Confirmed(id, catalog) => {
                 ensure!(
                     id == &meta.id && previous.is_some(),
                     "待替换的漫画源已更改。"
                 );
-                catalog
+                (catalog, None)
             }
-            Origin::Catalog(entry) => Some(entry),
+            Origin::Catalog(entry) => (Some(entry), None),
         };
+        if let Some(record) = update {
+            ensure!(record.id == meta.id, "脚本标识与已安装的漫画源不符。");
+            ensure!(previous == Some(record), "已安装的漫画源已更改，请重试。");
+        }
         if let Some(entry) = catalog {
             ensure!(entry.key == meta.id.0, "脚本标识与仓库记录不符。");
             ensure!(
                 koma_core::AppConfig::catalog_url(&entry.catalog_url).is_some(),
                 "仓库地址无效。"
             );
+        }
+        let approved = matches!(origin, Origin::Confirmed(..) | Origin::ApprovedUpdate(..));
+        if catalog.is_some() || update.is_some() {
             ensure!(!meta.version.trim().is_empty(), "脚本缺少版本号。");
-            if let Some(installed) = previous {
-                ensure!(
-                    newer_version(&meta.version, &installed.version),
-                    "脚本版本未更新。"
-                );
+            if let Some(installed) = previous
+                && !newer_version(&meta.version, &installed.version)
+            {
+                ensure!(overwrite && !approved, "脚本版本未更新。");
+                return Ok(ImportOutcome::UpToDate {
+                    name: installed.name.clone(),
+                    version: installed.version.clone(),
+                });
             }
         }
+        let attribution = self.db.source_catalog(&meta.id.0)?;
+        let verified = attribution.as_deref().filter(|index| {
+            update
+                .and_then(|r| r.source_url.as_deref())
+                .is_some_and(|url| koma_source_js::catalog::matches_catalog_origin(index, url))
+        });
+        let incoming_catalog = catalog.map(|entry| entry.catalog_url.as_str()).or(verified);
         if let Some(existing) = previous
-            && !matches!(origin, Origin::Confirmed(..))
-            && (catalog.is_none()
-                || self.db.source_catalog(&meta.id.0)?.as_deref()
-                    != catalog.map(|entry| entry.catalog_url.as_str()))
+            && !approved
+            && (incoming_catalog.is_none() || incoming_catalog != attribution.as_deref())
         {
             return Ok(ImportOutcome::NeedsReplaceConfirmation {
                 existing_name: existing.name.clone(),
@@ -713,12 +779,16 @@ impl SourceManager {
             !pending.contains(&meta.id),
             "该漫画源正在启动，请稍后重试。"
         );
+        // A confirmed mirror change replaces both URLs. Legacy updates keep their script URL.
+        let source_url = catalog
+            .map(|entry| entry.download_url.clone())
+            .or_else(|| update.and_then(|r| r.source_url.clone()));
         let mut record = InstalledSourceRecord {
             script_file,
             id: meta.id,
             name: meta.name,
             version: meta.version,
-            source_url: catalog.map(|entry| entry.download_url.clone()),
+            source_url,
             enabled: previous.is_none_or(|r| r.enabled),
             added_at_unix: previous.map_or(now, |r| r.added_at_unix),
             sort_order: match previous {
@@ -744,16 +814,23 @@ impl SourceManager {
         );
 
         let path = self.write_candidate(&mut record, &records, script.as_bytes())?;
-        let commit = || {
-            let untouched = store.commit_to_live(
-                self.store(),
-                &record,
-                catalog.map(|entry| entry.catalog_url.as_str()),
-            )?;
-            Ok(overwrite && untouched)
-        };
-        if let Err(error) = self.retire_on_commit(&record.id, || candidate.commit_candidate(commit))
-        {
+        if let Err(error) = self.retire_on_commit(&record.id, || {
+            // Read the latest snapshot only after draining the old cookie writer.
+            let live = self.store();
+            let cookies = if overwrite {
+                live.load_data(&record.id.0, COOKIE_STORE_KEY)?
+            } else {
+                None
+            };
+            candidate.commit_candidate(cookies, || {
+                store.commit_to_live(
+                    live,
+                    &record,
+                    incoming_catalog,
+                    update.map(|old| (old, attribution.as_deref())),
+                )
+            })
+        }) {
             remove_script(&path);
             return Err(error);
         }
@@ -786,15 +863,17 @@ impl SourceManager {
     // Source mutations are serialized by the shell. Publish an updated
     // namespace only for the runtime that handled this mutation.
     fn refresh_epoch(&self, id: &SourceId, previous: i64) {
-        let mut registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(loaded) = registry.get_mut(id)
-            && loaded.epoch == previous
-        {
-            loaded.epoch = self.cache_generation(id);
-        }
+        let next = self.cache_generation(id);
+        let _ = self.registry.pin().update(id.clone(), |loaded| {
+            if loaded.epoch == previous {
+                LoadedSource {
+                    source: loaded.source.clone(),
+                    epoch: next,
+                }
+            } else {
+                loaded.clone()
+            }
+        });
     }
 
     pub fn settings(&self, id: &SourceId) -> Result<HashMap<String, Value>> {
@@ -1045,6 +1124,8 @@ mod tests {
 
     async fn serve(listener: tokio::net::TcpListener) -> io::Result<()> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let upgrade = SCRIPT.replace(r#"version="2""#, r#"version="3""#);
+        let alien = SCRIPT.replace(r#"key="demo""#, r#"key="other""#);
         loop {
             let (mut socket, _) = listener.accept().await?;
             let mut request = String::new();
@@ -1053,10 +1134,21 @@ mod tests {
                 Some("/custom/index.json") => {
                     r#"[{"name":"Demo","key":"demo","version":"2","fileName":"demo.js"}]"#
                 }
+                Some("/mirror/index.json") => {
+                    r#"[{"name":"Demo","key":"demo","version":"2","fileName":"upgrade.js"}]"#
+                }
+                Some("/other/index.json") => {
+                    r#"[{"name":"Other","key":"other","version":"3","fileName":"other.js"}]"#
+                }
                 Some("/custom/demo.js") => SCRIPT,
+                Some("/custom/upgrade.js" | "/mirror/upgrade.js") => &upgrade,
+                Some("/custom/alien.js") => &alien,
                 Some("/page") => "abc",
                 Some("/cover") => "cover",
-                _ => "unexpected",
+                _ => {
+                    socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
+                    continue;
+                }
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1064,6 +1156,222 @@ mod tests {
             );
             socket.write_all(response.as_bytes()).await?;
         }
+    }
+
+    fn check_update(record: &InstalledSourceRecord, catalogs: &[&str]) -> Change {
+        Change::CheckUpdate {
+            record: record.clone(),
+            catalog_urls: catalogs.iter().map(|url| (*url).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn check_update_prefers_configured_mirror_and_falls_back_without_a_match() -> Result<()> {
+        with_installed(|manager, mut record, _| {
+            let mut manager = manager.clone();
+            let listener = manager
+                .runtime
+                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+            manager.http = Arc::new(HttpClient::for_loopback(listener.local_addr()?)?);
+            let server = manager.runtime.spawn(serve(listener));
+            let pending = HashSet::new();
+            let dead = "https://demo/old/index.json";
+            let other = "https://demo/other/index.json";
+            let mirror = "https://demo/mirror/index.json";
+            let current = "https://demo/custom/index.json";
+            record.source_url = Some("https://demo/old/demo.js".into());
+            manager.db.commit_source_install(
+                &record,
+                Some(dead),
+                &HashMap::new(),
+                &HashMap::new(),
+            )?;
+
+            assert!(matches!(
+                manager.change(check_update(&record, &[current, mirror]), 2, &pending)?,
+                ImportOutcome::UpToDate { .. }
+            ));
+            // The mirror index still says v2, but its script already contains v3.
+            let ImportOutcome::NeedsReplaceConfirmation {
+                script, catalog, ..
+            } = manager.change(
+                check_update(&record, &[dead, other, mirror, current]),
+                2,
+                &pending,
+            )?
+            else {
+                anyhow::bail!("expected mirror migration prompt");
+            };
+            assert_eq!(manager.installed()?, std::slice::from_ref(&record));
+            assert_eq!(manager.db.source_catalog("demo")?.as_deref(), Some(dead));
+            manager.change(
+                Change::ConfirmUpdate {
+                    record,
+                    script,
+                    catalog,
+                },
+                3,
+                &pending,
+            )?;
+            let updated = manager.installed()?.remove(0);
+            assert_eq!(updated.version, "3");
+            assert_eq!(
+                updated.source_url.as_deref(),
+                Some("https://demo/mirror/upgrade.js")
+            );
+            assert_eq!(manager.db.source_catalog("demo")?.as_deref(), Some(mirror));
+            assert!(matches!(
+                manager.change(check_update(&updated, &[dead, other]), 4, &pending)?,
+                ImportOutcome::UpToDate { version, .. } if version == "3"
+            ));
+            server.abort();
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn check_update_is_read_only_until_a_newer_matching_script_arrives() -> Result<()> {
+        with_installed(|manager, mut record, _| {
+            let mut manager = manager.clone();
+            let listener = manager
+                .runtime
+                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+            manager.http = Arc::new(HttpClient::for_loopback(listener.local_addr()?)?);
+            let server = manager.runtime.spawn(serve(listener));
+            let pending = HashSet::new();
+            assert!(
+                manager
+                    .change(check_update(&record, &[]), 2, &pending)
+                    .is_err()
+            );
+            let entry = catalog_entry("2");
+            record.source_url = Some("https://demo/custom/demo.js".into());
+            manager.db.upsert_installed_source(&record)?;
+            let epoch = manager.cache_generation(&record.id);
+            let path = manager.managed_path(&record)?;
+            for change in [
+                Change::Install {
+                    entry: SourceCatalogEntry {
+                        download_url: "https://demo/custom/demo.js".into(),
+                        ..entry
+                    },
+                    overwrite: true,
+                },
+                check_update(&record, &[]),
+            ] {
+                assert!(
+                    matches!(manager.change(change, 2, &pending)?, ImportOutcome::UpToDate {name, version}
+                        if name == "Demo" && version == "2")
+                );
+                assert_eq!(manager.installed()?, std::slice::from_ref(&record));
+                assert_eq!(manager.cache_generation(&record.id), epoch);
+                assert_eq!(fs::read_to_string(&path)?, SCRIPT);
+            }
+            manager
+                .store()
+                .save_data("demo", "token", &Value::from("session"))?;
+            record.source_url = Some("https://demo/custom/alien.js".into());
+            manager.db.upsert_installed_source(&record)?;
+            assert!(
+                manager
+                    .change(check_update(&record, &[]), 3, &pending)
+                    .is_err()
+            );
+            assert_eq!(manager.cache_generation(&record.id), epoch);
+            record.source_url = Some("https://demo/custom/upgrade.js".into());
+            manager.db.upsert_installed_source(&record)?;
+            manager.change(Change::Toggle(record), 3, &pending)?;
+            let record = manager.installed()?.remove(0);
+            let url = record.source_url.clone();
+            let ImportOutcome::NeedsReplaceConfirmation {
+                script, catalog, ..
+            } = manager.change(check_update(&record, &[]), 3, &pending)?
+            else {
+                anyhow::bail!("legacy update must prompt");
+            };
+            assert!(catalog.is_none());
+            assert_eq!(script, SCRIPT.replace(r#"version="2""#, r#"version="3""#));
+            assert_eq!(manager.installed()?, std::slice::from_ref(&record));
+            assert_eq!(manager.cache_generation(&record.id), epoch);
+            assert_eq!(fs::read_to_string(&path)?, SCRIPT);
+            server.abort();
+            assert!(matches!(
+                manager.change(
+                    Change::ConfirmUpdate {
+                        record,
+                        script,
+                        catalog
+                    },
+                    3,
+                    &pending
+                )?,
+                ImportOutcome::Disabled(_)
+            ));
+            let updated = manager.installed()?.remove(0);
+            assert_eq!(updated.version, "3");
+            assert_eq!(updated.source_url, url);
+            assert!(!updated.enabled);
+            assert_eq!(manager.db.source_catalog("demo")?, None);
+            assert_eq!(
+                manager.store().load_data("demo", "token")?,
+                Some(Value::from("session"))
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn direct_updates_require_current_record_and_matching_catalog_origin() -> Result<()> {
+        with_installed(|manager, mut record, _| {
+            let mut manager = manager.clone();
+            let listener = manager
+                .runtime
+                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+            manager.http = Arc::new(HttpClient::for_loopback(listener.local_addr()?)?);
+            record.source_url = Some("https://demo/custom/upgrade.js".into());
+            let check = || manager.change(check_update(&record, &[]), 2, &HashSet::new());
+            // No server is accepting requests yet. Reject the stale URL before fetching.
+            let error = check().err().context("stale update accepted")?;
+            assert!(error.to_string().contains("已更改"));
+            let server = manager.runtime.spawn(serve(listener));
+            for index in [
+                "https://demo/other/index.json",
+                "https://demo/custom/index.json",
+            ] {
+                manager.db.commit_source_install(
+                    &record,
+                    Some(index),
+                    &HashMap::new(),
+                    &HashMap::new(),
+                )?;
+                if index.contains("/other/") {
+                    assert!(matches!(
+                        check()?,
+                        ImportOutcome::NeedsReplaceConfirmation { .. }
+                    ));
+                    assert_eq!(manager.source(&record.id)?.descriptor().version, "2");
+                } else {
+                    assert!(matches!(check()?, ImportOutcome::Loaded(..)));
+                    assert_eq!(manager.source(&record.id)?.descriptor().version, "3");
+                    assert_eq!(manager.db.source_catalog("demo")?.as_deref(), Some(index));
+                    assert!(
+                        manager
+                            .db
+                            .commit_source_install_checked(
+                                &record,
+                                Some(index),
+                                &HashMap::new(),
+                                &HashMap::new(),
+                                Some((&record, Some(index)))
+                            )
+                            .is_err()
+                    );
+                    assert_eq!(manager.installed()?[0].version, "3");
+                }
+            }
+            server.abort();
+            Ok(())
+        })
     }
 
     #[test]
@@ -1219,6 +1527,62 @@ mod tests {
                 manager.cache_generation(id)
             );
             Ok(())
+        })
+    }
+
+    #[test]
+    fn replacement_merges_init_cookies_with_authenticated_session_across_restart() -> Result<()> {
+        with_installed(|manager, record, _| {
+            let script = r#"class Session extends ComicSource {
+                key="demo"
+                name="Demo"
+                version="1"
+                url="https://example.org/"
+                account={login:()=>Network.setCookies(this.url, [
+                    {name:"TSID",value:"session"}, {name:"pref",value:"0"}
+                ])}
+                async init() { INIT }
+                settings={check:{callback:async()=>{
+                    const values = (await Network.getCookies(this.url)).map(c=>c.name+"="+c.value);
+                    this.saveData("live", values.sort().join(";"));
+                }}}
+            }"#;
+            let replace = |script| {
+                manager.change(
+                    Change::Replace {
+                        source_id: record.id.clone(),
+                        script,
+                        catalog: None,
+                    },
+                    2,
+                    &HashSet::new(),
+                )
+            };
+            replace(script.replace("INIT", ""))?;
+            manager.login(&record.id, "alice", "password")?;
+            replace(script.replace(r#"version="1""#, r#"version="2""#).replace(
+                "INIT",
+                r#"Network.setCookies(this.url,[{name:"pref",value:"1"}]);"#,
+            ))?;
+            let check = || -> Result<()> {
+                manager
+                    .runtime
+                    .block_on(manager.source(&record.id)?.run_setting_callback("check"))?;
+                assert_eq!(
+                    manager.store().load_data("demo", "live")?,
+                    Some("TSID=session;pref=1".into())
+                );
+                Ok(())
+            };
+            check()?;
+            let snapshot = manager
+                .store()
+                .load_data("demo", COOKIE_STORE_KEY)?
+                .context("cookies")?;
+            assert_eq!(snapshot.as_array().map(Vec::len), Some(2));
+            manager.unload(&record.id);
+            manager.restore(&manager.installed()?.remove(0))?;
+            check()
         })
     }
 
@@ -1840,18 +2204,18 @@ mod tests {
         with_installed(|manager, record, _| {
             for (advertised, actual) in [("3", "1"), ("2", "2"), ("1", "1"), ("3", " ")] {
                 let script = SCRIPT.replace("version=\"2\"", &format!("version=\"{actual}\""));
-                assert!(
-                    manager
-                        .install(
-                            script,
-                            Origin::Catalog(&catalog_entry(advertised)),
-                            true,
-                            2,
-                            &HashSet::new()
-                        )
-                        .is_err(),
-                    "advertised={advertised} actual={actual}"
+                let outcome = manager.install(
+                    script,
+                    Origin::Catalog(&catalog_entry(advertised)),
+                    true,
+                    2,
+                    &HashSet::new(),
                 );
+                if actual.trim().is_empty() {
+                    assert!(outcome.is_err());
+                } else {
+                    assert!(matches!(outcome?, ImportOutcome::UpToDate { .. }));
+                }
                 assert_eq!(manager.installed()?, std::slice::from_ref(&record));
                 assert_eq!(fs::read_to_string(manager.managed_path(&record)?)?, SCRIPT);
                 assert_eq!(manager.source(&record.id)?.descriptor().version, "2");

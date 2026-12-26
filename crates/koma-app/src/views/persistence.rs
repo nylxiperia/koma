@@ -10,7 +10,8 @@ use crate::{
 };
 use gpui::{Context, Task, prelude::*};
 use koma_core::{
-    ComicId, FavoriteImage, FavoriteImageId, ReadingMode, ReadingProgress, model::PageId,
+    ComicId, FavoriteImage, FavoriteImageId, ReadingDirection, ReadingMode, ReadingProgress,
+    model::PageId,
 };
 use koma_storage::{AppPaths, DiskCache, DiskCacheStats, LibraryDb, StorageResult};
 
@@ -36,6 +37,7 @@ struct LibrarySnapshot {
     disk_cache: StorageResult<DiskCache>,
     downloads: anyhow::Result<Started>,
     sources: anyhow::Result<(SourceManager, Vec<koma_core::InstalledSourceRecord>)>,
+    directions: StorageResult<HashMap<ComicId, ReadingDirection>>,
     modes: StorageResult<HashMap<ComicId, ReadingMode>>,
     progress: StorageResult<Vec<ReadingProgress>>,
     images: StorageResult<Vec<FavoriteImage>>,
@@ -212,6 +214,7 @@ impl AppShell {
                                     sources.as_ref().ok().map(|(manager, _)| manager.clone()),
                                 ),
                                 sources,
+                                directions: db.list_all_comic_reading_directions(),
                                 modes: db.list_all_comic_reading_modes(),
                                 progress: db.list_all_reading_progress(),
                                 images: db.list_favorite_images(),
@@ -294,6 +297,25 @@ impl AppShell {
         match snapshot.sources {
             Ok((manager, records)) => self.restore_sources(manager, records, cx),
             Err(e) => self.persistence.report(format!("漫画源初始化失败。{e}")),
+        }
+        match snapshot.directions {
+            Ok(directions) => {
+                for (comic, direction) in directions {
+                    self.comic_reading_directions
+                        .entry(comic)
+                        .or_insert(direction);
+                }
+                if let Some(reader) = &mut self.reader
+                    && let Some(&direction) = self
+                        .comic_reading_directions
+                        .get(&reader.progress().comic_id)
+                {
+                    reader.set_direction(direction);
+                }
+            }
+            Err(error) => self
+                .persistence
+                .report(format!("无法读取漫画阅读方向。{error}")),
         }
         match snapshot.modes {
             Ok(modes) => {
@@ -386,6 +408,83 @@ impl AppShell {
         }));
     }
 
+    pub(super) fn remove_history(&mut self, comic: Option<ComicId>, cx: &mut Context<Self>) {
+        if self.opening_comic.as_ref().is_some_and(|pending| {
+            comic.as_ref().map_or_else(
+                || {
+                    matches!(
+                        self.history.active_sidebar_route(),
+                        crate::router::Route::History
+                    )
+                },
+                |id| id == pending,
+            )
+        }) {
+            self.cancel_open();
+        }
+        // Remove dirty entries before queuing the delete behind in-flight saves.
+        // A later read of the same comic will have its own generation.
+        let removed: Vec<_> = self
+            .reading_progress
+            .extract_if(|id, _| comic.as_ref().is_none_or(|key| id == key))
+            .collect();
+        for (id, _) in &removed {
+            self.persistence.dirty_progress.remove(id);
+        }
+        self.write_db(
+            cx,
+            "删除阅读历史",
+            move |db| {
+                if let Some(id) = comic {
+                    db.delete_reading_progress(&id)?;
+                } else {
+                    db.clear_all_reading_progress()?;
+                }
+                Ok(())
+            },
+            move |shell, result, _| {
+                if result.is_none() {
+                    for (id, row) in removed {
+                        if !shell.reading_progress.contains_key(&id) {
+                            shell.record_progress(row);
+                        }
+                    }
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn current_progress(&self) -> Option<ReadingProgress> {
+        let mut progress = self.reader.as_ref()?.progress();
+        if let Some(detail) = &self.detail
+            && detail.summary.id == progress.comic_id
+        {
+            progress.comic_title = Some(detail.summary.title.clone());
+            progress.chapter_title = detail
+                .chapters
+                .iter()
+                .find(|ch| ch.id == progress.chapter_id)
+                .map(|ch| ch.title.clone());
+            progress.cover.clone_from(&detail.summary.cover);
+        }
+        if progress.cover.is_none() {
+            progress.cover = self
+                .reading_progress
+                .get(&progress.comic_id)
+                .and_then(|old| old.cover.clone());
+        }
+        Some(progress)
+    }
+
+    pub(super) fn begin_progress(&mut self, cx: &mut Context<Self>) {
+        // Reopening the same page still moves the book to the top of History.
+        if let Some(progress) = self.current_progress() {
+            self.record_progress(progress);
+            self.debounce_progress(cx);
+        }
+    }
+
     fn record_progress(&mut self, progress: ReadingProgress) {
         self.persistence.mark_dirty(progress.comic_id.clone());
         self.reading_progress
@@ -393,8 +492,9 @@ impl AppShell {
     }
 
     pub(super) fn schedule_progress(&mut self, cx: &mut Context<Self>) {
-        let Some(reader) = &self.reader else { return };
-        let progress = reader.progress();
+        let Some(progress) = self.current_progress() else {
+            return;
+        };
         if !self
             .persistence
             .dirty_progress
@@ -407,6 +507,10 @@ impl AppShell {
             return;
         }
         self.record_progress(progress);
+        self.debounce_progress(cx);
+    }
+
+    fn debounce_progress(&mut self, cx: &mut Context<Self>) {
         let timer = cx.background_executor().timer(Duration::from_millis(450));
         self.persistence.debounce = Some(cx.spawn(async move |shell, cx| {
             timer.await;
@@ -418,15 +522,13 @@ impl AppShell {
 
     pub(super) fn flush_progress(&mut self, cx: &mut Context<Self>) {
         self.persistence.debounce = None;
-        if let Some(reader) = &self.reader {
-            let progress = reader.progress();
-            if self
+        if let Some(progress) = self.current_progress()
+            && self
                 .reading_progress
                 .get(&progress.comic_id)
                 .is_none_or(|old| !same_position(old, &progress))
-            {
-                self.record_progress(progress);
-            }
+        {
+            self.record_progress(progress);
         }
         let batch = self.persistence.progress_batch(&self.reading_progress);
         if batch.is_empty() {
@@ -452,6 +554,10 @@ mod tests {
 
     fn progress(book: &str, page_index: usize) -> ReadingProgress {
         ReadingProgress {
+            comic_title: None,
+            chapter_title: None,
+            cover: None,
+            total_pages: None,
             comic_id: ComicId {
                 source_id: SourceId::local(),
                 raw_id: book.into(),
@@ -461,6 +567,215 @@ mod tests {
             scroll_fraction: 0.25,
             updated_at_unix: 1,
         }
+    }
+
+    #[gpui::test]
+    fn history_delete_invalidates_waiting_and_in_flight_resumes(cx: &mut gpui::TestAppContext) {
+        if let Err(error) = exercise_pending_history(cx) {
+            panic!("pending history: {error:#}");
+        }
+    }
+
+    fn exercise_pending_history(cx: &mut gpui::TestAppContext) -> anyhow::Result<()> {
+        use crate::{router::Route, views::detail::OpenTarget};
+        use koma_storage::ConfigStore;
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths::under_root(root.path());
+        paths.ensure_all()?;
+        let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
+        let book = root.path().join("Book");
+        std::fs::create_dir_all(book.join("chapter"))?;
+        image::RgbaImage::new(4, 6).save(book.join("chapter/1.png"))?;
+        let row = progress(&book.to_string_lossy(), 0);
+        let id = row.comic_id.clone();
+        let shell = cx.new(|cx| {
+            let mut shell = AppShell::new(
+                koma_core::AppConfig::default(),
+                ConfigStore::new(paths.config_file()),
+                &paths,
+                cx,
+            );
+            shell.persistence.pending = None;
+            assert!(shell.persistence.db.set(Ok(db.clone())).is_ok());
+            shell.history.navigate(Route::History);
+            shell
+        });
+        for clear in [false, true] {
+            for waiting in [false, true] {
+                db.upsert_reading_progress(&row)?;
+                shell.update(cx, |s, cx| {
+                    s.reading_progress.insert(id.clone(), row.clone());
+                    if waiting {
+                        s.explore.restoring.insert(id.source_id.clone());
+                    }
+                    s.load_detail(id.clone(), OpenTarget::Browse, cx);
+                    assert_eq!(s.waiting_for_source.is_some(), waiting);
+                    if !waiting {
+                        // Let the callback run even after the shell drops its task handle.
+                        let Some(job) = s.opening.take() else {
+                            panic!("pending detail")
+                        };
+                        job.detach();
+                    }
+                    s.remove_history((!clear).then(|| id.clone()), cx);
+                    s.explore.restoring.clear();
+                    assert!(s.waiting_for_source.is_none() && s.opening_comic.is_none());
+                });
+                cx.run_until_parked();
+                shell.read_with(cx, |s, _| {
+                    assert_eq!(s.history.current(), &Route::History);
+                    assert!(s.reader.is_none() && s.detail.is_none());
+                    assert!(!s.reading_progress.contains_key(&id));
+                });
+                assert_eq!(db.get_reading_progress(&id)?, None);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn history_opens_detail_and_resumes_with_manual_chapter_navigation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        if let Err(error) = exercise_history(cx) {
+            panic!("history interaction failed: {error:#}");
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn exercise_history(cx: &mut gpui::TestAppContext) -> anyhow::Result<()> {
+        use crate::{router::Route, views::dialogs::Dialog};
+        use anyhow::Context as _;
+        use gpui::{Modifiers, point, px};
+        use koma_core::{AppConfig, SidebarTab};
+        use koma_storage::ConfigStore;
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths::under_root(root.path());
+        paths.ensure_all()?;
+        let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
+        let book = root.path().join("Book");
+        for (chapter, count) in [("A", 3), ("B", 2), ("C", 1)] {
+            let folder = book.join(chapter);
+            std::fs::create_dir_all(&folder)?;
+            for n in 0..count {
+                image::RgbaImage::new(4, 6).save(folder.join(format!("{n}.png")))?;
+            }
+        }
+        let mut row = progress(&book.to_string_lossy(), 2);
+        row.chapter_id = ChapterId("A".into());
+        db.upsert_reading_progress(&row)?;
+        let id = row.comic_id.clone();
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let config = AppConfig {
+                last_tab: SidebarTab::History,
+                ..AppConfig::default()
+            };
+            let mut shell =
+                AppShell::new(config, ConfigStore::new(paths.config_file()), &paths, cx);
+            shell.persistence.pending = None;
+            assert!(shell.persistence.db.set(Ok(db.clone())).is_ok());
+            shell.reading_progress.insert(id.clone(), row);
+            window.focus(&shell.focus_handle(), cx);
+            shell
+        });
+        let modifiers = Modifiers::none();
+        let card = cx.debug_bounds("history-0").context("card")?;
+        cx.simulate_mouse_down(card.center(), gpui::MouseButton::Right, modifiers);
+        cx.simulate_mouse_up(card.center(), gpui::MouseButton::Right, modifiers);
+        shell.read_with(cx, |s, _| assert_eq!(s.context_menu.labels(), ["移出历史"]));
+        cx.simulate_keystrokes("escape");
+        cx.simulate_click(card.center(), modifiers);
+        shell.read_with(cx, |s, _| {
+            assert_eq!(s.history.current(), &Route::ComicDetail(id.clone()));
+            assert!(s.reader.is_none());
+        });
+        let read = cx.debug_bounds("detail-read").context("resume")?;
+        cx.simulate_click(read.center(), modifiers);
+        let position = |cx: &mut gpui::VisualTestContext| {
+            shell.read_with(cx, |s, _| {
+                assert_eq!(s.history.active_sidebar_route(), &Route::History);
+                assert_eq!(s.config.last_tab, SidebarTab::History);
+                let p = &s.reading_progress[&id];
+                assert!(s.reader.is_some());
+                assert_eq!(p.comic_title.as_deref(), Some("Book"));
+                assert!(p.cover.is_some());
+                assert_eq!(p.chapter_title.as_ref(), Some(&p.chapter_id.0));
+                (p.chapter_id.0.clone(), p.page_index, p.total_pages)
+            })
+        };
+        let last = ("A".to_owned(), 2, Some(3));
+        let first = ("B".to_owned(), 0, Some(2));
+        assert_eq!(position(cx), last);
+        let flip = cx.debug_bounds("direction").context("flip")?;
+        cx.simulate_click(flip.center(), modifiers);
+        assert_eq!(position(cx), last);
+        assert_eq!(
+            db.list_all_comic_reading_directions()?[&id],
+            ReadingDirection::Rtl
+        );
+        let left = point(px(50.), px(250.));
+        let mode = cx.debug_bounds("reading-mode").context("reader mode")?;
+        cx.simulate_click(mode.center(), modifiers);
+        assert!(cx.debug_bounds("reading-mode-menu").is_some());
+        cx.simulate_click(left, modifiers);
+        assert!(cx.debug_bounds("reading-mode-menu").is_none());
+        cx.simulate_click(left, modifiers);
+        cx.simulate_keystrokes("left left");
+        assert_eq!(position(cx), last);
+        let next = cx.debug_bounds("下一章").context("next")?;
+        cx.simulate_click(next.center(), modifiers);
+        assert_eq!(position(cx), first);
+        cx.simulate_keystrokes("right right");
+        assert_eq!(position(cx), first);
+        shell.update(cx, |s, cx| {
+            s.set_comic_reading_mode(ReadingMode::HorizontalContinuous, cx);
+        });
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: left,
+                delta: gpui::ScrollDelta::Pixels(point(px(-180.), px(0.))),
+                ..gpui::ScrollEvent::default()
+            });
+        }
+        assert_eq!(position(cx), first);
+        let prev = cx.debug_bounds("上一章").context("previous")?;
+        cx.simulate_click(prev.center(), modifiers);
+        cx.simulate_keystrokes("escape");
+        assert!(shell.read_with(cx, |s, _| s.history.current()
+            == &Route::ComicDetail(id.clone())));
+        shell.update(cx, |s, cx| {
+            s.history.back();
+            s.load_route(cx);
+        });
+        cx.run_until_parked();
+        assert!(shell.read_with(cx, |s, _| s.history.current() == &Route::History));
+        let saved = db.get_reading_progress(&id)?.context("saved")?;
+        assert_eq!(saved.total_pages, Some(3));
+        assert!(saved.cover.is_some());
+        let clear = cx.debug_bounds("clear-history").context("clear")?;
+        cx.simulate_click(clear.center(), modifiers);
+        assert!(shell.read_with(cx, |s, _| matches!(s.dialog, Some(Dialog::ClearHistory))));
+        assert!(db.get_reading_progress(&id)?.is_some());
+        cx.simulate_keystrokes("escape");
+        shell.update(cx, |s, cx| {
+            assert!(s.dialog.is_none());
+            s.record_progress(saved);
+            s.flush_progress(cx);
+            s.remove_history(Some(id.clone()), cx);
+            s.record_progress(progress("other", 1));
+            s.flush_progress(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(db.get_reading_progress(&id)?, None);
+        assert_eq!(db.list_all_reading_progress()?.len(), 1);
+        cx.simulate_click(clear.center(), modifiers);
+        shell.update(cx, AppShell::submit_dialog);
+        cx.run_until_parked();
+        assert_eq!(db.list_all_reading_progress()?, []);
+        assert!(shell.read_with(cx, |s, _| s.reading_progress.is_empty()));
+        Ok(())
     }
 
     #[test]
@@ -556,9 +871,7 @@ mod tests {
                 shell.take_pending_saves(cx)
             });
             cx.spawn(async move |cx| {
-                for task in pending.into_iter().flatten() {
-                    task.await;
-                }
+                pending.await;
                 cx.update(|cx| {
                     let shell = shell.read(cx);
                     assert!(shell.persistence.dirty_progress.is_empty());

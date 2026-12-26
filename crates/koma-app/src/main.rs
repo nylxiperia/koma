@@ -35,10 +35,7 @@ fn main() -> Result<()> {
     };
     let paths = AppPaths::discover()?;
     let store = ConfigStore::new(paths.config_file());
-    let mut config = store.load()?;
-    if smoke {
-        config.last_tab = koma_core::SidebarTab::Library;
-    }
+    let config = store.load()?;
     let result = Rc::new(Cell::new(None));
     let outcome = result.clone();
 
@@ -68,7 +65,11 @@ fn main() -> Result<()> {
             let completed = outcome.clone();
             let opening = cx.open_window(options, move |window, cx| {
                 let shell = cx.new(|cx| {
-                    let shell = AppShell::new(config, store, &paths, cx);
+                    let mut shell = AppShell::new(config, store, &paths, cx);
+                    if smoke {
+                        // A concurrent source restore may save config during a smoke run.
+                        shell.preview_route(router::Route::Library, cx);
+                    }
                     window.focus(&shell.focus_handle(), cx);
                     shell
                 });
@@ -163,9 +164,7 @@ fn quit_on_last_window(root: Entity<AppShell>, cx: &App) {
             let pending = root.update(cx, AppShell::take_pending_saves);
             let shell = root.clone();
             cx.spawn(async move |cx| {
-                for save in pending.into_iter().flatten() {
-                    save.await;
-                }
+                pending.await;
                 shell.update(cx, AppShell::close_services).await;
                 cx.update(|cx| cx.quit());
             })

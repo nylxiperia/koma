@@ -102,6 +102,14 @@ pub struct PageRef {
 /// Persisted reading position for a comic.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReadingProgress {
+    #[serde(default)]
+    pub comic_title: Option<String>,
+    #[serde(default)]
+    pub chapter_title: Option<String>,
+    #[serde(default)]
+    pub cover: Option<PageLocation>,
+    #[serde(default)]
+    pub total_pages: Option<usize>,
     pub comic_id: ComicId,
     pub chapter_id: ChapterId,
     pub page_index: usize,

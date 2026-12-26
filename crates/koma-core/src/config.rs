@@ -55,6 +55,43 @@ impl ThemeStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingDirection {
+    #[default]
+    Ltr,
+    Rtl,
+}
+
+impl ReadingDirection {
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Ltr => Self::Rtl,
+            Self::Rtl => Self::Ltr,
+        }
+    }
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ltr => "ltr",
+            Self::Rtl => "rtl",
+        }
+    }
+    pub fn decode(value: &str) -> Option<Self> {
+        match value {
+            "ltr" => Some(Self::Ltr),
+            "rtl" => Some(Self::Rtl),
+            _ => None,
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ltr => "从左到右",
+            Self::Rtl => "从右到左",
+        }
+    }
+}
+
 /// Primary scroll/page axis in the reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -188,6 +225,7 @@ pub enum SidebarTab {
     #[default]
     Library,
     Favorites,
+    History,
     Explore,
     Downloads,
     Settings,
@@ -201,6 +239,10 @@ pub struct AppConfig {
     pub theme_style: ThemeStyle,
     pub font: FontConfig,
     pub default_reading_mode: ReadingMode,
+    #[serde(default)]
+    pub default_reading_direction: ReadingDirection,
+    #[serde(default)]
+    pub active_source: Option<String>,
     pub last_tab: SidebarTab,
     pub sidebar_collapsed: bool,
     /// User-resizable expanded sidebar width in logical pixels (clamped to 136..=320).
@@ -226,6 +268,8 @@ impl Default for AppConfig {
             font: FontConfig::default(),
             default_reading_mode: ReadingMode::HorizontalPaged,
             last_tab: SidebarTab::default(),
+            default_reading_direction: ReadingDirection::default(),
+            active_source: None,
             sidebar_collapsed: false,
             sidebar_width_px: Self::DEFAULT_SIDEBAR_WIDTH_PX,
             library_roots: Vec::new(),
@@ -248,6 +292,10 @@ impl AppConfig {
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         self.font = self.font.sanitized();
+        self.active_source = self
+            .active_source
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && s != "local");
         if !self.sidebar_width_px.is_finite() {
             self.sidebar_width_px = Self::DEFAULT_SIDEBAR_WIDTH_PX;
         }
@@ -325,6 +373,28 @@ mod tests {
     fn default_style_preserves_serialized_name() -> serde_json::Result<()> {
         assert_eq!(ThemeStyle::Monochrome.label(), "默认");
         assert_eq!(serde_json::to_value(ThemeStyle::Monochrome)?, "monochrome");
+        Ok(())
+    }
+
+    #[test]
+    fn source_and_direction_config() -> serde_json::Result<()> {
+        let mut config: AppConfig = serde_json::from_str("{}")?;
+        assert_eq!(config.default_reading_direction, ReadingDirection::Ltr);
+        for (key, expected) in [(" local ", None), (" ", None), (" demo ", Some("demo"))] {
+            config.active_source = Some(key.into());
+            config.default_reading_direction = config.default_reading_direction.toggled();
+            let saved = serde_json::to_value(&config)?;
+            let dir = config.default_reading_direction;
+            assert_eq!(saved["default_reading_direction"], dir.as_str());
+            assert_eq!(ReadingDirection::decode(dir.as_str()), Some(dir));
+            assert_eq!(
+                serde_json::from_value::<AppConfig>(saved)?
+                    .sanitized()
+                    .active_source
+                    .as_deref(),
+                expected
+            );
+        }
         Ok(())
     }
 
@@ -420,6 +490,7 @@ mod tests {
         for tab in [
             SidebarTab::Library,
             SidebarTab::Favorites,
+            SidebarTab::History,
             SidebarTab::Explore,
             SidebarTab::Downloads,
             SidebarTab::Settings,
