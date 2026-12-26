@@ -111,7 +111,9 @@ impl Host {
         let h = host.clone();
         globals.set(
             "__sync",
-            Function::new(ctx.clone(), move |m: JsValue<'js>| sync(&h, &documents, &m))?,
+            Function::new(ctx.clone(), move |m: JsValue<'js>| {
+                sync(&h, &documents, &m).map_err(|err| throw_host_error(m.ctx(), err))
+            })?,
         )?;
         // Only the worker owns the queue. Strong links from a JS function
         // back to futures holding JS values would keep the context alive.
@@ -122,8 +124,12 @@ impl Host {
             Function::new(
                 ctx.clone(),
                 move |m: JsValue<'js>, data: Opt<JsValue<'js>>| {
-                    let jobs = queue.upgrade().ok_or_else(|| error("source closed"))?;
+                    let ctx = m.ctx().clone();
+                    let jobs = queue
+                        .upgrade()
+                        .ok_or_else(|| throw_host_error(&ctx, error("source closed")))?;
                     schedule(&jobs, h.clone(), m, data.0)
+                        .map_err(|err| throw_host_error(&ctx, err))
                 },
             )?
             .with_length(2)?,
@@ -135,19 +141,20 @@ impl Host {
                                iv: JsValue<'js>,
                                hash: Option<String>,
                                string: bool| {
+            let ctx = data.ctx().clone();
             let output = convert::convert(
                 &kind,
                 encode,
-                bytes(&data)?,
-                &bytes(&key)?,
-                &bytes(&iv)?,
+                bytes(&data).map_err(|err| throw_host_error(&ctx, err))?,
+                &bytes(&key).map_err(|err| throw_host_error(&ctx, err))?,
+                &bytes(&iv).map_err(|err| throw_host_error(&ctx, err))?,
                 hash.as_deref().unwrap_or_default(),
                 string,
             )
-            .map_err(error)?;
+            .map_err(|err| throw_host_error(&ctx, error(err)))?;
             match output {
-                Output::Bytes(bytes) => buffer(data.ctx(), bytes),
-                Output::Text(s) => s.into_js(data.ctx()),
+                Output::Bytes(bytes) => buffer(&ctx, bytes),
+                Output::Text(s) => s.into_js(&ctx),
             }
         };
         globals.set("__convert", Function::new(ctx.clone(), convert_message)?)?;
@@ -158,7 +165,9 @@ impl Host {
             Function::new(
                 ctx.clone(),
                 move |data: JsValue<'js>, hook: JsValue<'js>| {
+                    let ctx = data.ctx().clone();
                     modify_image(&h, &budget, &data, &hook)
+                        .map_err(|err| throw_host_error(&ctx, err))
                 },
             )?,
         )?;
@@ -169,6 +178,26 @@ impl Host {
 
 fn error(err: impl std::fmt::Display) -> JsError {
     JsError::new_from_js_message("source", "host", err.to_string())
+}
+
+pub(crate) fn unwrap_host_error(err: &JsError) -> Option<&str> {
+    match err {
+        JsError::FromJs {
+            from: "source",
+            to: "host",
+            message: Some(message),
+        } => Some(message.as_str()),
+        _ => None,
+    }
+}
+
+fn throw_host_error(ctx: &Ctx<'_>, err: JsError) -> JsError {
+    if let Some(message) = unwrap_host_error(&err)
+        && let Ok(exception) = Exception::from_message(ctx.clone(), message)
+    {
+        return ctx.throw(exception.into_value());
+    }
+    err
 }
 
 pub fn json(value: &JsValue<'_>) -> JsResult<Value> {
@@ -381,7 +410,11 @@ fn schedule<'js>(
         match asynchronous(&host, &message, data.as_ref(), deadline).await {
             Ok(value) => resolve.call((value,)),
             Err(JsError::Exception) => reject.call((ctx.catch(),)),
-            Err(err) => reject.call((Exception::from_message(ctx.clone(), &err.to_string())?,)),
+            Err(err) => {
+                let message = unwrap_host_error(&err)
+                    .map_or_else(|| err.to_string(), str::to_owned);
+                reject.call((Exception::from_message(ctx.clone(), &message)?,))
+            }
         }
     });
     Ok(promise)
@@ -410,7 +443,11 @@ async fn asynchronous<'js>(
             ctx.json_parse(json!(cookies).to_string())
         }
         "http" => {
-            let headers = serde_json::from_value(m["headers"].clone()).map_err(error)?;
+            let headers = if m["headers"].is_null() {
+                std::collections::HashMap::new()
+            } else {
+                serde_json::from_value(m["headers"].clone()).map_err(error)?
+            };
             let body = data
                 .filter(|v| !v.is_null() && !v.is_undefined())
                 .map(bytes)

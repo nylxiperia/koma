@@ -526,8 +526,17 @@ impl MediaWindow {
                         _ => eprintln!("Loading local image: {error}"),
                     }
                 }
+                let succeeded_page = matches!(kind, Kind::Page(_)) && result.is_ok();
                 *slot = Some(result);
                 updated = true;
+                if succeeded_page
+                    && self.shares_page_context()
+                    && let Some(thumb @ Some(Err(_))) = self.thumb_mounted.get_mut(&location)
+                {
+                    // Clear an earlier transient drawer failure so once the full page
+                    // leaves the canvas, drawer refill can display the warmed thumbnail.
+                    *thumb = None;
+                }
             }
         }
         if !updated

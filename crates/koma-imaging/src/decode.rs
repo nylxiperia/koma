@@ -100,8 +100,17 @@ enum NativeImage {
     Bgra(DecodedImage, bool),
 }
 
+const JPEG_MAX_DIMENSION: usize = u16::MAX as usize;
+
+fn jpeg_probe_options(strict: bool) -> DecoderOptions {
+    DecoderOptions::default()
+        .set_strict_mode(strict)
+        .set_max_width(JPEG_MAX_DIMENSION)
+        .set_max_height(JPEG_MAX_DIMENSION)
+}
+
 fn decode_jpeg_direct(bytes: &[u8]) -> ImagingResult<Option<NativeImage>> {
-    let mut probe = JpegDecoder::new(Cursor::new(bytes));
+    let mut probe = JpegDecoder::new_with_options(Cursor::new(bytes), jpeg_probe_options(false));
     if probe.decode_headers().is_err() {
         return Ok(None);
     }
@@ -321,28 +330,52 @@ fn decode_native(bytes: &[u8]) -> ImagingResult<NativeImage> {
     decode_with_image(bytes)
 }
 
-/// Check dimensions and strictly decode the image without unnecessary BGRA conversion.
+/// Check dimensions and decode the image without unnecessary BGRA conversion.
+/// Rejects truncated JPEG entropy streams while still accepting tall webtoon
+/// dimensions (up to `MAX_PIXELS`) and recoverable header padding.
 pub fn validate_image_bytes(bytes: &[u8]) -> ImagingResult<()> {
     if is_jpeg(bytes) {
-        let options = DecoderOptions::default().set_strict_mode(true);
-        let mut decoder = JpegDecoder::new_with_options(Cursor::new(bytes), options);
-        decoder
+        let mut lenient_probe =
+            JpegDecoder::new_with_options(Cursor::new(bytes), jpeg_probe_options(false));
+        lenient_probe
             .decode_headers()
             .map_err(|err| ImagingError::DecodeFailed(err.to_string()))?;
-        let (width, height) = decoder
+        let (width, height) = lenient_probe
             .dimensions()
             .ok_or_else(|| ImagingError::DecodeFailed("missing JPEG dimensions".into()))?;
         let width = u32::try_from(width).map_err(|_| ImagingError::InvalidDimensions(0, 0))?;
         let height = u32::try_from(height).map_err(|_| ImagingError::InvalidDimensions(0, 0))?;
         pixel_count(width, height)?;
-        let options = DecoderOptions::default()
+
+        let strict_headers_ok =
+            JpegDecoder::new_with_options(Cursor::new(bytes), jpeg_probe_options(true))
+                .decode_headers()
+                .is_ok();
+        let strict_options = DecoderOptions::default()
             .set_strict_mode(true)
             .set_max_width(width as usize)
             .set_max_height(height as usize);
-        JpegDecoder::new_with_options(Cursor::new(bytes), options)
+        if JpegDecoder::new_with_options(Cursor::new(bytes), strict_options)
             .decode()
-            .map_err(|err| ImagingError::DecodeFailed(err.to_string()))?;
-        return Ok(());
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // If strict header parsing itself failed (e.g. extra padding bytes between
+        // markers), allow lenient decode only when a complete EOI marker is present.
+        if !strict_headers_ok && bytes.windows(2).any(|marker| marker == [0xFF, 0xD9]) {
+            let lenient_options = DecoderOptions::default()
+                .set_strict_mode(false)
+                .set_max_width(width as usize)
+                .set_max_height(height as usize);
+            JpegDecoder::new_with_options(Cursor::new(bytes), lenient_options)
+                .decode()
+                .map_err(|err| ImagingError::DecodeFailed(err.to_string()))?;
+            return Ok(());
+        }
+        return Err(ImagingError::DecodeFailed(
+            "invalid or truncated JPEG stream".into(),
+        ));
     }
     decode_native(bytes).map(drop)
 }
@@ -625,6 +658,31 @@ mod tests {
                     .iter()
                     .all(|pixel| pixel[3] == 255)
             );
+        }
+
+        // Tall webtoon-style JPEG (>16,384 px tall, well under MAX_PIXELS) must pass both decode and validation.
+        let tall = RgbImage::from_pixel(8, 17_000, Rgb([12, 34, 56]));
+        let mut tall_jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut tall_jpeg, 80).encode(
+            tall.as_raw(),
+            8,
+            17_000,
+            ExtendedColorType::Rgb8,
+        )?;
+        validate_image_bytes(&tall_jpeg)?;
+        let tall_decoded = decode_bgra8(&tall_jpeg)?;
+        assert_eq!((tall_decoded.width, tall_decoded.height), (8, 17_000));
+
+        // Recoverable extra padding bytes between APP0 and next marker should still validate and decode.
+        if rgb_jpeg.len() > 20 && rgb_jpeg[2..4] == [0xFF, 0xE0] {
+            let app0_len = u16::from_be_bytes([rgb_jpeg[4], rgb_jpeg[5]]) as usize;
+            let split = 4 + app0_len;
+            let mut padded = Vec::with_capacity(rgb_jpeg.len() + 2);
+            padded.extend_from_slice(&rgb_jpeg[..split]);
+            padded.extend_from_slice(&[0x00, 0x00]);
+            padded.extend_from_slice(&rgb_jpeg[split..]);
+            validate_image_bytes(&padded)?;
+            assert_eq!(decode_bgra8(&padded)?.width, 16);
         }
         Ok(())
     }

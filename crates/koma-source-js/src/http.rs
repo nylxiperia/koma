@@ -129,9 +129,11 @@ impl HttpClient {
             .tls_backend_native()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(15))
-            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_idle_timeout(Duration::from_secs(20))
             .pool_max_idle_per_host(6)
             .tcp_keepalive(Duration::from_secs(30))
+            .http2_keep_alive_interval(Duration::from_secs(15))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
             .cookie_provider(active.cookies.clone())
             .gzip(true)
             .brotli(true)
@@ -177,28 +179,52 @@ impl HttpClient {
             .host_str()
             .ok_or_else(|| SourceJsError::Invalid("缺少 HTTP 主机名。".into()))?
             .to_ascii_lowercase();
-        let mut request = self.client()?.request(method, self.target(origin)?);
-        let mut user_agent = DEFAULT_AGENT;
-        for (name, value) in headers {
-            if name.eq_ignore_ascii_case(USER_AGENT.as_str()) {
-                user_agent = value;
-            } else {
-                request = request.header(name, value);
+        let target = self.target(origin)?;
+        let can_retry = matches!(method, Method::GET | Method::HEAD) && body.is_none();
+        let max_attempts = if can_retry { 3 } else { 1 };
+        let mut body = body;
+        let client = self.client()?;
+        let mut succeeded = None;
+        for attempt in 0..max_attempts {
+            // Re-acquire per attempt so newly triggered host cooldowns are respected
+            // and the lane slot is released during retry backoff.
+            let mut flight = self.controls.acquire(host.clone(), lane).await?;
+            let mut request = client.request(method.clone(), target.clone());
+            let mut user_agent = DEFAULT_AGENT;
+            for (name, value) in headers {
+                if name.eq_ignore_ascii_case(USER_AGENT.as_str()) {
+                    user_agent = value;
+                } else {
+                    request = request.header(name, value);
+                }
+            }
+            request = request.header(USER_AGENT, user_agent);
+            if let Some(bytes) = body.take() {
+                request = request.body(bytes);
+            }
+            match request.send().await {
+                Ok(resp) => {
+                    let effective_host = if self.loopback.is_none() {
+                        resp.url().host_str()
+                    } else {
+                        None
+                    };
+                    flight.response(&resp, effective_host);
+                    succeeded = Some((resp, flight));
+                    break;
+                }
+                Err(err) if attempt + 1 < max_attempts && is_retryable_send_error(&err) => {
+                    drop(flight);
+                    // Pooled keep-alive / HTTP2 sockets closed by proxies or CDNs fail
+                    // before headers arrive and are evicted from the pool; retry cleanly.
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+                Err(err) => return Err(err.into()),
             }
         }
-        request = request.header(USER_AGENT, user_agent);
-        if let Some(body) = body {
-            request = request.body(body);
-        }
-        let mut flight = self.controls.acquire(host, lane).await?;
-        let response = request.send().await?;
-        let effective_host = if self.loopback.is_none() {
-            response.url().host_str()
-        } else {
-            None
-        };
-        flight.response(&response, effective_host);
-        Ok((response, flight))
+        succeeded.ok_or_else(|| SourceJsError::Invalid("unexpected empty send retry loop".into()))
     }
 
     pub async fn send_request(
@@ -271,6 +297,14 @@ impl HttpClient {
         }
         Err(SourceJsError::Invalid("unexpected empty retry loop".into()))
     }
+}
+
+fn is_retryable_send_error(err: &reqwest::Error) -> bool {
+    !err.is_timeout()
+        && !err.is_builder()
+        && !err.is_redirect()
+        && !err.is_status()
+        && (err.is_request() || err.is_connect())
 }
 
 #[cfg(test)]
@@ -450,6 +484,79 @@ mod tests {
         )?;
         assert_eq!(body, "ok");
         assert_eq!(client.diagnostics_snapshot().total_requests, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn get_retries_dropped_connection_and_post_does_not() -> SourceJsResult<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let client = HttpClient::for_loopback(listener.local_addr()?)?;
+        let get_attempts = Arc::new(AtomicUsize::new(0));
+        let post_attempts = Arc::new(AtomicUsize::new(0));
+        let get_counter = get_attempts.clone();
+        let post_counter = post_attempts.clone();
+        let server = async move {
+            // 1. First attempt of GET: read headers then drop socket without replying.
+            let (socket, _) = listener.accept().await?;
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await? != 0 && line != "\r\n" {
+                line.clear();
+            }
+            get_counter.fetch_add(1, Ordering::SeqCst);
+            drop(reader);
+
+            // 2. Retry of GET must arrive on a fresh connection and succeed.
+            let (socket, _) = listener.accept().await?;
+            let mut reader = BufReader::new(socket);
+            line.clear();
+            while reader.read_line(&mut line).await? != 0 && line != "\r\n" {
+                line.clear();
+            }
+            get_counter.fetch_add(1, Ordering::SeqCst);
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 7\r\n\r\nretried")
+                .await?;
+            drop(reader);
+
+            // 3. POST hits an abruptly closed connection and must NOT trigger a second accept.
+            let (socket, _) = listener.accept().await?;
+            post_counter.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+            SourceJsResult::Ok(())
+        };
+        let requests = async {
+            let headers = HashMap::new();
+            let res = client
+                .send_request("GET", "https://api.example/retry", &headers, None, false)
+                .await?;
+            assert_eq!(res.status, 200);
+            assert!(matches!(res.body, HttpBody::Text(ref t) if t == "retried"));
+            let post = client
+                .send_request(
+                    "POST",
+                    "https://api.example/mutate",
+                    &headers,
+                    Some(b"payload".to_vec()),
+                    false,
+                )
+                .await;
+            assert!(post.is_err());
+            SourceJsResult::Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(server, requests)
+        })
+        .await
+        .map_err(|_| SourceJsError::Timeout("retry test"))??;
+        assert_eq!(get_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(post_attempts.load(Ordering::SeqCst), 1);
         Ok(())
     }
 }

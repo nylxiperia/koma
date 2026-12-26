@@ -32,7 +32,9 @@ impl From<reqwest::Error> for SourceJsError {
 
 impl From<rquickjs::Error> for SourceJsError {
     fn from(value: rquickjs::Error) -> Self {
-        Self::Script(value.to_string())
+        let message = crate::bridge::unwrap_host_error(&value)
+            .map_or_else(|| value.to_string(), str::to_owned);
+        Self::Script(message)
     }
 }
 
@@ -43,11 +45,19 @@ impl From<rquickjs::CaughtError<'_>> for SourceJsError {
 }
 
 pub(crate) fn script_message(err: &rquickjs::CaughtError<'_>) -> String {
-    if let rquickjs::CaughtError::Value(value) = err
-        && let Some(text) = value.as_string()
-        && let Ok(message) = text.to_string()
-    {
-        return message;
+    match err {
+        rquickjs::CaughtError::Value(value)
+            if let Some(text) = value.as_string()
+                && let Ok(message) = text.to_string() =>
+        {
+            return message;
+        }
+        rquickjs::CaughtError::Error(inner)
+            if let Some(message) = crate::bridge::unwrap_host_error(inner) =>
+        {
+            return message.to_owned();
+        }
+        _ => {}
     }
     err.to_string()
 }

@@ -60,9 +60,17 @@ fn error(path: &Path, err: impl std::fmt::Display) -> StorageError {
     }
 }
 
-fn open_zip(path: &Path) -> StorageResult<ZipArchive<BufReader<File>>> {
+fn open_zip_checked(path: &Path) -> StorageResult<(Zip, ArchiveKey)> {
     let file = File::open(path).map_err(|err| StorageError::io(path, err))?;
-    ZipArchive::new(BufReader::with_capacity(64 * 1024, file)).map_err(|err| error(path, err))
+    let meta = file.metadata().map_err(|err| StorageError::io(path, err))?;
+    let key = ArchiveKey::new(path, &meta)?;
+    let zip = ZipArchive::new(BufReader::with_capacity(64 * 1024, file))
+        .map_err(|err| error(path, err))?;
+    Ok((zip, key))
+}
+
+fn open_zip(path: &Path) -> StorageResult<Zip> {
+    open_zip_checked(path).map(|(zip, _)| zip)
 }
 
 pub(crate) fn image_names(path: &Path) -> StorageResult<Vec<String>> {
@@ -240,17 +248,22 @@ impl LocalPageReader {
 
     fn read_zip(&self, path: &Path, name: &str) -> StorageResult<Vec<u8>> {
         let meta = fs::metadata(path).map_err(|e| StorageError::io(path, e))?;
-        let pool = self.zips.get(ArchiveKey::new(path, &meta)?)?;
+        let key = ArchiveKey::new(path, &meta)?;
+        let pool = self.zips.get(key)?;
         let idle = pool
             .lock()
             .map_err(|_| error(path, "zip pool lock poisoned"))?
             .pop();
-        let archive = match idle {
-            Some(zip) => zip,
-            None => open_zip(path)?,
+        let (archive, return_pool) = if let Some(zip) = idle {
+            (zip, pool)
+        } else {
+            // Derive the pool revision from the opened file handle itself so a
+            // concurrent replacement between stat and open cannot poison an old pool.
+            let (zip, opened_key) = open_zip_checked(path)?;
+            (zip, self.zips.get(opened_key)?)
         };
         let mut checkout = ZipCheckout {
-            pool,
+            pool: return_pool,
             archive: Some(archive),
         };
         let zip = checkout
@@ -304,7 +317,6 @@ impl LocalPageReader {
         let mut file = File::open(path).map_err(|err| StorageError::io(path, err))?;
         let metadata = file.metadata().map_err(|e| StorageError::io(path, e))?;
         let key = ArchiveKey::new(path, &metadata)?;
-        let modified = key.modified;
         let slot = self.headers.get(key)?;
         let archive = {
             // Serialize only initial header parsing for this archive.
@@ -327,9 +339,7 @@ impl LocalPageReader {
             .lock()
             .map_err(|_| error(path, "reader lock poisoned"))?;
         if let Some(solid) = active.as_mut()
-            && solid.path == path
-            && solid.modified == modified
-            && solid.len == metadata.len()
+            && Arc::ptr_eq(&solid.archive, &archive)
         {
             return solid.read(name, self.budget);
         }
@@ -341,8 +351,6 @@ impl LocalPageReader {
         active
             .insert(SolidArchive {
                 path: path.to_owned(),
-                modified,
-                len: metadata.len(),
                 archive,
                 indices,
                 stream: None,
@@ -355,8 +363,6 @@ impl LocalPageReader {
 
 struct SolidArchive {
     path: PathBuf,
-    modified: SystemTime,
-    len: u64,
     archive: Arc<Archive>,
     indices: HashMap<String, usize>,
     stream: Option<BlockStream>,

@@ -238,6 +238,8 @@ impl AppShell {
                 .clone();
             Some((manager.reader(), task))
         });
+        let comic_id = comic.clone();
+        let chapter_id = chapter.clone();
         let generation = self.begin_open(&comic);
         self.opening = Some(cx.spawn(async move |shell, cx| {
             let result = cx
@@ -295,7 +297,26 @@ impl AppShell {
                         shell.begin_progress(cx);
                     }
                     Ok(_) => shell.toast.show("本话没有可阅读的页面。".into(), cx),
-                    Err(error) => shell.toast.show(format!("无法打开章节。{error}"), cx),
+                    Err(error) => {
+                        if comic_id.source_id.0 != SourceId::LOCAL
+                            && (shell.sources.is_none()
+                                || shell.explore.restoring.contains(&comic_id.source_id))
+                        {
+                            let target = OpenTarget::Page(
+                                chapter_id.clone(),
+                                start.unwrap_or_else(|| {
+                                    shell
+                                        .reading_progress
+                                        .get(&comic_id)
+                                        .filter(|p| p.chapter_id == chapter_id)
+                                        .map_or(0, |p| p.page_index)
+                                }),
+                            );
+                            shell.waiting_for_source = Some((comic_id.clone(), target));
+                        } else {
+                            shell.toast.show(format!("无法打开章节。{error}"), cx);
+                        }
+                    }
                 }
                 cx.notify();
             }) {
