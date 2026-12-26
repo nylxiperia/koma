@@ -132,14 +132,14 @@ pub fn divider(
 }
 
 pub fn sidebar(
-    current: &Route,
+    active: &Route,
     collapsed: bool,
     width: f32,
     palette: ThemePalette,
     cx: &Context<AppShell>,
 ) -> impl IntoElement {
     let item = |route: Route| {
-        let selected = &route == current.active_sidebar_route();
+        let selected = &route == active;
         let color = if selected { palette.ink } else { palette.muted };
         let target = route.clone();
         button(

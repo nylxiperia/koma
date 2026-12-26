@@ -2,7 +2,7 @@ use super::{AppShell, dialogs::Dialog, pages};
 use crate::{
     sources::SourceInfo,
     theme::{TEXT_CONTROL, ThemePalette},
-    ui::{CONTROL_HEIGHT, button, icon, popover, scrollbar},
+    ui::{CONTROL_HEIGHT, ContextMenu, button, icon, popover, scrollbar},
 };
 use gpui::{
     Anchor, AnchoredPositionMode, Bounds, Div, MouseButton, Pixels, ScrollHandle, anchored,
@@ -41,12 +41,31 @@ enum Choice {
 }
 
 impl Choice {
-    fn delete_dialog(&self, name: &str, can_delete_folder: bool) -> Option<Dialog> {
-        match self {
-            Self::Catalog(Some(id)) if id != "local" => Some(Dialog::DeleteCatalog {
-                id: id.clone(),
-                name: name.to_owned(),
+    fn catalog_menu(&self, name: &str, position: gpui::Point<Pixels>) -> Option<ContextMenu> {
+        let Self::Catalog(Some(id)) = self else {
+            return None;
+        };
+        if id == "local" {
+            return None;
+        }
+        let id = id.clone();
+        let name = name.to_owned();
+        Some(
+            ContextMenu::new(position).item("卸载", move |shell, _, cx| {
+                // open_dialog dismisses both the dropdown and the context menu.
+                shell.open_dialog(
+                    Dialog::DeleteCatalog {
+                        id: id.clone(),
+                        name: name.clone(),
+                    },
+                    cx,
+                );
             }),
+        )
+    }
+
+    fn folder_dialog(&self, can_delete_folder: bool) -> Option<Dialog> {
+        match self {
             Self::Folder(source, folder) if can_delete_folder => Some(Dialog::DeleteFolder {
                 source: source.clone(),
                 folder: folder.clone(),
@@ -117,9 +136,7 @@ impl AppShell {
     }
 
     pub(super) fn catalog_picker(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
-        let active = self
-            .active_remote_catalog()
-            .map(|c| c.id.clone());
+        let active = self.active_remote_catalog().map(|c| c.id.clone());
         let label = self
             .active_remote_catalog()
             .map_or("本地导入", |c| c.name.as_str());
@@ -269,10 +286,14 @@ impl AppShell {
                             )
                             .on_mouse_down(
                                 MouseButton::Right,
-                                cx.listener(move |shell, _, _, cx| {
-                                    if let Some(dialog) =
-                                        target.delete_dialog(&remove_name, can_delete)
+                                cx.listener(move |shell, event: &gpui::MouseDownEvent, _, cx| {
+                                    if let Some(menu) =
+                                        target.catalog_menu(&remove_name, event.position)
                                     {
+                                        cx.stop_propagation();
+                                        shell.context_menu = menu;
+                                        cx.notify();
+                                    } else if let Some(dialog) = target.folder_dialog(can_delete) {
                                         cx.stop_propagation();
                                         shell.open_dialog(dialog, cx);
                                     }
@@ -293,7 +314,9 @@ impl AppShell {
                     }))
                     .on_mouse_down_out(cx.listener(
                         move |shell, event: &gpui::MouseDownEvent, _, cx| {
-                            if !bounds.get().contains(&event.position) {
+                            let inside_menu = shell.context_menu.is_open()
+                                && shell.context_menu.contains(event.position);
+                            if !inside_menu && !bounds.get().contains(&event.position) {
                                 shell.dropdown.open = None;
                                 cx.notify();
                             }
@@ -358,14 +381,26 @@ mod tests {
         };
         let source = SourceId("example".into());
         let choice = Choice::Folder(source.clone(), folder.clone());
-        assert!(choice.delete_dialog("Books", false).is_none());
-        assert!(matches!(choice.delete_dialog("Books", true),
+        assert!(choice.folder_dialog(false).is_none());
+        assert!(matches!(choice.folder_dialog(true),
             Some(Dialog::DeleteFolder { source: src, folder: target }) if src == source && target == folder));
-        assert!(
-            Choice::Catalog(Some("local".into()))
-                .delete_dialog("local", true)
-                .is_none()
-        );
+    }
+
+    #[test]
+    fn only_removable_catalogs_offer_uninstall() -> anyhow::Result<()> {
+        let position = point(px(120.), px(35.));
+        for id in [None, Some("local".into())] {
+            assert!(
+                Choice::Catalog(id)
+                    .catalog_menu("本地导入", position)
+                    .is_none()
+            );
+        }
+        let menu = Choice::Catalog(Some("custom".into()))
+            .catalog_menu("示例", position)
+            .ok_or_else(|| anyhow::anyhow!("missing catalog menu"))?;
+        assert_eq!(menu.labels(), ["卸载"]);
+        Ok(())
     }
 
     #[test]

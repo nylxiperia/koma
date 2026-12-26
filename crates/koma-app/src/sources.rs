@@ -1,6 +1,7 @@
 //! Synchronous entry points for background jobs. No registry lock spans a JS call.
 #[cfg(windows)]
 mod cred;
+mod metadata;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -16,11 +17,11 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use koma_core::{
     ChapterId, ComicDetail, ComicId, ComicSummary, CoreResult, ExplorePageSpec,
-    FavoriteFoldersResult, InstalledSourceRecord, PageRef, SearchOptionGroup, SourceAccountSpec,
-    SourceCatalogEntry, SourceDescriptor, SourceId, SourcePageResult, SourceSettingSpec,
-    SourceStateStore,
+    FavoriteFoldersResult, InstalledSourceRecord, PageLocation, PageRef, SearchOptionGroup,
+    SourceAccountSpec, SourceCatalogEntry, SourceDescriptor, SourceId, SourcePageResult,
+    SourceSettingSpec, SourceStateStore,
 };
-use koma_source_js::{HttpClient, VeneraSource, fetch_source_script};
+use koma_source_js::{HttpClient, VeneraSource, fetch_source_script, http::COOKIE_STORE_KEY};
 use koma_storage::LibraryDb;
 use serde_json::Value;
 use tokio::runtime::Runtime;
@@ -32,6 +33,7 @@ pub struct SourceManager {
     db: Arc<LibraryDb>,
     sources_dir: PathBuf,
     source_epochs: Arc<papaya::HashMap<SourceId, i64>>,
+    metadata: Arc<metadata::MetadataCache>,
     registry: Arc<Mutex<HashMap<SourceId, LoadedSource>>>,
 }
 
@@ -178,7 +180,7 @@ impl SwitchableSourceStore {
         store: SourceStore,
         record: &InstalledSourceRecord,
         catalog: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut phase = self
             .phase
             .write()
@@ -199,8 +201,9 @@ impl SwitchableSourceStore {
         store
             .0
             .commit_source_install(record, catalog, data, &staged.settings)?;
+        let inherit_cookies = !staged.data.contains_key(COOKIE_STORE_KEY);
         *phase = StorePhase::Live(store);
-        Ok(())
+        Ok(inherit_cookies)
     }
 
     fn write_data(&self, source: &str, key: &str, value: Option<&Value>) -> CoreResult<()> {
@@ -371,6 +374,7 @@ impl SourceManager {
             db: Arc::new(db),
             sources_dir: sources_dir.canonicalize()?,
             registry: Arc::default(),
+            metadata: Arc::default(),
         })
     }
 
@@ -442,6 +446,10 @@ impl SourceManager {
         }
     }
 
+    pub fn is_source_rate_limited(&self, id: &SourceId) -> bool {
+        self.source(id).is_ok_and(|source| source.is_rate_limited())
+    }
+
     pub fn source(&self, id: &SourceId) -> Result<VeneraSource> {
         Ok(self.source_and_epoch(id)?.source)
     }
@@ -474,7 +482,9 @@ impl SourceManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(info.descriptor.id.clone(), LoadedSource { source, epoch });
-        drop(previous);
+        if let Some(previous) = previous {
+            previous.source.detach_cookies();
+        }
         info
     }
 
@@ -515,7 +525,26 @@ impl SourceManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
-        drop(previous);
+        if let Some(previous) = previous {
+            previous.source.detach_cookies();
+        }
+    }
+
+    fn retire_on_commit(&self, id: &SourceId, commit: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(loaded) = registry.get(id) {
+            loaded.source.retire_on_commit(commit)?;
+            let retired = registry.remove(id);
+            drop(registry);
+            drop(retired);
+            Ok(())
+        } else {
+            drop(registry);
+            commit()
+        }
     }
 
     fn start(&self, id: &SourceId, script: String) -> Result<VeneraSource> {
@@ -608,13 +637,15 @@ impl SourceManager {
                 if old.is_some() {
                     fs::remove_file(&path)?;
                 }
-                if let Err(e) = self.db.remove_installed_source(&record.id.0) {
+                if let Err(e) = self.retire_on_commit(&record.id, || {
+                    self.db.remove_installed_source(&record.id.0)?;
+                    Ok(())
+                }) {
                     if let Some(bytes) = old {
                         atomic_write(&path, &bytes)?;
                     }
-                    return Err(e.into());
+                    return Err(e);
                 }
-                self.unload(&record.id);
                 Ok(ImportOutcome::Removed(record.id))
             }
         }
@@ -713,11 +744,16 @@ impl SourceManager {
         );
 
         let path = self.write_candidate(&mut record, &records, script.as_bytes())?;
-        if let Err(error) = store.commit_to_live(
-            self.store(),
-            &record,
-            catalog.map(|entry| entry.catalog_url.as_str()),
-        ) {
+        let commit = || {
+            let untouched = store.commit_to_live(
+                self.store(),
+                &record,
+                catalog.map(|entry| entry.catalog_url.as_str()),
+            )?;
+            Ok(overwrite && untouched)
+        };
+        if let Err(error) = self.retire_on_commit(&record.id, || candidate.commit_candidate(commit))
+        {
             remove_script(&path);
             return Err(error);
         }
@@ -730,7 +766,7 @@ impl SourceManager {
                 Box::new(self.publish(candidate)),
             ))
         } else {
-            self.unload(&record.id);
+            candidate.detach_cookies();
             Ok(ImportOutcome::Disabled(record))
         }
     }
@@ -777,15 +813,20 @@ impl SourceManager {
 
     pub fn set(&self, id: &SourceId, key: &str, value: Option<&Value>) -> Result<()> {
         let loaded = self.source_and_epoch(id)?;
-        if let Some(value) = value {
-            self.store().save_setting(&id.0, key, value)?;
-        } else {
-            self.runtime
-                .block_on(loaded.source.run_setting_callback(key))?;
-            self.db.bump_cache_generation(&id.0)?;
-        }
+        let apply = || {
+            if let Some(value) = value {
+                self.store().save_setting(&id.0, key, value)?;
+            } else {
+                self.runtime
+                    .block_on(loaded.source.run_setting_callback(key))?;
+                self.db.bump_cache_generation(&id.0)?;
+            }
+            Ok(())
+        };
+        let result = apply();
+        // A callback may have saved settings before it threw.
         self.refresh_epoch(id, loaded.epoch);
-        Ok(())
+        result
     }
 
     pub fn login(&self, id: &SourceId, account: &str, password: &str) -> Result<AccountStatus> {
@@ -809,20 +850,31 @@ impl SourceManager {
     pub fn logout(&self, id: &SourceId) -> Result<(AccountStatus, Option<String>)> {
         let loaded = self.source_and_epoch(id);
         let epoch = loaded.as_ref().ok().map(|loaded| loaded.epoch);
-        let remote_err = match loaded {
+        let (remote_err, cookies) = match loaded {
             Ok(LoadedSource { source, .. }) => {
                 let result = self.runtime.block_on(source.logout());
-                source.clear_cookies();
-                result.err().map(|error| error.to_string())
+                (
+                    result.err().map(|error| error.to_string()),
+                    source.clear_cookies(),
+                )
             }
-            Err(error) => Some(error.to_string()),
+            Err(error) => (Some(error.to_string()), Ok(())),
         };
-        self.db
-            .clear_source_auth(&id.0)
-            .context("无法清除本地登录态。")?;
+        let auth = self.db.clear_source_auth(&id.0);
         if let Some(epoch) = epoch {
             self.refresh_epoch(id, epoch);
         }
+        if let Err(error) = cookies {
+            return match auth {
+                Ok(()) => Err(anyhow::anyhow!(
+                    "清除 Cookie 时出错，已清除本地登录态。{error}"
+                )),
+                Err(auth) => Err(anyhow::anyhow!(
+                    "无法清除 Cookie（{error}）和本地登录态（{auth}）。"
+                )),
+            };
+        }
+        auth.context("无法清除本地登录态。")?;
         Ok((AccountStatus::default(), remote_err))
     }
 
@@ -878,24 +930,42 @@ impl SourceManager {
             folder_id,
             is_adding,
         ))?;
+        self.metadata
+            .details
+            .invalidate(|(comic, _)| &comic.source_id == id && comic.raw_id == comic_raw_id);
         Ok(())
     }
 
     pub fn valid_summary(summary: &koma_core::ComicSummary, id: &SourceId) -> bool {
-        &summary.id.source_id==id && summary.cover.as_ref().is_none_or(|cover|{
-            matches!(cover, koma_core::PageLocation::RemoteUrl {source_id,..} if source_id==id)
+        &summary.id.source_id == id && summary.cover.as_ref().is_none_or(|cover| {
+            matches!(cover, PageLocation::RemoteUrl { source_id, .. } if source_id == id)
         })
     }
 
+    pub fn invalidate_comic_metadata(&self, id: &ComicId) {
+        self.metadata.details.invalidate(|(comic, _)| comic == id);
+        self.metadata.pages.invalidate(|(comic, _, _)| comic == id);
+    }
+
     pub fn detail(&self, id: &ComicId) -> Result<ComicDetail> {
-        let detail = self
-            .runtime
-            .block_on(self.source(&id.source_id)?.load_comic_detail(&id.raw_id))?;
-        ensure!(
-            &detail.summary.id == id && Self::valid_summary(&detail.summary, &id.source_id),
-            "漫画标识与请求不符。"
-        );
-        Ok(detail)
+        self.detail_with_refresh(id, false)
+    }
+
+    pub fn detail_with_refresh(&self, id: &ComicId, force_refresh: bool) -> Result<ComicDetail> {
+        let LoadedSource { source, epoch } = self.source_and_epoch(&id.source_id)?;
+        self.runtime.block_on(self.metadata.details.load(
+            (id.clone(), epoch),
+            force_refresh,
+            async {
+                let detail = source.load_comic_detail(&id.raw_id).await?;
+                ensure!(
+                    &detail.summary.id == id && Self::valid_summary(&detail.summary, &id.source_id),
+                    "漫画标识与请求不符。"
+                );
+                Ok(detail)
+            },
+            metadata::reusable_detail,
+        ))
     }
 
     pub async fn load_chapter_pages(
@@ -903,15 +973,36 @@ impl SourceManager {
         id: &ComicId,
         chapter: &ChapterId,
     ) -> Result<Vec<PageRef>> {
-        let pages = self
-            .source(&id.source_id)?
-            .load_chapter_pages(&id.raw_id, &chapter.0)
-            .await?;
-        let valid=pages.iter().all(|page|{
-            matches!(&page.location,koma_core::PageLocation::RemoteUrl {source_id,..} if source_id==&id.source_id)
-        });
-        ensure!(valid, "章节图片来源无效。");
-        Ok(pages)
+        self.load_chapter_pages_with_refresh(id, chapter, false)
+            .await
+    }
+
+    pub async fn load_chapter_pages_with_refresh(
+        &self,
+        id: &ComicId,
+        chapter: &ChapterId,
+        force_refresh: bool,
+    ) -> Result<Vec<PageRef>> {
+        let LoadedSource { source, epoch } = self.source_and_epoch(&id.source_id)?;
+        self.metadata
+            .pages
+            .load(
+                (id.clone(), chapter.clone(), epoch),
+                force_refresh,
+                async {
+                    let pages = source.load_chapter_pages(&id.raw_id, &chapter.0).await?;
+                    let valid = pages.iter().all(|page| {
+                        matches!(
+                            &page.location,
+                            PageLocation::RemoteUrl { source_id, .. } if source_id == &id.source_id
+                        )
+                    });
+                    ensure!(valid, "章节图片来源无效。");
+                    Ok(pages)
+                },
+                |pages| metadata::reusable(pages),
+            )
+            .await
     }
 
     pub async fn fetch_image(
@@ -1096,6 +1187,287 @@ mod tests {
         drop(manager);
         fs::remove_dir_all(root)?;
         result
+    }
+
+    #[test]
+    fn failed_callback_still_publishes_the_saved_setting_epoch() -> Result<()> {
+        with_installed(|manager, record, _| {
+            let id = &record.id;
+            let script = SCRIPT.replace(
+                r#"()=>this.saveSetting("base","reset")"#,
+                r#"()=>{this.saveSetting("base","changed");throw "after save"}"#,
+            );
+            manager.change(
+                Change::Replace {
+                    source_id: id.clone(),
+                    script,
+                    catalog: None,
+                },
+                2,
+                &HashSet::new(),
+            )?;
+            let before = manager.source_and_epoch(id)?.epoch;
+            let error = manager
+                .set(id, "reset", None)
+                .err()
+                .context("expected callback error")?;
+            assert!(error.to_string().contains("after save"));
+            assert_eq!(manager.settings(id)?["base"], "changed");
+            assert!(manager.cache_generation(id) > before);
+            assert_eq!(
+                manager.source_and_epoch(id)?.epoch,
+                manager.cache_generation(id)
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn replacement_inherits_only_untouched_cookies_and_retires_old_writers() -> Result<()> {
+        with_installed(|manager, record, _| {
+            let id = &record.id;
+            let replace = |version, init: &str| -> Result<()> {
+                let script = r#"class Session extends ComicSource {
+                    key="demo"
+                    name="Session"
+                    version="VERSION"
+                    url="https://example.org/"
+                    set(value) { Network.setCookies(this.url, [{name:"session",value}]); }
+                    async read() { return (await Network.getCookies(this.url))[0]?.value ?? "empty"; }
+                    async init(){ this.saveData("at_init", await this.read()); INIT }
+                    account={login:()=>this.set("authenticated")}
+                    settings={
+                        stale:{callback:()=>this.set("stale")},
+                        check:{callback:async()=>this.saveData("live", await this.read())}
+                    }
+                }"#.replace("VERSION", version).replace("INIT", init);
+                manager.change(
+                    Change::Replace {
+                        source_id: id.clone(),
+                        script,
+                        catalog: None,
+                    },
+                    2,
+                    &HashSet::new(),
+                )?;
+                Ok(())
+            };
+            let check = |expected: &str| -> Result<()> {
+                manager
+                    .runtime
+                    .block_on(manager.source(id)?.run_setting_callback("check"))?;
+                assert_eq!(
+                    manager.store().load_data("demo", "live")?,
+                    Some(expected.into())
+                );
+                Ok(())
+            };
+            replace("3", "")?;
+            let original = manager.source(id)?;
+            assert!(
+                manager
+                    .retire_on_commit(id, || anyhow::bail!("rollback"))
+                    .is_err()
+            );
+            manager.login(id, "alice", "secret")?;
+            assert!(manager.db.load_data("demo", COOKIE_STORE_KEY)?.is_some());
+            replace("4", "")?;
+            assert_eq!(
+                manager.store().load_data("demo", "at_init")?,
+                Some("empty".into())
+            );
+            check("authenticated")?;
+            manager
+                .runtime
+                .block_on(original.run_setting_callback("stale"))?;
+            manager.unload(id);
+            manager.restore(&manager.installed()?.pop().context("replacement")?)?;
+            check("authenticated")?;
+            let old = manager.source(id)?;
+            replace("5", r#"this.set("replacement");"#)?;
+            manager
+                .runtime
+                .block_on(old.run_setting_callback("stale"))?;
+            check("replacement")?;
+            let saved = manager
+                .store()
+                .load_data("demo", COOKIE_STORE_KEY)?
+                .context("snapshot")?;
+            assert_eq!(saved[0]["value"], "replacement");
+            replace("6", "Network.deleteCookies(this.url);")?;
+            check("empty")?;
+            assert_eq!(manager.db.load_data("demo", COOKIE_STORE_KEY)?, None);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn cookie_credentials_survive_restart_and_are_removed_on_logout_and_uninstall() -> Result<()> {
+        with_installed(|manager, record, _| {
+            let script = r#"class Session extends ComicSource {
+                key="demo"
+                name="Session"
+                version="3"
+                url="https://a.example.org/"
+                async init() {
+                    this.saveData("restored", (await Network.getCookies("https://b.example.org/")).length);
+                }
+                settings={late:{callback:()=>Network.setCookies(this.url,[{name:"late",value:"1"}])}}
+                account={login:()=>Network.setCookies(this.url,[
+                    new Cookie({name:"TSID",value:"private-session",domain:".example.org"})
+                ])}
+            }"#;
+            let id = &record.id;
+            manager.change(
+                Change::Replace {
+                    source_id: id.clone(),
+                    script: script.into(),
+                    catalog: None,
+                },
+                2,
+                &HashSet::new(),
+            )?;
+            let updated = manager.installed()?.pop().context("session source")?;
+            manager.login(id, "alice", "password")?;
+            let key = "__koma_cookies";
+            let raw = manager
+                .db
+                .load_data("demo", key)?
+                .context("cookie snapshot")?;
+            #[cfg(windows)]
+            assert!(cred::wrapped(&raw) && !raw.to_string().contains("private-session"));
+            assert!(raw.is_object() || raw.is_array());
+            manager.unload(id);
+            manager.restore(&updated)?;
+            assert_eq!(
+                manager.store().load_data("demo", "restored")?,
+                Some(1.into())
+            );
+            manager.logout(id)?;
+            assert_eq!(manager.db.load_data("demo", key)?, None);
+            manager.login(id, "alice", "password")?;
+            let retired = manager.source(id)?;
+            manager.change(Change::Remove(updated), 3, &HashSet::new())?;
+            manager
+                .runtime
+                .block_on(retired.run_setting_callback("late"))?;
+            assert_eq!(manager.db.load_data("demo", key)?, None);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn signed_covers_and_empty_chapter_results_are_refetched() -> Result<()> {
+        with_installed(|manager, record, _| {
+            let script = r#"class Transient extends ComicSource {
+                key="demo"
+                name="Transient"
+                version="3"
+                details=0
+                pages=0
+                comic={
+                    loadInfo:cover=>({title:String(++this.details),cover}),
+                    loadEp:()=>({images:++this.pages===1 ? [] : ["https://example.org/page"]})
+                }
+            }"#;
+            manager.change(
+                Change::Replace {
+                    source_id: record.id.clone(),
+                    script: script.into(),
+                    catalog: None,
+                },
+                2,
+                &HashSet::new(),
+            )?;
+            let comic = |cover: &str| ComicId {
+                source_id: record.id.clone(),
+                raw_id: cover.into(),
+            };
+            for url in [
+                "komiic-ticket:abc",
+                "https://example.org/cover?expiresAt=1700000000",
+                "https://example.org/cover?sig=a&exp=1700000000",
+                "https://example.org/cover?Expires=1700000000",
+                "https://example.org/cover?arg=expires%3D1700000000",
+            ] {
+                let id = comic(url);
+                assert_ne!(
+                    manager.detail(&id)?.summary.title,
+                    manager.detail(&id)?.summary.title
+                );
+            }
+            let id = comic("https://example.org/cover");
+            assert_eq!(manager.detail(&id)?, manager.detail(&id)?);
+            let pages = || {
+                manager
+                    .runtime
+                    .block_on(manager.load_chapter_pages(&id, &ChapterId("ep".into())))
+            };
+            assert_eq!(pages()?.len(), 0);
+            assert_eq!(pages()?.len(), 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn metadata_refresh_epochs_tickets_and_favorites() -> Result<()> {
+        with_installed(|manager, record, _| {
+            let script = r#"class Cache extends ComicSource {
+                key="demo"
+                name="Cache"
+                version="3"
+                details=0
+                pages=0
+                favorites={addOrDelFavorite:()=>{}}
+                comic={
+                    loadInfo:()=>({title:String(++this.details)}),
+                    loadEp:(_,ep)=>({images:[ep+String(++this.pages)]})
+                }
+            }"#;
+            let id = ComicId {
+                source_id: record.id.clone(),
+                raw_id: "book".into(),
+            };
+            manager.change(
+                Change::Replace {
+                    source_id: record.id.clone(),
+                    script: script.into(),
+                    catalog: None,
+                },
+                2,
+                &HashSet::new(),
+            )?;
+            let pages = |prefix: &str, force| {
+                manager
+                    .runtime
+                    .block_on(manager.load_chapter_pages_with_refresh(
+                        &id,
+                        &ChapterId(prefix.into()),
+                        force,
+                    ))
+            };
+            let prefix = "https://demo/";
+            assert_eq!(manager.detail(&id)?.summary.title, "1");
+            assert_eq!(manager.clone().detail(&id)?.summary.title, "1");
+            let original = pages(prefix, false)?;
+            assert_eq!(original, pages(prefix, false)?);
+            let forced = pages(prefix, true)?;
+            assert_ne!(original, forced);
+            manager.invalidate_comic_metadata(&id);
+            assert_eq!(manager.detail_with_refresh(&id, true)?.summary.title, "2");
+            let refreshed = pages(prefix, false)?;
+            assert_ne!(refreshed, forced);
+            for ticket in ["komiic-ticket:abc", "https://demo/?expiresAt="] {
+                assert_ne!(pages(ticket, false)?, pages(ticket, false)?);
+            }
+            manager.add_or_del_favorite(&record.id, "book", None, true)?;
+            assert_eq!(manager.detail(&id)?.summary.title, "3");
+            assert_eq!(pages(prefix, false)?, refreshed);
+            manager.set(&record.id, "mode", Some(&true.into()))?;
+            assert_eq!(manager.detail(&id)?.summary.title, "4");
+            assert_ne!(pages(prefix, false)?, refreshed);
+            Ok(())
+        })
     }
 
     #[test]

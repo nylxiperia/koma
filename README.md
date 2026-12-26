@@ -28,8 +28,9 @@ Koma focuses on quiet editorial typography, GPU-accelerated rendering, and respo
   - Multi-repository catalog browser (user-added remote catalogs and local `.js` imports) with drag-and-drop source ordering and provenance verification.
   - Account login/logout with **Windows DPAPI** credential encryption at rest, cloud favorites synchronization (including multi-folder creation, selection, and deletion), and offline chapter downloads.
   - Standalone favorite-page gallery saved directly as readable local image files.
-- **Fast Two-Layer Caching & Priority Scheduling**
-  - L1 `moka` decoded RAM cache + L2 lock-free `papaya`-indexed SQLite/BLAKE3 disk cache (default 1 GiB LRU, batched write-behind actor).
+- **Fast Two-Layer Caching, Resilient Networking & Priority Scheduling**
+  - L1 `moka` decoded RAM cache + L2 lock-free `papaya`-indexed SQLite/BLAKE3 disk cache (default 1 GiB LRU, batched write-behind actor), plus TTL metadata caching with single-flight coalescing.
+  - Polite per-host HTTP connection pooling, API/media lane concurrency limits, `429`/`Retry-After` cooldown backoff with automatic prefetch suppression, and DPAPI-encrypted persistent cookies.
   - Three-tier priority media scheduler (`Active Page` > `Visible Thumbnails/Covers` > `Prefetch`) with `CancellationToken` instant cancellation and decoupled I/O vs CPU concurrency permits.
 
 ---

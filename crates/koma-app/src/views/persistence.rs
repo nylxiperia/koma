@@ -478,16 +478,16 @@ mod tests {
         DiskCache::open(&paths.cache_dir, 4096)?.put("sample", b"abc")?;
         gpui_platform::headless().run(move |cx| {
             let store = ConfigStore::new(paths.config_file());
-            let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
+            let config = AppConfig {
+                last_tab: koma_core::SidebarTab::Settings,
+                ..AppConfig::default()
+            };
+            let shell = cx.new(|cx| AppShell::new(config, store, &paths, cx));
             cx.spawn(async move |cx| {
                 if let Some(startup) = shell.update(cx, |s, _| s.persistence.pending.take()) {
                     startup.await;
                 }
-                let stats = shell.update(cx, |s, cx| {
-                    s.history.navigate(crate::router::Route::Settings);
-                    s.load_route(cx);
-                    s.persistence.cache_job.take()
-                });
+                let stats = shell.update(cx, |s, _| s.persistence.cache_job.take());
                 if let Some(stats) = stats {
                     stats.await;
                 }

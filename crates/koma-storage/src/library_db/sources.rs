@@ -253,7 +253,7 @@ impl LibraryDb {
     pub fn clear_source_auth(&self, source: &str) -> StorageResult<()> {
         // Keep non-authentication state, including offline favorites and preferences.
         const AUTH: &str = "source_key=? AND lower(replace(data_key, '_', '')) IN
-            ('account','token','refreshtoken','accesstoken','session','sessionid','cookies','cookie')";
+            ('account','token','refreshtoken','accesstoken','session','sessionid','cookies','cookie','komacookies')";
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         tx.execute(&format!("DELETE FROM source_kv WHERE {AUTH}"), [source])?;
@@ -493,7 +493,9 @@ mod tests {
         assert_eq!(epochs.pin().get(&id).copied(), Some(1));
         db.bump_cache_generation("demo")?;
         assert_eq!(epochs.pin().get(&id).copied(), Some(2));
+        db.save_data("demo", "__koma_cookies", &true.into())?;
         db.clear_source_auth("demo")?;
+        assert_eq!(db.load_data("demo", "__koma_cookies")?, None);
         assert_eq!(epochs.pin().get(&id).copied(), Some(3));
         db.remove_installed_source("demo")?;
         assert_eq!(epochs.pin().get(&id).copied(), Some(4));

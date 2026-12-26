@@ -23,6 +23,7 @@ pub(super) enum OpenTarget {
     FirstChapter,
     Page(ChapterId, usize),
     History,
+    Refresh,
 }
 
 fn chapter_route(comic: &ComicId, chapter: &ChapterId) -> Route {
@@ -65,7 +66,7 @@ fn destination(
                 return (chapter_route(id, &only.id), None);
             }
         }
-        OpenTarget::History | OpenTarget::Detail => {}
+        OpenTarget::History | OpenTarget::Refresh | OpenTarget::Detail => {}
     }
     (Route::ComicDetail(id.clone()), None)
 }
@@ -250,7 +251,7 @@ impl AppShell {
             if id.source_id.0 == SourceId::LOCAL {
                 self.media.reset(self.config.decode_cache_mib, cx);
             }
-            self.load_detail(id, OpenTarget::History, cx);
+            self.load_detail(id, OpenTarget::Refresh, cx);
         }
     }
 
@@ -277,6 +278,7 @@ impl AppShell {
         target: OpenTarget,
         cx: &mut Context<Self>,
     ) {
+        let force_refresh = target == OpenTarget::Refresh;
         let sources = self.sources.clone();
         let fallback = self.downloaded_detail(&comic);
         cx.notify();
@@ -308,9 +310,13 @@ impl AppShell {
                     if comic.source_id.0 == SourceId::LOCAL {
                         Ok(load_comic_detail(&comic)?)
                     } else {
-                        sources
-                            .ok_or_else(|| anyhow::anyhow!("漫画源尚未加载。"))?
-                            .detail(&comic)
+                        let manager = sources.ok_or_else(|| anyhow::anyhow!("漫画源尚未加载。"))?;
+                        if force_refresh {
+                            manager.invalidate_comic_metadata(&comic);
+                            manager.detail_with_refresh(&comic, true)
+                        } else {
+                            manager.detail(&comic)
+                        }
                     }
                 })
                 .await;
@@ -326,7 +332,7 @@ impl AppShell {
                 match result {
                     Ok(detail) => {
                         let mut start = None;
-                        if target != OpenTarget::History {
+                        if !matches!(target, OpenTarget::History | OpenTarget::Refresh) {
                             let progress = shell.reading_progress.get(&detail.summary.id);
                             let (route, page) = destination(&detail, &target, progress, partial);
                             start = page;

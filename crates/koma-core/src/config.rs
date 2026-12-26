@@ -181,6 +181,18 @@ pub struct CatalogSource {
     pub url: String,
 }
 
+/// Only top-level navigation is restored across application launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarTab {
+    #[default]
+    Library,
+    Favorites,
+    Explore,
+    Downloads,
+    Settings,
+}
+
 /// Persistent application settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -189,6 +201,7 @@ pub struct AppConfig {
     pub theme_style: ThemeStyle,
     pub font: FontConfig,
     pub default_reading_mode: ReadingMode,
+    pub last_tab: SidebarTab,
     pub sidebar_collapsed: bool,
     /// User-resizable expanded sidebar width in logical pixels (clamped to 136..=320).
     pub sidebar_width_px: f32,
@@ -212,6 +225,7 @@ impl Default for AppConfig {
             theme_style: ThemeStyle::Monochrome,
             font: FontConfig::default(),
             default_reading_mode: ReadingMode::HorizontalPaged,
+            last_tab: SidebarTab::default(),
             sidebar_collapsed: false,
             sidebar_width_px: Self::DEFAULT_SIDEBAR_WIDTH_PX,
             library_roots: Vec::new(),
@@ -395,6 +409,30 @@ mod tests {
         assert_eq!(cfg.custom_catalogs.len(), 2);
         assert_eq!(cfg.custom_catalogs[0].url, "https://example.org/index.json");
         assert!(cfg.custom_catalogs[1].url.ends_with("?v=2"));
+    }
+
+    #[test]
+    fn sidebar_tab_round_trip_and_legacy_default() -> serde_json::Result<()> {
+        assert_eq!(
+            serde_json::from_str::<AppConfig>("{}")?.last_tab,
+            SidebarTab::Library
+        );
+        for tab in [
+            SidebarTab::Library,
+            SidebarTab::Favorites,
+            SidebarTab::Explore,
+            SidebarTab::Downloads,
+            SidebarTab::Settings,
+        ] {
+            let config = AppConfig {
+                last_tab: tab,
+                ..AppConfig::default()
+            };
+            let saved = serde_json::to_value(config)?;
+            assert_eq!(saved["last_tab"], format!("{tab:?}").to_lowercase());
+            assert_eq!(serde_json::from_value::<AppConfig>(saved)?.last_tab, tab);
+        }
+        Ok(())
     }
 
     #[test]

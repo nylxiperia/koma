@@ -1,4 +1,4 @@
-use koma_core::{ChapterId, ComicId};
+use koma_core::{ChapterId, ComicId, SidebarTab};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Route {
@@ -16,11 +16,11 @@ pub enum Route {
 }
 
 impl Route {
-    pub const fn active_sidebar_route(&self) -> &Self {
-        match self {
-            Self::ComicDetail(_) | Self::Reader { .. } => &Self::Library,
-            other => other,
-        }
+    pub const fn is_sidebar_tab(&self) -> bool {
+        matches!(
+            self,
+            Self::Library | Self::Favorites | Self::Explore | Self::Downloads | Self::Settings
+        )
     }
 
     pub const fn label(&self) -> &'static str {
@@ -34,14 +34,59 @@ impl Route {
     }
 }
 
+pub const fn route_for_tab(tab: SidebarTab) -> Route {
+    match tab {
+        SidebarTab::Library => Route::Library,
+        SidebarTab::Favorites => Route::Favorites,
+        SidebarTab::Explore => Route::Explore,
+        SidebarTab::Downloads => Route::Downloads,
+        SidebarTab::Settings => Route::Settings,
+    }
+}
+
+pub const fn tab_for_route(route: &Route) -> SidebarTab {
+    match route {
+        Route::Favorites => SidebarTab::Favorites,
+        Route::Explore => SidebarTab::Explore,
+        Route::Downloads => SidebarTab::Downloads,
+        Route::Settings => SidebarTab::Settings,
+        Route::Library | Route::ComicDetail(_) | Route::Reader { .. } => SidebarTab::Library,
+    }
+}
+
 #[derive(Default)]
 pub struct NavigationHistory {
+    initial_tab: Route,
     current: Route,
     past: Vec<Route>,
     future: Vec<Route>,
 }
 
 impl NavigationHistory {
+    pub fn starting_at(initial: Route) -> Self {
+        let initial_tab = if initial.is_sidebar_tab() {
+            initial
+        } else {
+            Route::Library
+        };
+        Self {
+            current: initial_tab.clone(),
+            initial_tab,
+            ..Self::default()
+        }
+    }
+
+    pub fn active_sidebar_route(&self) -> &Route {
+        if self.current.is_sidebar_tab() {
+            return &self.current;
+        }
+        self.past
+            .iter()
+            .rev()
+            .find(|route| route.is_sidebar_tab())
+            .unwrap_or(&self.initial_tab)
+    }
+
     pub fn current(&self) -> &Route {
         &self.current
     }
@@ -206,6 +251,41 @@ mod tests {
     }
 
     #[test]
+    fn comic_visits_keep_their_origin_across_history_traversal() {
+        let id = koma_core::ComicId {
+            source_id: koma_core::SourceId("demo".into()),
+            raw_id: "book".into(),
+        };
+        let mut history = NavigationHistory::starting_at(Route::Explore);
+        assert!(!history.can_go_back());
+        for origin in [
+            Route::Explore,
+            Route::Favorites,
+            Route::Downloads,
+            Route::Library,
+            Route::Settings,
+        ] {
+            history.navigate(origin.clone());
+            history.navigate(Route::ComicDetail(id.clone()));
+            assert_eq!(history.active_sidebar_route(), &origin);
+            history.navigate(Route::Reader {
+                comic_id: id.clone(),
+                chapter_id: koma_core::ChapterId("1".into()),
+            });
+            assert_eq!(history.active_sidebar_route(), &origin);
+            history.navigate(Route::Favorites);
+            history.back();
+            assert_eq!(history.active_sidebar_route(), &origin);
+            history.back();
+            assert_eq!(history.active_sidebar_route(), &origin);
+            history.forward();
+            assert_eq!(history.active_sidebar_route(), &origin);
+            history.forward();
+            assert_eq!(history.active_sidebar_route(), &Route::Favorites);
+        }
+    }
+
+    #[test]
     fn local_routes_preserve_chapter_and_library_selection() {
         let comic_id = koma_core::ComicId {
             source_id: koma_core::SourceId::local(),
@@ -219,7 +299,7 @@ mod tests {
         let mut history = NavigationHistory::default();
         for route in [&detail, &reader] {
             history.navigate(route.clone());
-            assert_eq!(history.current().active_sidebar_route(), &Route::Library);
+            assert_eq!(history.active_sidebar_route(), &Route::Library);
         }
         history.back();
         assert_eq!(history.current(), &detail);

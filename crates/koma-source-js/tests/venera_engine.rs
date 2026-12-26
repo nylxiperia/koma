@@ -1,7 +1,6 @@
 use image::{ImageFormat, Rgba, RgbaImage};
 use koma_core::{
-    ChapterId, CoreError, CoreResult, ExploreContent, PageLocation, SourceId,
-    SourceStateStore,
+    ChapterId, CoreError, CoreResult, ExploreContent, PageLocation, SourceId, SourceStateStore,
 };
 use koma_source_js::{HttpClient, SourceJsError, VeneraSource};
 use serde_json::{Value, json};
@@ -26,6 +25,7 @@ struct Store {
     data: Values,
     settings: Values,
     failing: bool,
+    reject_cookie_delete: bool,
 }
 
 impl Store {
@@ -52,6 +52,9 @@ impl SourceStateStore for Store {
         Ok(())
     }
     fn delete_data(&self, s: &str, k: &str) -> CoreResult<()> {
+        if self.reject_cookie_delete && k == "__koma_cookies" {
+            return Err(CoreError::Storage("cookie deletion failed".into()));
+        }
         self.values(&self.data)?.remove(&(s.into(), k.into()));
         Ok(())
     }
@@ -153,6 +156,10 @@ impl Server {
         }
         let mut extra = "";
         let bytes = match route {
+            "/session" => {
+                extra = "Set-Cookie: login=active; Max-Age=600; Path=/; HttpOnly\r\nSet-Cookie: scoped=yes; Expires=Wed, 09 Jun 2038 10:18:14 GMT; Path=/read; Secure\r\nSet-Cookie: gone=x; Max-Age=0; Path=/\r\n";
+                Vec::new()
+            }
             "/document" => {
                 extra = "Set-Cookie: server=ok; Path=/\r\nX-Title: yes\r\n";
                 b"<div id='card'><span>Example</span></div>".to_vec()
@@ -439,6 +446,7 @@ async fn source_state_errors_reach_callers() -> Result {
             remove:{callback:()=>this.deleteData("k")},
             load:{callback:()=>this.loadSetting("k")},
             save:{callback:()=>this.saveSetting("k",true)},
+            clear:{callback:()=>__clear_all_cookies()},
             login:{callback:()=>this.isLogged}
         }
     }"#;
@@ -451,7 +459,8 @@ async fn source_state_errors_reach_callers() -> Result {
         )
     };
     let source = load(script.into()).await?;
-    for action in ["read", "write", "remove", "load", "save", "login"] {
+    assert!(source.clear_cookies().is_err());
+    for action in ["read", "write", "remove", "load", "save", "login", "clear"] {
         let err = source
             .run_setting_callback(action)
             .await
@@ -473,6 +482,184 @@ async fn source_state_errors_reach_callers() -> Result {
     .err()
     .ok_or("missing initialization error")?;
     assert!(err.to_string().contains("database unavailable"), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_cookie_delete_reports_error_but_clears_memory() -> Result {
+    let store = Arc::new(Store {
+        reject_cookie_delete: true,
+        ..Store::default()
+    });
+    let source = VeneraSource::load_from_script(
+        SourceId("clear".into()),
+        r#"class Clear extends ComicSource {
+            key="clear"
+            url="https://example.org/"
+            init(){ Network.setCookies(this.url,[{name:"session",value:"active"}]); }
+            settings={check:{callback:async()=>{
+                if ((await Network.getCookies(this.url)).length) throw "session still live";
+            }}}
+        }"#
+        .into(),
+        store.clone(),
+        Arc::new(HttpClient::new()?),
+    )
+    .await?;
+    assert!(
+        matches!(source.logout().await, Err(error) if error.to_string().contains("cookie deletion failed"))
+    );
+    assert!(store.load_data("clear", "__koma_cookies")?.is_some());
+    source.run_setting_callback("check").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_http_response_cannot_restore_cleared_session() -> Result {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let store = Arc::new(Store::default());
+    let source = VeneraSource::load_from_script(
+        SourceId("late".into()),
+        r#"class Late extends ComicSource {
+            key="late"
+            url="https://example.org/"
+            settings={
+                start:{callback:async()=>{
+                    Network.setCookies(this.url,[{name:"session",value:"old"}]);
+                    await Network.get(this.url);
+                    if ((await Network.getCookies(this.url)).length) throw "stale live cookie";
+                }},
+                login:{callback:()=>Network.setCookies(this.url,[{name:"session",value:"new"}])}
+            }
+        }"#
+        .into(),
+        store.clone(),
+        Arc::new(HttpClient::for_loopback(listener.local_addr()?)?),
+    )
+    .await?;
+    let saved = || store.load_data("late", "__koma_cookies");
+    let server = async {
+        let (socket, _) = listener.accept().await?;
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await? != 0 && line != "\r\n" {
+            line.clear();
+        }
+        assert!(saved()?.is_some());
+        source.clear_cookies()?;
+        assert_eq!(saved()?, None);
+        reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\nSet-Cookie: session=stale; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+        Result::Ok(())
+    };
+    let request = async { Ok(source.run_setting_callback("start").await?) };
+    tokio::try_join!(request, server)?;
+    assert_eq!(saved()?, None);
+    source.run_setting_callback("login").await?;
+    assert_eq!(saved()?.ok_or("new session missing")?[0]["value"], "new");
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_cookie_batch_leaves_jar_and_store_unchanged() -> Result {
+    let store = Arc::new(Store::default());
+    let source = VeneraSource::load_from_script(
+        SourceId("batch".into()),
+        r#"class Batch extends ComicSource {
+            key="batch"
+            url="https://example.org/"
+            settings={
+                set:{callback:()=>Network.setCookies(this.url,[
+                    {name:"valid",value:"one"},
+                    {name:"bad",value:"two",domain:"other.org"}
+                ])},
+                check:{callback:async()=>{
+                    if ((await Network.getCookies(this.url)).length) throw "partial update";
+                }}
+            }
+        }"#
+        .into(),
+        store.clone(),
+        Arc::new(HttpClient::new()?),
+    )
+    .await?;
+    let error = source
+        .run_setting_callback("set")
+        .await
+        .err()
+        .ok_or("accepted invalid domain")?;
+    assert!(error.to_string().contains("域名"), "{error}");
+    source.run_setting_callback("check").await?;
+    assert_eq!(store.load_data("batch", "__koma_cookies")?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cookie_snapshot_restores_before_init_and_ignores_script_state_access() -> Result {
+    let server = Server::start().await?;
+    let http = Arc::new(HttpClient::for_loopback(server.address)?);
+    let store = Arc::new(Store::default());
+    let script = r#"class Session extends ComicSource {
+        key="session"
+        url="https://example.org/"
+        async init() {
+            this.saveData("restored", (await Network.getCookies(this.url)).map(c=>c.name).sort());
+            this.saveData("__koma_cookies", "collision");
+            this.deleteData("__koma_cookies");
+            this.saveData("visible", this.loadData("__koma_cookies") != null);
+        }
+        settings={
+            set:{callback:async ()=>{
+                Network.setCookies(this.url,[{name:"TSID",value:"session"},{name:"gone",value:"old"}]);
+                await Network.get(this.url+"session");
+            }},
+            clear:{callback:()=>Network.deleteCookies(this.url)}
+        }
+    }"#;
+    let load = || {
+        VeneraSource::load_from_script(
+            SourceId("session".into()),
+            script.into(),
+            store.clone(),
+            http.clone(),
+        )
+    };
+    let source = load().await?;
+    source.run_setting_callback("set").await?;
+    drop(source);
+    let mut saved = store
+        .load_data("session", "__koma_cookies")?
+        .ok_or("missing snapshot")?;
+    let entries = saved.as_array_mut().ok_or("cookie array")?;
+    assert_eq!(entries.len(), 3);
+    assert!(
+        entries
+            .iter()
+            .any(|c| c["name"] == "TSID" && c["expires_unix"].is_null())
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|c| c["name"] == "login" && c["expires_unix"].is_i64() && c["http_only"] == true)
+    );
+    assert!(entries.iter().any(|c| c["name"] == "scoped"
+        && c["path"] == "/read"
+        && c["secure"] == true
+        && c["expires_unix"].is_i64()));
+    let mut expired = entries[0].clone();
+    expired["name"] = json!("expired");
+    expired["path"] = json!("/");
+    expired["expires_unix"] = json!(1);
+    entries.extend([expired, json!({"incomplete":true})]);
+    store.save_data("session", "__koma_cookies", &saved)?;
+    let source = load().await?;
+    assert_eq!(
+        store.load_data("session", "restored")?,
+        Some(json!(["TSID", "login"]))
+    );
+    assert_eq!(store.load_data("session", "visible")?, Some(json!(false)));
+    assert_eq!(store.load_data("session", "__koma_cookies")?, Some(saved));
+    source.run_setting_callback("clear").await?;
+    assert_eq!(store.load_data("session", "__koma_cookies")?, None);
     Ok(())
 }
 

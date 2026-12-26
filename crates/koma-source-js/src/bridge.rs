@@ -2,7 +2,7 @@ use crate::{
     HttpClient, SourceJsError, SourceJsResult,
     convert::{self, Output},
     html::Documents,
-    http::HttpBody,
+    http::{COOKIE_STORE_KEY, HttpBody},
     image_ops::Images,
     jobs::{Budget, Jobs},
 };
@@ -59,6 +59,11 @@ impl Host {
                 _ => Err(error("source inspection is read-only")),
             };
         };
+        if matches!(method, "load_data" | "save_data" | "delete_data")
+            && m["data_key"] == COOKIE_STORE_KEY
+        {
+            return Ok(Some(Value::Null));
+        }
         let key = &id.0;
         match method {
             "load_data" => {
@@ -247,11 +252,11 @@ fn sync<'js>(h: &Host, message: &JsValue<'js>) -> JsResult<JsValue<'js>> {
         }
         "cookie" => {
             match field(&m, "function")? {
-                "clear_all" => h.http.clear_all_cookies(),
+                "clear_all" => h.http.clear_all_cookies().map_err(error)?,
                 "set" => {
                     let url = field(&m, "url")?;
                     h.http
-                        .set_cookies(
+                        .set_js_cookies(
                             url,
                             &serde_json::from_value::<Vec<_>>(m["cookies"].clone())
                                 .map_err(error)?,

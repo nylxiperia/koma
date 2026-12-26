@@ -219,6 +219,9 @@ impl VeneraSource {
                     let rt = Builder::new_current_thread().enable_all().build()?;
                     let budget = Budget::new(deadline, closed);
                     let context = budget.context()?;
+                    if let Some(installed) = &state {
+                        worker_http.restore_cookies(installed);
+                    }
                     Ok((rt, budget, context, Host::new(state, worker_http)))
                 };
                 match setup() {
@@ -262,8 +265,30 @@ impl VeneraSource {
         })
     }
 
-    pub fn clear_cookies(&self) {
-        self.http.clear_all_cookies();
+    pub fn is_rate_limited(&self) -> bool {
+        self.http.is_rate_limited()
+    }
+
+    /// Retired workers can still have outstanding image requests. Their
+    /// responses must never write cookies back after removal or replacement.
+    pub fn detach_cookies(&self) {
+        self.http.detach_cookies();
+    }
+
+    /// Drain cookie writes, keeping them paused during the transaction.
+    /// A failed commit releases the writer without detaching the worker.
+    pub fn retire_on_commit<T, E>(&self, commit: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        self.http.retire_on_commit(commit)
+    }
+
+    /// Serialize the store switch with cookie writes from init jobs.
+    /// Return true from the commit to inherit the live cookie snapshot.
+    pub fn commit_candidate<E>(&self, commit: impl FnOnce() -> Result<bool, E>) -> Result<(), E> {
+        self.http.commit_candidate(commit)
+    }
+
+    pub fn clear_cookies(&self) -> SourceJsResult<()> {
+        self.http.clear_all_cookies()
     }
 
     pub fn descriptor(&self) -> SourceDescriptor {
@@ -628,6 +653,88 @@ mod tests {
             }"#;
         let meta = VeneraSource::inspect_script_metadata(format!("{decoys}{class}")).await?;
         assert_eq!(meta.name, "ff00ff00");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_login_cookie_reports_actionable_error_to_js() -> SourceJsResult<()> {
+        let script = r#"class Login extends ComicSource {
+            key = "test";
+            account = { login: () => {
+                Network.setCookies("https://example.org/", [new Cookie({name:"TSID", value:undefined})]);
+            }};
+        }"#;
+        let source = VeneraSource::load_from_script(
+            SourceId("test".into()),
+            script.into(),
+            Arc::new(EmptyStore),
+            Arc::new(HttpClient::new()?),
+        )
+        .await?;
+        let Err(error) = source.login("user", "password").await else {
+            panic!("missing token accepted")
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("TSID")
+                && message.contains("站点未返回登录凭证")
+                && !message.contains("missing field"),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn js_preserves_response_cookie_and_supplies_one_user_agent() -> SourceJsResult<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let http = Arc::new(HttpClient::for_loopback(listener.local_addr()?)?);
+        let script = r#"class Login extends ComicSource {
+            key = "test";
+            account = { login: async () => {
+                const url = "https://example.org/";
+                await Network.get(url);
+                Network.setCookies(url, [new Cookie({name:"TSID", value:undefined})]);
+                Network.setCookies(url, [{name:"TSID", value:null}]);
+                if ((await Network.getCookies(url))[0].value !== "from-server") throw "lost cookie";
+                await Network.fetchBytes("GET", url, {"UsEr-AgEnT":"Test/123"});
+            }};
+        }"#;
+        let source = VeneraSource::load_from_script(
+            SourceId("test".into()),
+            script.into(),
+            Arc::new(EmptyStore),
+            http.clone(),
+        )
+        .await?;
+        let server = async {
+            let default = concat!("Koma/", env!("CARGO_PKG_VERSION"));
+            for expected in [default, "Test/123", default] {
+                let (socket, _) = listener.accept().await?;
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                let mut agents = Vec::new();
+                while reader.read_line(&mut line).await? != 0 && line != "\r\n" {
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("user-agent")
+                    {
+                        agents.push(value.trim().to_owned());
+                    }
+                    line.clear();
+                }
+                assert_eq!(agents, [expected]);
+                reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\nSet-Cookie: TSID=from-server; Path=/\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
+            }
+            SourceJsResult::Ok(())
+        };
+        let login = async {
+            source.login("user", "password").await?;
+            http.fetch_text("https://example.org/script").await
+        };
+        tokio::try_join!(server, login)?;
         Ok(())
     }
 

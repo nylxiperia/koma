@@ -1,8 +1,8 @@
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    MouseButton, MouseDownEvent, Pixels, Point, ScrollEvent, Window, anchored, canvas, deferred,
-    div, prelude::*, px,
+    Bounds, MouseButton, MouseDownEvent, Pixels, Point, ScrollEvent, Window, anchored, canvas,
+    deferred, div, prelude::*, px,
 };
 
 use super::{CONTROL_HEIGHT, button, popover};
@@ -18,6 +18,7 @@ enum Entry {
 #[derive(Default)]
 pub struct ContextMenu {
     position: Point<Pixels>,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
     entries: Vec<Entry>,
 }
 
@@ -25,7 +26,7 @@ impl ContextMenu {
     pub fn new(position: Point<Pixels>) -> Self {
         Self {
             position,
-            entries: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -61,6 +62,10 @@ impl ContextMenu {
 
     pub fn is_open(&self) -> bool {
         !self.entries.is_empty()
+    }
+
+    pub fn contains(&self, position: Point<Pixels>) -> bool {
+        self.bounds.get().contains(&position)
     }
 
     pub fn dismiss(&mut self) -> bool {
@@ -131,12 +136,21 @@ impl ContextMenu {
                     }
                 }
             }));
+        let bounds = self.bounds.clone();
+        let measured = div()
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(panel) = children.first() {
+                    bounds.set(*panel);
+                }
+            })
+            .child(panel);
         deferred(
             anchored()
                 .position(self.position)
                 .snap_to_window_with_margin(px(10.))
-                .child(panel),
+                .child(measured),
         )
+        .with_priority(2)
     }
 }
 
@@ -177,6 +191,12 @@ mod tests {
             .item("second", |_, _, _| {});
         assert!(menu.is_open());
         assert_eq!(menu.position, position);
+        menu.bounds.set(Bounds::new(
+            point(px(10.), px(20.)),
+            gpui::size(px(100.), px(70.)),
+        ));
+        assert!(menu.contains(position));
+        assert!(!menu.contains(point(px(120.), px(80.))));
         assert!(menu.dismiss());
         assert!(!menu.is_open());
         assert!(!menu.dismiss());

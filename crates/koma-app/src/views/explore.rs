@@ -798,8 +798,11 @@ mod tests {
         drop(db);
         gpui_platform::headless().run(move |cx| {
             let store = ConfigStore::new(paths.config_file());
-            let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
-            shell.update(cx, |s, _| s.history.navigate(Route::Explore));
+            let config = AppConfig {
+                last_tab: koma_core::SidebarTab::Explore,
+                ..AppConfig::default()
+            };
+            let shell = cx.new(|cx| AppShell::new(config, store, &paths, cx));
             cx.spawn(async move |cx| {
                 let start = std::time::Instant::now();
                 loop {
@@ -843,6 +846,7 @@ mod tests {
                     pages.await;
                 }
                 let pending = shell.update(cx, |s, cx| {
+                    assert_eq!(s.history.active_sidebar_route(), &Route::Explore);
                     assert_eq!(s.chapter_group, 1);
                     assert_eq!(
                         s.reader

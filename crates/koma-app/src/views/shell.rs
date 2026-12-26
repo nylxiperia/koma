@@ -16,7 +16,7 @@ use super::{
 use crate::{
     downloads::DownloadManager,
     media::MediaWindow,
-    router::{NavigationHistory, Route},
+    router::{NavigationHistory, Route, route_for_tab, tab_for_route},
     sources::SourceManager,
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
     ui,
@@ -112,9 +112,9 @@ impl AppShell {
             mode_listeners: None,
             opening: None,
             waiting_for_source: None,
+            history: NavigationHistory::starting_at(route_for_tab(config.last_tab)),
             config,
             store,
-            history: NavigationHistory::default(),
             context_menu: ui::ContextMenu::default(),
             sidebar_drag: None,
             focus_handle: cx.focus_handle(),
@@ -219,6 +219,12 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Smoke frames must not overwrite the user's last sidebar tab.
+    pub fn preview_route(&mut self, route: Route, cx: &mut Context<Self>) {
+        self.history.navigate(route);
+        self.load_route(cx);
+    }
+
     pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         self.history.navigate(route);
         self.activate(window, cx);
@@ -252,8 +258,16 @@ impl AppShell {
 
     pub(super) fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_overlays();
+        self.remember_sidebar_tab(cx);
         window.focus(&self.focus_handle, cx);
         self.load_route(cx);
+    }
+
+    fn remember_sidebar_tab(&mut self, cx: &mut Context<Self>) {
+        let tab = tab_for_route(self.history.active_sidebar_route());
+        if self.config.last_tab != tab {
+            self.change_config(cx, |cfg| cfg.last_tab = tab);
+        }
     }
 
     pub(super) fn load_route(&mut self, cx: &mut Context<Self>) {
@@ -415,7 +429,10 @@ impl Render for AppShell {
                     }
                     return;
                 }
-                if event.keystroke.key == "escape" && shell.dropdown.open.is_some() {
+                if event.keystroke.key == "escape"
+                    && shell.dropdown.open.is_some()
+                    && !shell.context_menu.is_open()
+                {
                     shell.dropdown.open = None;
                     window.focus(&shell.focus_handle(), cx);
                     cx.notify();
@@ -480,7 +497,7 @@ impl Render for AppShell {
                     .min_h_0()
                     .when(!reading, |el| {
                         el.child(ui::sidebar(
-                            self.history.current(),
+                            self.history.active_sidebar_route(),
                             collapsed,
                             width,
                             palette,
@@ -508,6 +525,88 @@ mod tests {
     use super::*;
     use koma_core::{ChapterId, DownloadStatus, DownloadTask, PageLocation, PageRef, SourceId};
     use koma_storage::{LibraryDb, downloads::DownloadStore};
+
+    #[test]
+    fn restart_restores_only_last_sidebar_tab() -> anyhow::Result<()> {
+        use koma_core::SidebarTab;
+        let root = tempfile::tempdir()?;
+        let paths = AppPaths::under_root(root.path());
+        paths.ensure_all()?;
+        let script = root.path().join("demo.js");
+        std::fs::write(
+            &script,
+            r#"class Demo extends ComicSource {
+            key="demo"
+            name="Demo"
+            version="1"
+            favorites={loadComics:()=>({comics:[{id:"book",title:"Book"}],maxPage:1})}
+        }"#,
+        )?;
+        let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
+        let manager = SourceManager::new(db, &paths.sources_dir())?;
+        manager.change(
+            crate::sources::Change::Import(script),
+            1,
+            &std::collections::HashSet::new(),
+        )?;
+        drop(manager);
+        gpui_platform::headless().run(move |cx| {
+            let store = ConfigStore::new(paths.config_file());
+            let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store.clone(), &paths, cx));
+            cx.spawn(async move |cx| {
+                if let Some(start) = shell.update(cx, |s, _| s.persistence.pending.take()) {
+                    start.await;
+                }
+                let id = ComicId {
+                    source_id: SourceId("demo".into()),
+                    raw_id: "book".into(),
+                };
+                let save = shell.update(cx, |s, cx| {
+                    s.history.navigate(Route::Downloads);
+                    s.remember_sidebar_tab(cx);
+                    s.history.navigate(Route::Favorites);
+                    s.remember_sidebar_tab(cx);
+                    s.history.navigate(Route::ComicDetail(id.clone()));
+                    s.history.navigate(Route::Reader {
+                        comic_id: id.clone(),
+                        chapter_id: ChapterId("1".into()),
+                    });
+                    s.remember_sidebar_tab(cx);
+                    s.pending_save.take()
+                });
+                if let Some(save) = save {
+                    save.await;
+                }
+                shell.update(cx, AppShell::close_services).await;
+                drop(shell);
+                let Ok(saved) = store.load() else {
+                    panic!("missing config")
+                };
+                assert_eq!(saved.last_tab, SidebarTab::Favorites);
+                let restored = cx.update(|cx| cx.new(|cx| AppShell::new(saved, store, &paths, cx)));
+                if let Some(start) = restored.update(cx, |s, _| s.persistence.pending.take()) {
+                    start.await;
+                }
+                let start = std::time::Instant::now();
+                while !cx.update(|cx| restored.read(cx).gallery.has_remote_favorite(&id)) {
+                    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(10))
+                        .await;
+                }
+                restored.update(cx, |s, _| {
+                    assert_eq!(s.history.current(), &Route::Favorites);
+                    assert!(!s.history.can_go_back() && !s.history.can_go_forward());
+                    assert!(s.reader.is_none() && s.detail.is_none() && s.downloads.is_some());
+                    assert!(!s.settings.sources.is_catalog());
+                });
+                restored.update(cx, AppShell::close_services).await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        Ok(())
+    }
 
     #[test]
     fn headless_refresh_appears_only_on_supported_routes_and_spins_on_click() -> anyhow::Result<()>

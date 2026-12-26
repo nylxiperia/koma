@@ -10,7 +10,7 @@ members = [
 default-members = ["crates/koma-app"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/nylxiperia/koma"
@@ -40,6 +40,8 @@ oxc_span = "0.164"
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 tokio-util = { version = "0.7", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "charset", "http2", "system-proxy", "cookies", "gzip", "brotli", "deflate"] }
+cookie_store = { version = "0.22", default-features = false }
+time = "0.3"
 scraper = "0.29"
 url = "2.5"
 encoding_rs = "0.8"

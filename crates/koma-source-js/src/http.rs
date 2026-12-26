@@ -1,110 +1,37 @@
+mod controls;
+mod cookies;
+
 use crate::{SourceJsError, SourceJsResult};
+pub use controls::{DiagnosticsSnapshot, RequestDiagnostic};
+use controls::{HostControls, RequestLane};
+use cookies::Cookies;
+pub use cookies::{COOKIE_STORE_KEY, Cookie};
 use encoding_rs::{Encoding, UTF_8};
 use reqwest::{
     Client, Method, Response,
-    cookie::{CookieStore, Jar},
-    header::{CONTENT_TYPE, HeaderValue},
+    header::{CONTENT_TYPE, USER_AGENT},
 };
-use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, OnceLock, RwLock, RwLockReadGuard},
     time::Duration,
 };
 use url::Url;
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Cookie {
-    pub name: String,
-    pub value: String,
-    #[serde(default)]
-    pub domain: Option<String>,
-}
-
-#[derive(Debug, Clone, Hash, Eq, PartialEq)]
-struct Scope {
-    name: String,
-    host: String,
-    path: String,
-    domain: bool,
-}
-
-impl Scope {
-    fn matches(&self, host: &str) -> bool {
-        self.host == host
-            || (self.domain
-                && host
-                    .strip_suffix(&self.host)
-                    .is_some_and(|prefix| prefix.ends_with('.')))
-    }
-}
-
-// The Jar handles expiry, Secure, path matching and redirects. Track scopes
-// separately because Jar exposes only the Cookie request header, not deletion.
-#[derive(Default)]
-struct Cookies(Mutex<CookieState>);
-
-#[derive(Default)]
-struct CookieState {
-    jar: Jar,
-    scopes: HashSet<Scope>,
-}
-
-impl Cookies {
-    fn state(&self) -> std::sync::MutexGuard<'_, CookieState> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-impl CookieStore for Cookies {
-    fn set_cookies(&self, headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
-        let mut state = self.state();
-        for header in headers {
-            let Ok(raw) = header.to_str() else { continue };
-            let mut parts = raw.split(';');
-            let Some((name, _)) = parts.next().and_then(|s| s.split_once('=')) else {
-                continue;
-            };
-            let host = url.host_str().unwrap_or_default();
-            let path = url
-                .path()
-                .rsplit_once('/')
-                .map_or("/", |(p, _)| if p.is_empty() { "/" } else { p });
-            let mut scope = Scope {
-                name: name.trim().into(),
-                host: host.into(),
-                path: path.into(),
-                domain: false,
-            };
-            for part in parts {
-                if let Some((k, v)) = part.trim().split_once('=') {
-                    if k.eq_ignore_ascii_case("domain") {
-                        scope.host = v.trim_start_matches('.').to_ascii_lowercase();
-                        scope.domain = true;
-                    } else if k.eq_ignore_ascii_case("path") && v.starts_with('/') {
-                        v.clone_into(&mut scope.path);
-                    }
-                }
-            }
-            if scope.matches(host) {
-                state.jar.add_cookie_str(raw, url);
-                state.scopes.insert(scope);
-            }
-        }
-    }
-    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
-        self.state().jar.cookies(url)
-    }
-}
+const DEFAULT_AGENT: &str = concat!("Koma/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone)]
 pub struct HttpClient {
-    client: Client,
-    cookies: Arc<Cookies>,
+    active: Arc<RwLock<ActiveClient>>,
+    controls: Arc<HostControls>,
     loopback: Option<SocketAddr>,
+}
+
+#[derive(Default)]
+struct ActiveClient {
+    client: OnceLock<Client>,
+    cookies: Arc<Cookies>,
 }
 
 pub enum HttpBody {
@@ -178,28 +105,49 @@ impl HttpClient {
     }
 
     fn build(loopback: Option<SocketAddr>) -> SourceJsResult<Self> {
-        let cookies = Arc::new(Cookies::default());
+        let http = Self {
+            active: Arc::default(),
+            controls: Arc::default(),
+            loopback,
+        };
+        http.client()?;
+        Ok(http)
+    }
+
+    fn active(&self) -> RwLockReadGuard<'_, ActiveClient> {
+        self.active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // Build lazily after a clear so even a TLS setup failure cannot keep the
+    // previous session alive. Requests only hold a client clone across awaits.
+    fn client(&self) -> SourceJsResult<Client> {
+        let active = self.active();
+        if let Some(client) = active.client.get() {
+            return Ok(client.clone());
+        }
         let mut builder = Client::builder()
             .tls_backend_native()
             .timeout(Duration::from_secs(30))
-            .cookie_provider(cookies.clone())
+            .connect_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(6)
+            .tcp_keepalive(Duration::from_secs(30))
+            .cookie_provider(active.cookies.clone())
             .gzip(true)
             .brotli(true)
             .deflate(true);
-        if loopback.is_some() {
+        if self.loopback.is_some() {
             builder = builder
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none());
         }
-        Ok(Self {
-            client: builder.build()?,
-            cookies,
-            loopback,
-        })
+        let client = builder.build()?;
+        Ok(active.client.get_or_init(|| client).clone())
     }
 
-    fn target(&self, url: &str) -> SourceJsResult<Url> {
-        let mut url = Url::parse(url)?;
+    fn target(&self, mut url: Url) -> SourceJsResult<Url> {
         if let Some(addr) = self.loopback {
             let mut local = Url::parse(&format!("http://{addr}"))?;
             local.set_path(url.path());
@@ -207,6 +155,52 @@ impl HttpClient {
             url = local;
         }
         Ok(url)
+    }
+
+    pub fn is_rate_limited(&self) -> bool {
+        self.controls.is_rate_limited()
+    }
+
+    pub fn diagnostics_snapshot(&self) -> DiagnosticsSnapshot {
+        self.controls.snapshot()
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &HashMap<String, String>,
+        body: Option<Vec<u8>>,
+        lane: RequestLane,
+    ) -> SourceJsResult<(Response, controls::InFlight<'_>)> {
+        // Loopback fixtures share a socket, but still model independent hosts.
+        let origin = Url::parse(url)?;
+        let host = origin
+            .host_str()
+            .ok_or_else(|| SourceJsError::Invalid("缺少 HTTP 主机名。".into()))?
+            .to_ascii_lowercase();
+        let mut request = self.client()?.request(method, self.target(origin)?);
+        let mut user_agent = DEFAULT_AGENT;
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case(USER_AGENT.as_str()) {
+                user_agent = value;
+            } else {
+                request = request.header(name, value);
+            }
+        }
+        request = request.header(USER_AGENT, user_agent);
+        if let Some(body) = body {
+            request = request.body(body);
+        }
+        let mut flight = self.controls.acquire(host, lane).await?;
+        let response = request.send().await?;
+        let effective_host = if self.loopback.is_none() {
+            response.url().host_str()
+        } else {
+            None
+        };
+        flight.response(&response, effective_host);
+        Ok((response, flight))
     }
 
     pub async fn send_request(
@@ -219,14 +213,12 @@ impl HttpClient {
     ) -> SourceJsResult<HttpResponse> {
         let method = Method::from_bytes(method.to_uppercase().as_bytes())
             .map_err(|err| SourceJsError::Invalid(err.to_string()))?;
-        let mut request = self.client.request(method, self.target(url)?);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        if let Some(body) = body {
-            request = request.body(body);
-        }
-        let response = request.send().await?;
+        let lane = if as_bytes {
+            RequestLane::Media
+        } else {
+            RequestLane::Api
+        };
+        let (response, _flight) = self.send(method, url, headers, body, lane).await?;
         let status = response.status().as_u16();
         let headers = response
             .headers()
@@ -251,94 +243,131 @@ impl HttpClient {
     }
 
     pub(crate) async fn fetch_text(&self, url: &str) -> SourceJsResult<String> {
-        let response = self
-            .client
-            .get(self.target(url)?)
-            .send()
-            .await?
-            .error_for_status()?;
-        read_text(response).await
-    }
-
-    pub fn set_cookies(&self, url: &str, cookies: &[Cookie]) -> SourceJsResult<()> {
-        let url = self.target(url)?;
-        for c in cookies {
-            let mut raw = format!("{}={}; Path=/", c.name, c.value);
-            if let Some(domain) = c.domain.as_deref().filter(|d| !d.is_empty()) {
-                raw.push_str("; Domain=");
-                raw.push_str(domain);
-            }
-            let header = HeaderValue::from_str(&raw)
-                .map_err(|err| SourceJsError::Invalid(err.to_string()))?;
-            self.cookies
-                .set_cookies(&mut std::iter::once(&header), &url);
-        }
-        Ok(())
-    }
-
-    pub fn get_cookies(&self, url: &str) -> SourceJsResult<Vec<Cookie>> {
-        let url = self.target(url)?;
-        let host = url.host_str().unwrap_or_default();
-        let state = self.cookies.state();
-        let Some(header) = state.jar.cookies(&url) else {
-            return Ok(Vec::new());
-        };
-        let raw = header
-            .to_str()
-            .map_err(|err| SourceJsError::Invalid(err.to_string()))?;
-        Ok(raw
-            .split("; ")
-            .filter_map(|pair| {
-                let (name, value) = pair.split_once('=')?;
-                let domain = state
-                    .scopes
-                    .iter()
-                    .filter(|s| {
-                        s.name == name && s.matches(host) && url.path().starts_with(&s.path)
-                    })
-                    .max_by_key(|s| s.path.len())
-                    .map_or(host, |s| s.host.as_str());
-                Some(Cookie {
-                    name: name.into(),
-                    value: value.into(),
-                    domain: Some(domain.into()),
-                })
-            })
-            .collect())
-    }
-
-    pub fn delete_cookies(&self, url: &str) -> SourceJsResult<()> {
-        let url = self.target(url)?;
-        let host = url.host_str().unwrap_or_default();
-        let mut state = self.cookies.state();
-        let CookieState { jar, scopes } = &mut *state;
-        scopes.retain(|s| {
-            if !s.matches(host) {
-                return true;
-            }
-            let domain = if s.domain {
-                format!("; Domain={}", s.host)
-            } else {
-                String::new()
-            };
-            jar.add_cookie_str(
-                &format!("{}=; Max-Age=0; Path={}{domain}", s.name, s.path),
-                &url,
-            );
-            false
-        });
-        Ok(())
-    }
-
-    pub fn clear_all_cookies(&self) {
-        // Drop the entire per-worker jar, including cookies with custom paths.
-        *self.cookies.state() = CookieState::default();
+        let (response, _flight) = self
+            .send(Method::GET, url, &HashMap::new(), None, RequestLane::Api)
+            .await?;
+        read_text(response.error_for_status()?).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn redirect_cools_final_host_and_strips_signed_url_from_error() -> SourceJsResult<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let client = HttpClient {
+            active: Arc::default(),
+            controls: Arc::default(),
+            loopback: None,
+        };
+        let transport = Client::builder()
+            .no_proxy()
+            .resolve("api.example.org", address)
+            .resolve("cdn.example.org", address)
+            .build()?;
+        assert!(client.active().client.set(transport).is_ok());
+        let server = async {
+            for response in [
+                "302 Found\r\nLocation: http://cdn.example.org/private?ticket=secret",
+                "429 Too Many Requests\r\nRetry-After: 60",
+            ] {
+                let (socket, _) = listener.accept().await?;
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await? != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let reply = format!(
+                    "HTTP/1.1 {response}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                );
+                reader.get_mut().write_all(reply.as_bytes()).await?;
+            }
+            SourceJsResult::Ok(())
+        };
+        let request = client.fetch_text("http://api.example.org/start");
+        let (result, fixture) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, server)
+        })
+        .await
+        .map_err(|_| SourceJsError::Timeout("redirect"))?;
+        fixture?;
+        assert!(
+            matches!(result, Err(SourceJsError::Http(ref e)) if e.url().is_none() && e.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS))
+        );
+        assert!(!format!("{result:?}").contains("secret"));
+        assert_eq!(
+            client.diagnostics_snapshot().recent[0].host,
+            "cdn.example.org"
+        );
+        assert!(matches!(
+            client.fetch_text("http://cdn.example.org/next").await,
+            Err(SourceJsError::RateLimited { .. })
+        ));
+        drop(
+            client
+                .controls
+                .acquire("api.example.org".into(), RequestLane::Api)
+                .await?,
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cooldown_preserves_429_and_blocks_the_next_request_across_lanes() -> SourceJsResult<()>
+    {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let client = HttpClient::for_loopback(listener.local_addr()?)?;
+        let server = async {
+            let (socket, _) = listener.accept().await?;
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await? != 0 && line != "\r\n" {
+                line.clear();
+            }
+            reader.get_mut().write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await?;
+            SourceJsResult::Ok(())
+        };
+        let url = "https://Example.org/private?token=secret";
+        let headers = HashMap::new();
+        let (response, ()) = tokio::try_join!(
+            client.send_request("GET", url, &headers, None, false),
+            server
+        )?;
+        assert_eq!(response.status, 429);
+        assert!(client.clone().is_rate_limited());
+        assert!(!client.with_isolated_cookies()?.is_rate_limited());
+        tokio::select! {
+            result = client.send_request("GET", "https://example.org/page", &headers, None, true) => {
+                assert!(matches!(result, Err(SourceJsError::RateLimited { host, retry_after_secs: 41..=42 }) if host == "example.org"));
+            }
+            _ = listener.accept() => panic!("second request reached server"),
+        }
+        assert!(matches!(
+            client.fetch_text(url).await,
+            Err(SourceJsError::RateLimited { .. })
+        ));
+        let stats = client.diagnostics_snapshot();
+        assert_eq!(
+            (stats.total_requests, stats.rate_limited_rejections),
+            (1, 2)
+        );
+        assert_eq!(stats.recent[0].status, 429);
+        assert_eq!(stats.recent[0].host, "example.org");
+        assert!(!stats.recent[0].is_media);
+        Ok(())
+    }
+
     #[test]
     fn cookies_respect_domain_and_host_scope() -> SourceJsResult<()> {
         let client = HttpClient::new()?;
@@ -364,7 +393,7 @@ mod tests {
         client.delete_cookies(sibling)?;
         assert_eq!(client.get_cookies(sibling)?.len(), 0);
         assert_eq!(client.get_cookies(base)?.len(), 1);
-        client.clear_all_cookies();
+        client.clear_all_cookies()?;
         assert!(client.get_cookies(base)?.is_empty());
         Ok(())
     }

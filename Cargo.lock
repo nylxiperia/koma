@@ -3034,7 +3034,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "koma-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "koma-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3067,7 +3067,7 @@ dependencies = [
 
 [[package]]
 name = "koma-imaging"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "avif-decode",
  "fast_image_resize",
@@ -3080,11 +3080,12 @@ dependencies = [
 
 [[package]]
 name = "koma-source-js"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "base64",
  "cbc",
+ "cookie_store",
  "ecb",
  "encoding_rs",
  "hmac",
@@ -3104,6 +3105,7 @@ dependencies = [
  "sha1",
  "sha2",
  "thiserror",
+ "time",
  "tokio",
  "url",
  "uuid",
@@ -3111,7 +3113,7 @@ dependencies = [
 
 [[package]]
 name = "koma-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "directories",

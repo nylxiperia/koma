@@ -8,6 +8,8 @@ pub enum SourceJsError {
     Invalid(String),
     #[error("Source operation {0} timed out")]
     Timeout(&'static str),
+    #[error("请求过于频繁（{host}），将在 {retry_after_secs} 秒后解除冷却。")]
+    RateLimited { host: String, retry_after_secs: u64 },
     #[error("Source worker stopped")]
     Stopped,
     #[error(transparent)]
@@ -17,9 +19,15 @@ pub enum SourceJsError {
     #[error(transparent)]
     Image(#[from] image::ImageError),
     #[error(transparent)]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     #[error(transparent)]
     Url(#[from] url::ParseError),
+}
+
+impl From<reqwest::Error> for SourceJsError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
 }
 
 impl From<rquickjs::Error> for SourceJsError {

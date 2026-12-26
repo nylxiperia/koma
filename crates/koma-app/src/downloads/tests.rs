@@ -11,13 +11,15 @@ use tokio::{
     time::timeout,
 };
 
+// Separate hosts let each chapter fill its four download slots while the
+// loopback server deliberately holds both chapters' responses.
 const SCRIPT: &str = r#"class TestSource extends ComicSource {
     key="demo"
     name="Offline fixture"
     version="1"
     comic={
         loadInfo:()=>{throw "no detail endpoint"},
-        loadEp:(id,ep)=>({images:Array.from({length:7},(_,i)=>"https://demo/"+ep+"/"+i+"?name=fake.jpg")}),
+        loadEp:(id,ep)=>({images:Array.from({length:7},(_,i)=>"https://"+ep+".demo/"+ep+"/"+i+"?name=fake.jpg")}),
         onImageLoad:(url,id,ep)=>({
             headers:{"X-Chapter":id+"-"+ep},
             modifyImage:"function modifyImage(image){return image.copyRange(1,0,1,1);}"

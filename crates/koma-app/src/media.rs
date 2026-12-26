@@ -942,7 +942,13 @@ impl MediaWindow {
             && let Some(result) = result
         {
             if let Err(error) = &result {
-                eprintln!("Loading {location:?}: {error}");
+                match &location {
+                    PageLocation::RemoteUrl { source_id, .. } => {
+                        // Script errors can also embed the full signed URL.
+                        eprintln!("Remote image load failed for source {}", source_id.0);
+                    }
+                    _ => eprintln!("Loading local image: {error}"),
+                }
             }
             *slot = Some(result);
         }
@@ -1032,6 +1038,17 @@ impl MediaWindow {
         while active < VIEW_LIMIT && self.loading.len() + self.retired_loads < GLOBAL_LIMIT {
             let Some(job) = self.pending.pop() else { break };
             let is_prefetch = job.priority == Priority::Prefetch;
+            if is_prefetch
+                && let PageLocation::RemoteUrl { source_id, .. } = &job.key.1
+                && self
+                    .pipeline
+                    .reader
+                    .sources
+                    .as_ref()
+                    .is_some_and(|manager| manager.is_source_rate_limited(source_id))
+            {
+                continue;
+            }
             if (matches!(job.key.0, Kind::PageThumb(_)) && thumbs >= VIEW_LIMIT - 1)
                 || (is_prefetch && speculative >= VIEW_LIMIT - 1)
             {
@@ -1129,6 +1146,63 @@ mod tests {
             },
             ChapterId(chapter.into()),
         ))))
+    }
+
+    #[test]
+    fn source_cooldown_skips_only_remote_prefetch() -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir()?;
+        let db = koma_storage::LibraryDb::open(dir.path().join("db"), dir.path().join("images"))?;
+        let mut manager = SourceManager::new(db, &dir.path().join("sources"))?;
+        let listener = manager
+            .runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        manager.use_loopback(listener.local_addr()?)?;
+        let server = manager.runtime.spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await? != 0 && line != "\r\n" {
+                line.clear();
+            }
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
+                .await
+        });
+        let script = dir.path().join("demo.js");
+        std::fs::write(
+            &script,
+            r#"class Demo extends ComicSource {
+            key="demo"
+            name="Demo"
+            version="1"
+            async init() {
+                const result = await Network.get("https://demo/");
+                if (result.status !== 429) throw "expected 429";
+            }
+        }"#,
+        )?;
+        manager.change(crate::sources::Change::Import(script), 1, &HashSet::new())?;
+        manager.runtime.block_on(server)??;
+        let id = koma_core::SourceId("demo".into());
+        assert!(manager.is_source_rate_limited(&id));
+        let mut media = MediaWindow::new(16, Some(manager), None);
+        let [visible, speculative] = ["visible", "later"].map(|url| PageLocation::RemoteUrl {
+            source_id: id.clone(),
+            url: url.into(),
+        });
+        let local = PageLocation::LocalFile {
+            path: "local.png".into(),
+        };
+        let page = remote_kind("chapter");
+        media.mount_window(page.clone(), &[&visible], &[&speculative, &local], drop);
+        assert_eq!(
+            media.schedule(&page, &[&visible], &[&speculative, &local]),
+            [(visible, true), (local, false)]
+        );
+        assert!(!media.prefetched.contains(&speculative));
+        Ok(())
     }
 
     #[test]

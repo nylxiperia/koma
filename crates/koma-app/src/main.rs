@@ -35,7 +35,10 @@ fn main() -> Result<()> {
     };
     let paths = AppPaths::discover()?;
     let store = ConfigStore::new(paths.config_file());
-    let config = store.load()?;
+    let mut config = store.load()?;
+    if smoke {
+        config.last_tab = koma_core::SidebarTab::Library;
+    }
     let result = Rc::new(Cell::new(None));
     let outcome = result.clone();
 
@@ -129,7 +132,7 @@ fn smoke_frame(
             window.remove_window();
             return;
         };
-        shell.update(cx, |shell, cx| shell.navigate(route, window, cx));
+        shell.update(cx, |shell, cx| shell.preview_route(route, cx));
         window.refresh();
         smoke_frame(shell, window, screenshots, completed, step + 1);
     };
