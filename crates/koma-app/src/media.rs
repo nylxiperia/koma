@@ -297,6 +297,20 @@ impl MediaWindow {
         window: &mut Window,
         cx: &mut Context<AppShell>,
     ) {
+        if self.reconcile_pages(context, mounted, prefetch, |tile| {
+            cx.drop_image(tile, Some(window));
+        }) {
+            self.start_jobs(cx);
+        }
+    }
+
+    fn reconcile_pages(
+        &mut self,
+        context: Option<(ComicId, ChapterId)>,
+        mounted: &[&PageLocation],
+        prefetch: &[&PageLocation],
+        release: impl FnMut(Arc<RenderImage>),
+    ) -> bool {
         let kind_matches = match (&self.kind, &context) {
             (Kind::Page(Some(active)), Some((comic, chapter))) => {
                 &active.0 == comic && &active.1 == chapter
@@ -315,10 +329,7 @@ impl MediaWindow {
                 .all(|(&a, b)| a == b)
         {
             self.refill_drawer();
-            if !self.pending.is_empty() {
-                self.start_jobs(cx);
-            }
-            return;
+            return !self.pending.is_empty();
         }
         if !self.thumb_order.is_empty() {
             let mounted_set: HashSet<&PageLocation> = mounted.iter().copied().collect();
@@ -328,9 +339,7 @@ impl MediaWindow {
             }
         }
         let kind = Kind::Page(context.map(Arc::new));
-        self.mount_window(kind.clone(), mounted, prefetch, |tile| {
-            cx.drop_image(tile, Some(window));
-        });
+        self.mount_window(kind.clone(), mounted, prefetch, release);
         self.enqueue(&kind, mounted, prefetch);
         self.last_mounted.clear();
         self.last_mounted.extend(mounted.iter().copied().cloned());
@@ -338,7 +347,7 @@ impl MediaWindow {
         self.last_prefetch.extend(prefetch.iter().copied().cloned());
         self.main_dirty = false;
         self.refill_drawer();
-        self.start_jobs(cx);
+        true
     }
 
     fn has_missing_thumbs(&self) -> bool {
@@ -403,8 +412,21 @@ impl MediaWindow {
         window: &mut Window,
         cx: &mut Context<AppShell>,
     ) {
+        if self.reconcile_reader_thumbnails(context, locations, |tile| {
+            cx.drop_image(tile, Some(window));
+        }) {
+            self.start_jobs(cx);
+        }
+    }
+
+    fn reconcile_reader_thumbnails(
+        &mut self,
+        context: Option<(ComicId, ChapterId)>,
+        locations: &[(&PageLocation, bool)],
+        release: impl FnMut(Arc<RenderImage>),
+    ) -> bool {
         if locations.is_empty() && self.thumb_mounted.is_empty() && self.thumb_order.is_empty() {
-            return;
+            return false;
         }
         self.thumb_visible = locations.iter().take_while(|(_, visible)| *visible).count();
         let targets = locations
@@ -414,11 +436,9 @@ impl MediaWindow {
         self.thumb_order = targets.iter().copied().cloned().collect();
         self.refill_thumbs = false;
         let kind = Kind::PageThumb(context.map(Arc::new));
-        self.mount(kind.clone(), &targets, |tile| {
-            cx.drop_image(tile, Some(window));
-        });
+        self.mount(kind.clone(), &targets, release);
         self.enqueue(&kind, &targets, &[]);
-        self.start_jobs(cx);
+        true
     }
 
     fn mount(
@@ -529,13 +549,19 @@ impl MediaWindow {
                 let succeeded_page = matches!(kind, Kind::Page(_)) && result.is_ok();
                 *slot = Some(result);
                 updated = true;
-                if succeeded_page
-                    && self.shares_page_context()
-                    && let Some(thumb @ Some(Err(_))) = self.thumb_mounted.get_mut(&location)
-                {
-                    // Clear an earlier transient drawer failure so once the full page
-                    // leaves the canvas, drawer refill can display the warmed thumbnail.
-                    *thumb = None;
+                if succeeded_page && self.shares_page_context() {
+                    let thumb_key = (self.thumb_kind.clone(), location.clone());
+                    if let Some(active) = self.loading.get(&thumb_key) {
+                        // Cancel any older in-flight thumbnail load so a stale failure
+                        // cannot poison the drawer slot after the full page succeeded.
+                        active.token.cancel();
+                    }
+                    self.pending.retain(|job| job.key != thumb_key);
+                    if let Some(thumb @ Some(Err(_))) = self.thumb_mounted.get_mut(&location) {
+                        // Clear an earlier transient drawer failure so once the full page
+                        // leaves the canvas, drawer refill can display the warmed thumbnail.
+                        *thumb = None;
+                    }
                 }
             }
         }

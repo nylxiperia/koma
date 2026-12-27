@@ -824,3 +824,881 @@ fn unmounted_remote_page_serves_cached_thumbnail_without_refetching() -> anyhow:
     assert!(matches!(media.get_thumb(&location), Some(Ok(_))));
     Ok(())
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ProbePage {
+    A = 0,
+    B = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ProbeLane {
+    Page = 0,
+    Thumb = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ProbeOutcome {
+    Ok,
+    Err,
+    CancelledOrPrefetchNone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ProbeAction {
+    OpenDrawer,
+    CloseDrawer,
+    ViewAWithPrefetchB,
+    ViewBWithPrefetchA,
+    ViewAOnly,
+    ViewBOnly,
+    InvalidateA,
+    Retry(ProbePage),
+    NextFrame,
+    Finish(ProbeLane, ProbePage, ProbeOutcome),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SlotTag {
+    Absent,
+    None,
+    Ok,
+    Err,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ThumbRecovery {
+    None,
+    OkNoStaleInFlight,
+    OkWithStaleInFlight,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MediaStateKey {
+    mounted: [SlotTag; 2],
+    thumb_mounted: [SlotTag; 2],
+    thumb_order: Vec<ProbePage>,
+    refill_thumbs: bool,
+    main_dirty: bool,
+    prefetched: [bool; 2],
+    cur_view: (Vec<ProbePage>, Vec<ProbePage>),
+    invalidated: Vec<(ProbeLane, ProbePage)>,
+    loading: Vec<(ProbeLane, ProbePage, bool, bool, bool, bool)>,
+    pending: Vec<(u8, usize, ProbeLane, ProbePage, bool)>,
+    thumb_recovery: [ThumbRecovery; 2],
+    err_used: u8,
+    invalidated_a: bool,
+}
+
+struct MediaScenario {
+    media: MediaWindow,
+    loc_a: PageLocation,
+    loc_b: PageLocation,
+    cur_view: (Vec<ProbePage>, Vec<ProbePage>),
+    thumb_gen: [u64; 2],
+    in_flight_thumb_gen: [Option<u64>; 2],
+    page_ok_thumb_gen: [Option<u64>; 2],
+    // Tracks whether an in-flight job ever ran with `should_render == false`,
+    // modeling the async race where a prefetch decides `None` before promotion.
+    saw_non_render: HashSet<(ProbeLane, ProbePage)>,
+    err_used: u8,
+    invalidated_a: bool,
+}
+
+impl MediaScenario {
+    fn new_viewing_b() -> Self {
+        let mut s = Self {
+            media: MediaWindow::new(16, None, None),
+            loc_a: PageLocation::LocalFile {
+                path: "a.png".into(),
+            },
+            loc_b: PageLocation::LocalFile {
+                path: "b.png".into(),
+            },
+            cur_view: (vec![], vec![]),
+            thumb_gen: [0; 2],
+            in_flight_thumb_gen: [None; 2],
+            page_ok_thumb_gen: [None; 2],
+            saw_non_render: HashSet::new(),
+            err_used: 0,
+            invalidated_a: false,
+        };
+        s.apply(ProbeAction::ViewBWithPrefetchA);
+        s
+    }
+
+    fn replay(trace: &[ProbeAction]) -> Self {
+        let mut s = Self::new_viewing_b();
+        for &act in trace {
+            s.apply(act);
+        }
+        s
+    }
+
+    fn loc(&self, p: ProbePage) -> &PageLocation {
+        match p {
+            ProbePage::A => &self.loc_a,
+            ProbePage::B => &self.loc_b,
+        }
+    }
+
+    fn page_id(&self, loc: &PageLocation) -> ProbePage {
+        if loc == &self.loc_a {
+            ProbePage::A
+        } else {
+            ProbePage::B
+        }
+    }
+
+    fn kind(lane: ProbeLane) -> Kind {
+        match lane {
+            ProbeLane::Page => Kind::Page(None),
+            ProbeLane::Thumb => Kind::PageThumb(None),
+        }
+    }
+
+    fn lane(kind: &Kind) -> ProbeLane {
+        if matches!(kind, Kind::PageThumb(_)) {
+            ProbeLane::Thumb
+        } else {
+            ProbeLane::Page
+        }
+    }
+
+    fn drive_pages(&mut self, mounted: &[ProbePage], prefetch: &[ProbePage]) {
+        let m: Vec<_> = mounted.iter().map(|&p| self.loc(p).clone()).collect();
+        let pf: Vec<_> = prefetch.iter().map(|&p| self.loc(p).clone()).collect();
+        let m_refs: Vec<_> = m.iter().collect();
+        let pf_refs: Vec<_> = pf.iter().collect();
+        if self.media.reconcile_pages(None, &m_refs, &pf_refs, drop) {
+            let _ = self.media.take_jobs();
+        }
+    }
+
+    fn drive_drawer(&mut self, open: bool) {
+        let loc_a = self.loc_a.clone();
+        let loc_b = self.loc_b.clone();
+        let locs: Vec<(&PageLocation, bool)> = if open {
+            vec![(&loc_a, true), (&loc_b, true)]
+        } else {
+            vec![]
+        };
+        if self.media.reconcile_reader_thumbnails(None, &locs, drop) {
+            let _ = self.media.take_jobs();
+        }
+    }
+
+    fn sync_observers(&mut self) {
+        for p in [ProbePage::A, ProbePage::B] {
+            let key = (Kind::PageThumb(None), self.loc(p).clone());
+            if self.media.loading.contains_key(&key) {
+                if self.in_flight_thumb_gen[p as usize].is_none() {
+                    self.thumb_gen[p as usize] += 1;
+                    self.in_flight_thumb_gen[p as usize] = Some(self.thumb_gen[p as usize]);
+                }
+            } else {
+                self.in_flight_thumb_gen[p as usize] = None;
+            }
+        }
+        let loc_a = &self.loc_a;
+        let loc_b = &self.loc_b;
+        let loading = &self.media.loading;
+        self.saw_non_render.retain(|&(lane, p)| {
+            let loc = match p {
+                ProbePage::A => loc_a,
+                ProbePage::B => loc_b,
+            };
+            loading.contains_key(&(Self::kind(lane), loc.clone()))
+        });
+        for ((k, l), job) in &self.media.loading {
+            if !job.should_render() {
+                self.saw_non_render.insert((Self::lane(k), self.page_id(l)));
+            }
+        }
+    }
+
+    fn apply(&mut self, action: ProbeAction) {
+        match action {
+            ProbeAction::OpenDrawer => self.drive_drawer(true),
+            ProbeAction::CloseDrawer => self.drive_drawer(false),
+            ProbeAction::ViewAWithPrefetchB => {
+                self.cur_view = (vec![ProbePage::A], vec![ProbePage::B]);
+                self.drive_pages(&[ProbePage::A], &[ProbePage::B]);
+            }
+            ProbeAction::ViewBWithPrefetchA => {
+                self.cur_view = (vec![ProbePage::B], vec![ProbePage::A]);
+                self.drive_pages(&[ProbePage::B], &[ProbePage::A]);
+            }
+            ProbeAction::ViewAOnly => {
+                self.cur_view = (vec![ProbePage::A], vec![]);
+                self.drive_pages(&[ProbePage::A], &[]);
+            }
+            ProbeAction::ViewBOnly => {
+                self.cur_view = (vec![ProbePage::B], vec![]);
+                self.drive_pages(&[ProbePage::B], &[]);
+            }
+            ProbeAction::InvalidateA => {
+                self.invalidated_a = true;
+                let _ = self.media.invalidate_local_dir(Path::new("a.png"));
+                self.page_ok_thumb_gen[ProbePage::A as usize] = None;
+                let (m, pf) = self.cur_view.clone();
+                self.drive_pages(&m, &pf);
+            }
+            ProbeAction::Retry(p) => {
+                let loc = self.loc(p).clone();
+                self.media.retry_image(&loc);
+                let (m, pf) = self.cur_view.clone();
+                self.drive_pages(&m, &pf);
+            }
+            ProbeAction::NextFrame => {
+                let (m, pf) = self.cur_view.clone();
+                self.drive_pages(&m, &pf);
+            }
+            ProbeAction::Finish(lane, p, outcome) => {
+                if outcome == ProbeOutcome::Err {
+                    self.err_used = self.err_used.saturating_add(1);
+                }
+                let kind = Self::kind(lane);
+                let loc = self.loc(p).clone();
+                let was_active = self
+                    .media
+                    .loading
+                    .get(&(kind.clone(), loc.clone()))
+                    .is_some_and(|j| !j.token.is_cancelled());
+                let finished_thumb_gen = if lane == ProbeLane::Thumb {
+                    self.in_flight_thumb_gen[p as usize].take()
+                } else {
+                    None
+                };
+                self.saw_non_render.remove(&(lane, p));
+                let res = match outcome {
+                    ProbeOutcome::Ok => Some(RenderedPage::new(&sample_image())),
+                    ProbeOutcome::Err => Some(Err("transient".into())),
+                    ProbeOutcome::CancelledOrPrefetchNone => None,
+                };
+                if lane == ProbeLane::Page
+                    && outcome == ProbeOutcome::Ok
+                    && was_active
+                    && self.media.kind == kind
+                    && self.media.mounted.contains_key(&loc)
+                {
+                    self.page_ok_thumb_gen[p as usize] = Some(self.thumb_gen[p as usize]);
+                }
+                if lane == ProbeLane::Thumb
+                    && outcome == ProbeOutcome::Err
+                    && was_active
+                    && let Some(ok_gen) = self.page_ok_thumb_gen[p as usize]
+                    && finished_thumb_gen.is_some_and(|g| g > ok_gen)
+                {
+                    self.page_ok_thumb_gen[p as usize] = None;
+                }
+                self.media.complete(kind, loc, res);
+                self.media.refill_drawer();
+                let _ = self.media.take_jobs();
+            }
+        }
+        self.sync_observers();
+    }
+
+    fn state_key(&self) -> MediaStateKey {
+        let slot_tag = |s: Option<&LoadResult>| match s {
+            None => SlotTag::Absent,
+            Some(None) => SlotTag::None,
+            Some(Some(Ok(_))) => SlotTag::Ok,
+            Some(Some(Err(_))) => SlotTag::Err,
+        };
+        let mut invalidated: Vec<_> = self
+            .media
+            .invalidated
+            .iter()
+            .map(|(k, l)| (Self::lane(k), self.page_id(l)))
+            .collect();
+        invalidated.sort();
+        let mut loading: Vec<_> = self
+            .media
+            .loading
+            .iter()
+            .map(|((k, l), j)| {
+                let lane = Self::lane(k);
+                let p = self.page_id(l);
+                (
+                    lane,
+                    p,
+                    j.token.is_cancelled(),
+                    j.should_render(),
+                    j.speculative.load(AtomicOrdering::Relaxed),
+                    self.saw_non_render.contains(&(lane, p)),
+                )
+            })
+            .collect();
+        loading.sort();
+        // Preserve exact dispatch order (priority + relative FIFO sequence).
+        let mut pending_raw: Vec<_> = self
+            .media
+            .pending
+            .iter()
+            .map(|j| {
+                (
+                    j.priority,
+                    j.seq,
+                    Self::lane(&j.key.0),
+                    self.page_id(&j.key.1),
+                    j.render,
+                )
+            })
+            .collect();
+        pending_raw.sort_by_key(|&(prio, seq, _, _, _)| (std::cmp::Reverse(prio), seq));
+        let pending = pending_raw
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (prio, _, lane, p, render))| (prio as u8, rank, lane, p, render))
+            .collect();
+        let thumb_recovery = [ProbePage::A, ProbePage::B].map(|p| {
+            match (self.page_ok_thumb_gen[p as usize], self.in_flight_thumb_gen[p as usize]) {
+                (None, _) => ThumbRecovery::None,
+                (Some(ok_g), Some(cur_g)) if cur_g <= ok_g => ThumbRecovery::OkWithStaleInFlight,
+                (Some(_), _) => ThumbRecovery::OkNoStaleInFlight,
+            }
+        });
+        MediaStateKey {
+            mounted: [
+                slot_tag(self.media.mounted.get(&self.loc_a)),
+                slot_tag(self.media.mounted.get(&self.loc_b)),
+            ],
+            thumb_mounted: [
+                slot_tag(self.media.thumb_mounted.get(&self.loc_a)),
+                slot_tag(self.media.thumb_mounted.get(&self.loc_b)),
+            ],
+            thumb_order: self
+                .media
+                .thumb_order
+                .iter()
+                .map(|l| self.page_id(l))
+                .collect(),
+            refill_thumbs: self.media.refill_thumbs,
+            main_dirty: self.media.main_dirty,
+            prefetched: [
+                self.media.prefetched.contains(&self.loc_a),
+                self.media.prefetched.contains(&self.loc_b),
+            ],
+            cur_view: self.cur_view.clone(),
+            invalidated,
+            loading,
+            pending,
+            thumb_recovery,
+            err_used: self.err_used,
+            invalidated_a: self.invalidated_a,
+        }
+    }
+
+    fn legal_actions(&self) -> Vec<ProbeAction> {
+        let mut nexts = Vec::new();
+        if self.media.thumb_order.is_empty() {
+            nexts.push(ProbeAction::OpenDrawer);
+        } else {
+            nexts.push(ProbeAction::CloseDrawer);
+        }
+        nexts.push(ProbeAction::ViewAWithPrefetchB);
+        nexts.push(ProbeAction::ViewBWithPrefetchA);
+        nexts.push(ProbeAction::ViewAOnly);
+        nexts.push(ProbeAction::ViewBOnly);
+        if !self.invalidated_a
+            && (self.media.mounted.contains_key(&self.loc_a)
+                || self.media.thumb_mounted.contains_key(&self.loc_a))
+        {
+            nexts.push(ProbeAction::InvalidateA);
+        }
+        for p in [ProbePage::A, ProbePage::B] {
+            if matches!(self.media.mounted.get(self.loc(p)), Some(Some(Err(_)))) {
+                nexts.push(ProbeAction::Retry(p));
+            }
+        }
+        let mut in_flight: Vec<_> = self
+            .media
+            .loading
+            .iter()
+            .map(|((k, l), j)| {
+                let lane = Self::lane(k);
+                let p = self.page_id(l);
+                (
+                    lane,
+                    p,
+                    j.token.is_cancelled(),
+                    j.should_render(),
+                    self.saw_non_render.contains(&(lane, p)),
+                )
+            })
+            .collect();
+        in_flight.sort_by_key(|&(l, p, _, _, _)| (l, p));
+        for (lane, p, cancelled, should_render, saw_non_render) in in_flight {
+            if cancelled || !should_render {
+                nexts.push(ProbeAction::Finish(
+                    lane,
+                    p,
+                    ProbeOutcome::CancelledOrPrefetchNone,
+                ));
+            } else {
+                nexts.push(ProbeAction::Finish(lane, p, ProbeOutcome::Ok));
+                if self.err_used == 0 {
+                    nexts.push(ProbeAction::Finish(lane, p, ProbeOutcome::Err));
+                }
+                if saw_non_render {
+                    nexts.push(ProbeAction::Finish(
+                        lane,
+                        p,
+                        ProbeOutcome::CancelledOrPrefetchNone,
+                    ));
+                }
+            }
+        }
+        nexts
+    }
+
+    fn assert_immediate_invariants(&self, trace: &[ProbeAction]) {
+        let mut pend_keys = HashSet::new();
+        for job in &self.media.pending {
+            assert!(
+                pend_keys.insert(&job.key),
+                "duplicate pending key {:?} on {trace:?}",
+                job.key
+            );
+            assert!(
+                !self.media.loading.contains_key(&job.key),
+                "key {:?} in both pending and loading on {trace:?}",
+                job.key
+            );
+        }
+        for p in [ProbePage::A, ProbePage::B] {
+            assert!(
+                !(matches!(self.media.mounted.get(self.loc(p)), Some(Some(Ok(_))))
+                    && matches!(self.media.thumb_mounted.get(self.loc(p)), Some(Some(Err(_))))),
+                "stale thumb error alongside Ok page {p:?} on {trace:?}"
+            );
+        }
+    }
+
+    /// Deterministically drain all in-flight and queued jobs under sorted-key
+    /// completion order, including any work re-triggered by a final frame pass.
+    fn drain_deterministically(&mut self, max_steps: usize) -> Vec<ProbeAction> {
+        let mut applied = Vec::new();
+        let mut frame_checked = false;
+        while applied.len() < max_steps {
+            let next_job = self
+                .media
+                .loading
+                .iter()
+                .map(|((k, l), j)| {
+                    (
+                        Self::lane(k),
+                        self.page_id(l),
+                        j.token.is_cancelled(),
+                        j.should_render(),
+                    )
+                })
+                .min_by_key(|&(lane, p, _, _)| (lane, p));
+            if let Some((lane, p, cancelled, should_render)) = next_job {
+                frame_checked = false;
+                let outcome = if cancelled || !should_render {
+                    ProbeOutcome::CancelledOrPrefetchNone
+                } else {
+                    ProbeOutcome::Ok
+                };
+                let act = ProbeAction::Finish(lane, p, outcome);
+                self.apply(act);
+                applied.push(act);
+            } else if !self.media.pending.is_empty() || !frame_checked {
+                frame_checked = true;
+                self.apply(ProbeAction::NextFrame);
+                applied.push(ProbeAction::NextFrame);
+            } else {
+                break;
+            }
+        }
+        applied
+    }
+
+    fn assert_quiescent_invariants(&mut self, prefix: &[ProbeAction]) {
+        let drain_steps = self.drain_deterministically(24);
+        assert!(
+            self.media.loading.is_empty() && self.media.pending.is_empty(),
+            "drain did not reach quiescence (loading={}, pending={}) on prefix={prefix:?}, drain={drain_steps:?}",
+            self.media.loading.len(),
+            self.media.pending.len()
+        );
+        for &p in &self.cur_view.0 {
+            assert!(
+                matches!(self.media.mounted.get(self.loc(p)), Some(Some(_))),
+                "mounted page {p:?} missing or stranded at None after drain on prefix={prefix:?}, drain={drain_steps:?}"
+            );
+        }
+        if !self.media.thumb_order.is_empty() {
+            for p in [ProbePage::A, ProbePage::B] {
+                assert!(
+                    self.media.get_thumb(self.loc(p)).is_some(),
+                    "drawer thumb {p:?} stranded at None after drain on prefix={prefix:?}, drain={drain_steps:?}"
+                );
+                if self.page_ok_thumb_gen[p as usize].is_some()
+                    && !self.media.mounted.contains_key(self.loc(p))
+                {
+                    assert!(
+                        matches!(self.media.get_thumb(self.loc(p)), Some(Ok(_))),
+                        "drawer thumb {p:?} poisoned by stale failure after page succeeded on prefix={prefix:?}, drain={drain_steps:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn stale_thumbnail_interleavings_and_context_boundaries() {
+    // 1. Minimal 4-step witness (I3b): stale thumb fails while full page is already Ok.
+    let w4 = [
+        ProbeAction::OpenDrawer,
+        ProbeAction::ViewAWithPrefetchB,
+        ProbeAction::Finish(ProbeLane::Page, ProbePage::A, ProbeOutcome::Ok),
+        ProbeAction::Finish(ProbeLane::Thumb, ProbePage::A, ProbeOutcome::Err),
+    ];
+    let mut s = MediaScenario::replay(&w4);
+    assert!(
+        !matches!(s.media.thumb_mounted.get(&s.loc_a), Some(Some(Err(_)))),
+        "4-step witness poisoned thumb_mounted[A] alongside Ok page"
+    );
+    s.apply(ProbeAction::ViewBWithPrefetchA);
+    s.assert_quiescent_invariants(&w4);
+    assert!(matches!(s.media.get_thumb(&s.loc_a), Some(Ok(_))));
+
+    // 2. Minimal 5-step witness (I3): user leaves A before stale thumb returns Err.
+    let w5 = [
+        ProbeAction::OpenDrawer,
+        ProbeAction::ViewAWithPrefetchB,
+        ProbeAction::Finish(ProbeLane::Page, ProbePage::A, ProbeOutcome::Ok),
+        ProbeAction::ViewBWithPrefetchA,
+        ProbeAction::Finish(ProbeLane::Thumb, ProbePage::A, ProbeOutcome::Err),
+    ];
+    let mut s = MediaScenario::replay(&w5);
+    s.assert_quiescent_invariants(&w5);
+    assert!(matches!(s.media.get_thumb(&s.loc_a), Some(Ok(_))));
+
+    // 3. Stale thumbnail sitting in `pending` (not yet started) is evicted on page success.
+    let mut media = MediaWindow::new(16, None, None);
+    let pages: Vec<_> = (0..5)
+        .map(|i| PageLocation::LocalFile {
+            path: format!("p{i}.png"),
+        })
+        .collect();
+    let thumb_locs: Vec<_> = pages.iter().map(|p| (p, true)).collect();
+    assert!(media.reconcile_reader_thumbnails(None, &thumb_locs, drop));
+    assert_eq!(media.take_jobs().len(), 3); // p0, p1, p2 active; p3, p4 queued in pending
+    assert!(
+        media
+            .pending
+            .iter()
+            .any(|j| j.key == (Kind::PageThumb(None), pages[3].clone()))
+    );
+    assert!(media.reconcile_pages(None, &[&pages[3]], &[], drop));
+    assert_eq!(media.take_jobs().len(), 1); // takes 4th slot for Page(p3)
+    media.complete(
+        Kind::Page(None),
+        pages[3].clone(),
+        Some(RenderedPage::new(&sample_image())),
+    );
+    assert!(
+        !media
+            .pending
+            .iter()
+            .any(|j| j.key == (Kind::PageThumb(None), pages[3].clone())),
+        "pending thumbnail for succeeded page should be evicted"
+    );
+
+    // 4. Distinct chapter contexts sharing an identical URL do not cancel each other.
+    let mut media = MediaWindow::new(16, None, None);
+    let shared = PageLocation::RemoteUrl {
+        source_id: koma_core::SourceId("demo".into()),
+        url: "https://demo/shared".into(),
+    };
+    let ch1 = (
+        ComicId {
+            source_id: koma_core::SourceId("demo".into()),
+            raw_id: "book".into(),
+        },
+        ChapterId("ch1".into()),
+    );
+    let ch2 = (ch1.0.clone(), ChapterId("ch2".into()));
+    assert!(media.reconcile_reader_thumbnails(Some(ch1), &[(&shared, true)], drop));
+    assert_eq!(media.take_jobs().len(), 1);
+    let thumb_ch1 = media.loading[&(Kind::PageThumb(Some(Arc::new((
+        ch2.0.clone(),
+        ChapterId("ch1".into()),
+    )))), shared.clone())]
+        .clone();
+    assert!(media.reconcile_pages(Some(ch2.clone()), &[&shared], &[], drop));
+    assert_eq!(media.take_jobs().len(), 1);
+    media.complete(
+        Kind::Page(Some(Arc::new(ch2))),
+        shared,
+        Some(RenderedPage::new(&sample_image())),
+    );
+    assert!(
+        !thumb_ch1.token.is_cancelled(),
+        "different chapter context must not cancel unrelated thumbnail"
+    );
+
+    // 5. A genuinely fresh thumbnail started AFTER page success preserves its own Err.
+    let mut s = MediaScenario::replay(&[
+        ProbeAction::OpenDrawer,
+        ProbeAction::Finish(ProbeLane::Page, ProbePage::B, ProbeOutcome::Ok),
+        ProbeAction::ViewAWithPrefetchB,
+    ]);
+    assert!(
+        s.media
+            .loading
+            .get(&(Kind::PageThumb(None), s.loc_b.clone()))
+            .is_some_and(|j| !j.token.is_cancelled())
+    );
+    s.apply(ProbeAction::Finish(
+        ProbeLane::Thumb,
+        ProbePage::B,
+        ProbeOutcome::Err,
+    ));
+    assert!(matches!(s.media.get_thumb(&s.loc_b), Some(Err(_))));
+}
+
+#[test]
+fn prefetch_promotion_late_none_reschedules_visible_page() {
+    // Prefetch A starts with should_render=false, decides None before UI promotes A to visible,
+    // then delivers None after promotion: MediaWindow must immediately reschedule A as ActivePage.
+    let mut s = MediaScenario::new_viewing_b();
+    assert!(s.saw_non_render.contains(&(ProbeLane::Page, ProbePage::A)));
+    s.apply(ProbeAction::ViewAOnly);
+    assert!(
+        s.media
+            .loading
+            .get(&(Kind::Page(None), s.loc_a.clone()))
+            .is_some_and(|j| j.should_render() && !j.token.is_cancelled())
+    );
+    s.apply(ProbeAction::Finish(
+        ProbeLane::Page,
+        ProbePage::A,
+        ProbeOutcome::CancelledOrPrefetchNone,
+    ));
+    assert!(
+        s.media
+            .loading
+            .contains_key(&(Kind::Page(None), s.loc_a.clone())),
+        "visible page must be rescheduled after late prefetch None"
+    );
+    s.assert_quiescent_invariants(&[
+        ProbeAction::ViewAOnly,
+        ProbeAction::Finish(
+            ProbeLane::Page,
+            ProbePage::A,
+            ProbeOutcome::CancelledOrPrefetchNone,
+        ),
+    ]);
+    assert!(matches!(s.media.get(&s.loc_a), Some(Ok(_))));
+}
+
+#[test]
+fn multi_page_saturation_respects_slot_and_priority_limits() {
+    let mut media = MediaWindow::new(16, None, None);
+    let pages: Vec<_> = (0..6)
+        .map(|i| PageLocation::LocalFile {
+            path: format!("sat_{i}.png"),
+        })
+        .collect();
+    let drawer: Vec<_> = pages.iter().enumerate().map(|(i, p)| (p, i < 3)).collect();
+    assert!(media.reconcile_reader_thumbnails(None, &drawer, drop));
+    let _ = media.take_jobs();
+    assert!(media.reconcile_pages(None, &[&pages[0]], &[&pages[1], &pages[2], &pages[3], &pages[4]], drop));
+    let _ = media.take_jobs();
+
+    let assert_limits = |media: &MediaWindow| {
+        let mut active = 0usize;
+        let mut thumbs = 0usize;
+        let mut speculative = 0usize;
+        for ((kind, _), job) in &media.loading {
+            if !job.token.is_cancelled() {
+                active += 1;
+                thumbs += usize::from(matches!(kind, Kind::PageThumb(_)));
+                speculative += usize::from(job.speculative.load(AtomicOrdering::Relaxed));
+            }
+        }
+        assert!(active <= 4, "active={active} exceeded VIEW_LIMIT");
+        assert!(thumbs <= 3, "thumbs={thumbs} exceeded VIEW_LIMIT-1");
+        assert!(
+            speculative <= 3,
+            "speculative={speculative} exceeded VIEW_LIMIT-1"
+        );
+        assert!(media.loading.len() + media.retired_loads <= 12);
+    };
+
+    assert_limits(&media);
+    // Scroll across pages and drain deterministically, checking limits on every transition.
+    for focus in [1usize, 4, 2, 5] {
+        let pref: Vec<_> = (0..6)
+            .filter(|&i| i != focus && i.abs_diff(focus) <= 2)
+            .map(|i| &pages[i])
+            .collect();
+        if media.reconcile_pages(None, &[&pages[focus]], &pref, drop) {
+            let _ = media.take_jobs();
+        }
+        assert_limits(&media);
+        // Complete one deterministic in-flight job if any.
+        let next = media
+            .loading
+            .iter()
+            .map(|((k, l), j)| {
+                (
+                    matches!(k, Kind::PageThumb(_)),
+                    l.clone(),
+                    k.clone(),
+                    j.token.is_cancelled(),
+                    j.should_render(),
+                )
+            })
+            .min_by(|a, b| (a.0, format!("{:?}", a.1)).cmp(&(b.0, format!("{:?}", b.1))));
+        if let Some((_, loc, kind, cancelled, render)) = next {
+            let res = if cancelled || !render {
+                None
+            } else {
+                Some(RenderedPage::new(&sample_image()))
+            };
+            media.complete(kind, loc, res);
+            media.refill_drawer();
+            let _ = media.take_jobs();
+            assert_limits(&media);
+        }
+    }
+    // Drain all remaining work deterministically.
+    for _ in 0..40 {
+        let next = media
+            .loading
+            .iter()
+            .map(|((k, l), j)| {
+                (
+                    matches!(k, Kind::PageThumb(_)),
+                    l.clone(),
+                    k.clone(),
+                    j.token.is_cancelled(),
+                    j.should_render(),
+                )
+            })
+            .min_by(|a, b| (a.0, format!("{:?}", a.1)).cmp(&(b.0, format!("{:?}", b.1))));
+        if let Some((_, loc, kind, cancelled, render)) = next {
+            let res = if cancelled || !render {
+                None
+            } else {
+                Some(RenderedPage::new(&sample_image()))
+            };
+            media.complete(kind, loc, res);
+            media.refill_drawer();
+            let _ = media.take_jobs();
+            assert_limits(&media);
+        } else {
+            break;
+        }
+    }
+    assert!(media.loading.is_empty() && media.pending.is_empty());
+    assert!(matches!(media.get(&pages[5]), Some(Ok(_))));
+    for p in &pages {
+        assert!(matches!(media.get_thumb(p), Some(Ok(_))));
+    }
+}
+
+#[test]
+fn media_state_key_prevents_false_merges_and_matches_unpruned_walk() {
+    use std::collections::VecDeque;
+
+    // 1. Explicit regression for Codex's prefetched false-merge witness:
+    // S0 (initial ViewBWithPrefetchA, prefetched={A}) vs S1 (ViewAWithPrefetchB -> ViewBWithPrefetchA, prefetched={}).
+    let s0 = MediaScenario::replay(&[]);
+    let s1 = MediaScenario::replay(&[
+        ProbeAction::ViewAWithPrefetchB,
+        ProbeAction::ViewBWithPrefetchA,
+    ]);
+    assert_ne!(
+        s0.state_key(),
+        s1.state_key(),
+        "StateKey must distinguish prefetched sets"
+    );
+    let suffix = [
+        ProbeAction::Finish(
+            ProbeLane::Page,
+            ProbePage::A,
+            ProbeOutcome::CancelledOrPrefetchNone,
+        ),
+        ProbeAction::Finish(ProbeLane::Page, ProbePage::B, ProbeOutcome::Err),
+        ProbeAction::Retry(ProbePage::B),
+    ];
+    let mut a0 = MediaScenario::replay(&[]);
+    let mut a1 = MediaScenario::replay(&[
+        ProbeAction::ViewAWithPrefetchB,
+        ProbeAction::ViewBWithPrefetchA,
+    ]);
+    for act in suffix {
+        a0.apply(act);
+        a1.apply(act);
+    }
+    assert_ne!(
+        a0.media.loading.contains_key(&(Kind::Page(None), a0.loc_a.clone())),
+        a1.media.loading.contains_key(&(Kind::Page(None), a1.loc_a.clone())),
+        "S0 and S1 genuinely diverge on suffix and must never be merged"
+    );
+
+    // 2. Depth-3 unpruned differential audit: any two distinct paths with identical StateKey
+    // must expose identical legal next-action sets and identical immediate observables.
+    let mut seen: HashMap<MediaStateKey, (Vec<ProbeAction>, Vec<ProbeAction>)> = HashMap::new();
+    let mut queue: VecDeque<Vec<ProbeAction>> = VecDeque::new();
+    queue.push_back(Vec::new());
+    while let Some(trace) = queue.pop_front() {
+        let s = MediaScenario::replay(&trace);
+        let key = s.state_key();
+        let legal = s.legal_actions();
+        if let Some((first_trace, first_legal)) = seen.get(&key) {
+            assert_eq!(
+                first_legal, &legal,
+                "StateKey false merge between {first_trace:?} and {trace:?}"
+            );
+        } else {
+            seen.insert(key, (trace.clone(), legal.clone()));
+        }
+        if trace.len() < 3 {
+            for act in legal {
+                let mut next = trace.clone();
+                next.push(act);
+                queue.push_back(next);
+            }
+        }
+    }
+}
+
+#[test]
+fn media_bounded_bfs_interleaving_invariants_hold() {
+    use std::collections::VecDeque;
+
+    let mut visited: HashSet<MediaStateKey> = HashSet::new();
+    let mut queue: VecDeque<Vec<ProbeAction>> = VecDeque::new();
+    queue.push_back(Vec::new());
+
+    let max_depth = 5;
+    while let Some(trace) = queue.pop_front() {
+        let mut s = MediaScenario::replay(&trace);
+        if !visited.insert(s.state_key()) {
+            continue;
+        }
+        s.assert_immediate_invariants(&trace);
+        let nexts = if trace.len() < max_depth {
+            s.legal_actions()
+        } else {
+            Vec::new()
+        };
+        // Reuse the same MediaScenario instance for quiescence drain (no double replay).
+        s.assert_quiescent_invariants(&trace);
+        for act in nexts {
+            let mut next = trace.clone();
+            next.push(act);
+            queue.push_back(next);
+        }
+    }
+}
