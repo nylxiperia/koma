@@ -246,7 +246,6 @@ impl Listing {
                 order: chapters.len(),
                 page_count: Some(listing.images.len()),
                 group: None,
-                is_downloaded: true,
             });
         };
 

@@ -56,10 +56,20 @@ fn failed_compensation_rebuilds_live_index_from_committed_rows() -> TestResult {
 fn directory_lock_lasts_until_actor_shutdown() -> TestResult {
     let dir = tempfile::tempdir()?;
     let first = DiskCache::open(dir.path(), 10)?;
+    let staging = dir.path().join("staging");
+    let mut pending = NamedTempFile::new_in(&staging)?;
+    pending.write_all(b"partial")?;
+    let (file, orphan) = pending.keep()?;
+    drop(file);
+    first.clear()?;
     assert!(matches!(DiskCache::open(dir.path(), 10),
         Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::WouldBlock));
+    assert_eq!(fs::read(&orphan)?, b"partial");
     drop(first);
-    DiskCache::open(dir.path(), 10)?;
+    let reopened = DiskCache::open(dir.path(), 10)?;
+    assert_eq!(fs::read_dir(staging)?.count(), 0);
+    reopened.put("page", b"ok")?;
+    assert_eq!(reopened.get("page").as_deref(), Some(b"ok".as_slice()));
     Ok(())
 }
 
@@ -346,7 +356,7 @@ fn failed_put_rolls_back_touches_and_keeps_them_for_retry() -> TestResult {
         blobs: dir.path().join("blobs"),
         index,
         touches: HashMap::from([(digest, 42)]),
-        _lock: fs::File::open(dir.path().join("cache.lock"))?,
+        _lock: ProcessLock::acquire(&dir.path().join("cache.lock"), "busy")?,
     };
     actor.reconcile()?;
     let file = NamedTempFile::new_in(dir.path())?;

@@ -5,7 +5,7 @@ use koma_storage::{LibraryDb, downloads::DownloadStore};
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn list_backdrops_absorb_outside_clicks(cx: &mut gpui::TestAppContext) {
-    use crate::views::{dropdown::DropdownKind, mode_picker::ModeMenu};
+    use crate::views::dropdown::DropdownKind;
     use gpui::{Modifiers, MouseButton, point};
     let Ok(root) = tempfile::tempdir() else {
         panic!("temp directory")
@@ -25,7 +25,7 @@ fn list_backdrops_absorb_outside_clicks(cx: &mut gpui::TestAppContext) {
     let modifiers = Modifiers::none();
     for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
         shell.update(cx, |s, cx| {
-            s.dropdown.open = Some(DropdownKind::Style);
+            s.popover = crate::views::shell::ActivePopover::Dropdown(DropdownKind::Style);
             cx.notify();
         });
         cx.run_until_parked();
@@ -33,7 +33,7 @@ fn list_backdrops_absorb_outside_clicks(cx: &mut gpui::TestAppContext) {
         cx.simulate_mouse_down(sidebar, button, modifiers);
         cx.simulate_mouse_up(sidebar, button, modifiers);
         shell.read_with(cx, |s, _| {
-            assert!(s.dropdown.open.is_none());
+            assert!(!s.popover.is_open());
             assert!(!s.config.sidebar_collapsed);
         });
     }
@@ -50,13 +50,13 @@ fn list_backdrops_absorb_outside_clicks(cx: &mut gpui::TestAppContext) {
         panic!("main panel")
     };
     cx.simulate_event(wheel(main.center()));
-    assert!(shell.read_with(cx, |s, _| s.mode_menu == ModeMenu::Closed));
+    assert!(shell.read_with(cx, |s, _| !s.popover.is_open()));
     cx.simulate_click(mode.center(), modifiers);
     cx.simulate_click(main.origin + point(px(28.), px(45.)), modifiers);
     assert!(cx.debug_bounds("continuous-menu").is_some());
     cx.simulate_click(sidebar, modifiers);
     shell.read_with(cx, |s, _| {
-        assert!(s.mode_menu == ModeMenu::Closed);
+        assert!(!s.popover.is_open());
         assert!(!s.config.sidebar_collapsed);
     });
     cx.simulate_click(mode.center(), modifiers);
@@ -66,7 +66,7 @@ fn list_backdrops_absorb_outside_clicks(cx: &mut gpui::TestAppContext) {
     };
     cx.simulate_click(side.origin + point(px(24.), px(18.)), modifiers);
     shell.read_with(cx, |s, _| {
-        assert!(s.mode_menu == ModeMenu::Closed);
+        assert!(!s.popover.is_open());
         assert_eq!(
             s.config.default_reading_mode,
             ReadingMode::HorizontalContinuous
@@ -80,14 +80,14 @@ fn list_backdrops_absorb_outside_clicks(cx: &mut gpui::TestAppContext) {
         panic!("font panel")
     };
     cx.simulate_click(panel.origin + point(px(20.), px(18.)), modifiers);
-    assert!(shell.read_with(cx, |s, _| s.settings.picker_open()));
+    assert!(shell.read_with(cx, |s, _| matches!(s.popover, ActivePopover::Font(_))));
     cx.simulate_click(sidebar, modifiers);
     shell.read_with(cx, |s, _| {
-        assert!(!s.settings.picker_open());
+        assert!(!matches!(s.popover, ActivePopover::Font(_)));
         assert!(!s.config.sidebar_collapsed);
     });
     shell.update(cx, |s, cx| {
-        s.dropdown.open = Some(DropdownKind::Style);
+        s.popover = crate::views::shell::ActivePopover::Dropdown(DropdownKind::Style);
         s.context_menu = ui::ContextMenu::new(point(px(600.), px(300.)))
             .item("test", |_, _, _| panic!("unexpected action"));
         cx.notify();
@@ -98,7 +98,7 @@ fn list_backdrops_absorb_outside_clicks(cx: &mut gpui::TestAppContext) {
     };
     cx.simulate_click(menu.origin + point(px(12.), px(45.)), modifiers);
     shell.read_with(cx, |s, _| {
-        assert!(!s.context_menu.is_open() && s.dropdown.open.is_none());
+        assert!(!s.context_menu.is_open() && !s.popover.is_open());
         assert_eq!(s.config.theme_style, koma_core::ThemeStyle::Monochrome);
     });
     // Exercise the real stacked catalog menu and its destructive confirmation.
@@ -109,7 +109,7 @@ fn list_backdrops_absorb_outside_clicks(cx: &mut gpui::TestAppContext) {
             url: "https://demo/index.json".into(),
         });
         s.show_catalog(cx);
-        s.dropdown.open = Some(DropdownKind::Catalog);
+        s.popover = crate::views::shell::ActivePopover::Dropdown(DropdownKind::Catalog);
         cx.notify();
     });
     cx.run_until_parked();
@@ -125,7 +125,7 @@ fn list_backdrops_absorb_outside_clicks(cx: &mut gpui::TestAppContext) {
     cx.simulate_event(wheel(context.center()));
     assert!(shell.read_with(cx, |s, _| !s.context_menu.is_open()));
     shell.update(cx, |s, cx| {
-        s.dropdown.open = Some(DropdownKind::Catalog);
+        s.popover = crate::views::shell::ActivePopover::Dropdown(DropdownKind::Catalog);
         cx.notify();
     });
     cx.run_until_parked();
@@ -134,15 +134,15 @@ fn list_backdrops_absorb_outside_clicks(cx: &mut gpui::TestAppContext) {
     cx.simulate_click(context.center(), modifiers);
     shell.read_with(cx, |s, _| {
         assert!(matches!(
-            s.dialog,
+            s.dialog.current(),
             Some(crate::views::dialogs::Dialog::DeleteCatalog { .. })
         ));
-        assert!(!s.context_menu.is_open() && s.dropdown.open.is_none());
+        assert!(!s.context_menu.is_open() && !s.popover.is_open());
     });
     cx.simulate_keystrokes("escape");
     for scroll in [true, false] {
         shell.update(cx, |s, cx| {
-            s.dropdown.open = Some(DropdownKind::Catalog);
+            s.popover = crate::views::shell::ActivePopover::Dropdown(DropdownKind::Catalog);
             cx.notify();
         });
         cx.run_until_parked();
@@ -155,7 +155,8 @@ fn list_backdrops_absorb_outside_clicks(cx: &mut gpui::TestAppContext) {
         } else {
             cx.simulate_keystrokes("escape");
         }
-        assert!(shell.read_with(cx, |s, _| s.dropdown.open.is_none() && s.dialog.is_none()));
+        assert!(shell.read_with(cx, |s, _| !s.popover.is_open()
+            && s.dialog.current().is_none()));
     }
     // A normal click on the exact same control must work after dismissal.
     cx.simulate_click(sidebar, modifiers);
@@ -387,23 +388,21 @@ fn partial_download_preserves_progress_and_opens_explicitly_after_source_init_fa
                     OpenTarget::Browse,
                 ] {
                     s.load_detail(comic_id.clone(), target.clone(), cx);
-                    assert!(s.opening.is_none());
+                    assert!(s.open.take_task().is_none());
                     assert!(
-                        s.waiting_for_source
-                            .as_ref()
-                            .is_some_and(|(_, t)| *t == target)
+                        matches!(&s.open.state, crate::views::detail::OpenState::WaitingForSource {target:t,..} if *t == target)
                     );
                 }
                 s.explore.restoring.clear();
-                s.load_detail(comic_id.clone(), OpenTarget::Browse, cx);
-                s.opening.take()
+                s.settle_source_open(cx);
+                s.open.take_task()
             });
             if let Some(fallback) = fallback {
                 fallback.await;
             }
             let opening = shell.update(cx, |s, cx| {
                 assert_eq!(s.history.current(), &Route::ComicDetail(comic_id.clone()));
-                assert!(s.reader.is_none() && s.opening.is_none());
+                assert!(s.reader.is_none() && s.open_status().is_none());
                 assert_eq!(s.reading_progress.get(&comic_id), Some(&saved));
                 s.history.navigate(Route::Downloads);
                 s.load_route(cx);
@@ -412,7 +411,7 @@ fn partial_download_preserves_progress_and_opens_explicitly_after_source_init_fa
                     chapter_id,
                 });
                 s.load_route(cx);
-                s.opening.take()
+                s.open.take_task()
             });
             if let Some(opening) = opening {
                 opening.await;
@@ -438,11 +437,12 @@ fn partial_download_preserves_progress_and_opens_explicitly_after_source_init_fa
                     s.config.default_reading_mode,
                     ReadingMode::HorizontalContinuous
                 );
-                assert!(
-                    s.detail
-                        .as_ref()
-                        .is_some_and(|d| d.summary.title == "Book" && d.chapters[0].is_downloaded)
-                );
+                assert!(s.detail.as_ref().is_some_and(|d| {
+                    d.summary.title == "Book"
+                        && s.downloads
+                            .as_ref()
+                            .is_some_and(|m| m.is_downloaded(&d.summary.id, &d.chapters[0].id))
+                }));
                 s.take_pending_saves(cx)
             });
             pending.await;
@@ -462,4 +462,36 @@ fn partial_download_preserves_progress_and_opens_explicitly_after_source_init_fa
     drop(db);
     std::fs::remove_dir_all(root)?;
     Ok(())
+}
+
+#[gpui::test]
+fn explorer_validation_errors_reach_the_shell_without_launching(cx: &mut gpui::TestAppContext) {
+    let Ok(root) = tempfile::tempdir() else {
+        panic!("temp directory")
+    };
+    let paths = AppPaths::under_root(root.path());
+    let shell = cx.new(|cx| {
+        let mut s = AppShell::new(
+            AppConfig::default(),
+            ConfigStore::new(paths.config_file()),
+            &paths,
+            cx,
+        );
+        s.persistence.pending = None;
+        s
+    });
+    let missing = root.path().join("not-created");
+    shell.update(cx, |_, cx| {
+        AppShell::open_in_explorer(move || Ok(missing), true, cx);
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert!(
+            s.toast
+                .message
+                .as_ref()
+                .is_some_and(|m| m.contains("无法在资源管理器中打开"))
+        );
+    });
+    assert!(!root.path().join("not-created").exists());
 }

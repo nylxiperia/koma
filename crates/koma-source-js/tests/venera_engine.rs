@@ -25,6 +25,7 @@ struct Store {
     data: Values,
     settings: Values,
     failing: bool,
+    allow_cookie_read: bool,
     reject_cookie_delete: bool,
 }
 
@@ -44,6 +45,9 @@ impl Store {
 
 impl SourceStateStore for Store {
     fn load_data(&self, s: &str, k: &str) -> CoreResult<Option<Value>> {
+        if self.allow_cookie_read && k == koma_core::COOKIE_STORE_KEY {
+            return Ok(None);
+        }
         Ok(self.values(&self.data)?.get(&(s.into(), k.into())).cloned())
     }
     fn save_data(&self, s: &str, k: &str, v: &Value) -> CoreResult<()> {
@@ -244,6 +248,16 @@ class Demo extends ComicSource {
 }
 "#;
 
+async fn wait_for_store_release(store: &Arc<Store>) -> Result {
+    timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(store) != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn synthetic_source() -> Result {
     let server = Server::start().await?;
@@ -308,16 +322,17 @@ async fn synthetic_source() -> Result {
         image::load_from_memory(&thumb)?.to_rgba8().get_pixel(0, 0)[0],
         0
     );
-    let requests = server.requests.lock().map_err(|_| "requests")?;
-    assert_eq!(requests[0].headers["cookie"], "fromJS=1");
-    assert_eq!(requests[1].headers["x-chapter"], "ab");
-    assert_eq!(requests[1].method, "POST");
-    assert_eq!(requests[1].body, b"body");
-    assert_eq!(requests[2].headers["x-thumb"], "1");
-    assert!(!requests[2].headers.contains_key("cookie"));
+    {
+        let requests = server.requests.lock().map_err(|_| "requests")?;
+        assert_eq!(requests[0].headers["cookie"], "fromJS=1");
+        assert_eq!(requests[1].headers["x-chapter"], "ab");
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].body, b"body");
+        assert_eq!(requests[2].headers["x-thumb"], "1");
+        assert!(!requests[2].headers.contains_key("cookie"));
+    }
     drop(source);
-    assert_eq!(Arc::strong_count(&store), 1);
-    Ok(())
+    wait_for_store_release(&store).await
 }
 
 #[tokio::test]
@@ -363,8 +378,7 @@ async fn async_init_errors_and_shutdown() -> Result {
     let start = std::time::Instant::now();
     drop(clone);
     assert!(start.elapsed() < Duration::from_secs(2));
-    assert_eq!(Arc::strong_count(&store), 1);
-    Ok(())
+    wait_for_store_release(&store).await
 }
 
 #[tokio::test]
@@ -446,10 +460,26 @@ async fn source_state_errors_reach_callers() -> Result {
             remove:{callback:()=>this.deleteData("k")},
             load:{callback:()=>this.loadSetting("k")},
             save:{callback:()=>this.saveSetting("k",true)},
-            clear:{callback:()=>__clear_all_cookies()},
+            clear:{callback:()=>sendMessage({method:"cookie",function:"clear_all"})},
             login:{callback:()=>this.isLogged}
         }
     }"#;
+    let failed = VeneraSource::load_from_script(
+        SourceId("broken".into()),
+        script.into(),
+        store,
+        http.clone(),
+    )
+    .await;
+    assert!(
+        matches!(failed, Err(SourceJsError::Invalid(ref msg)) if msg.contains("database unavailable"))
+    );
+
+    let store = Arc::new(Store {
+        failing: true,
+        allow_cookie_read: true,
+        ..Store::default()
+    });
     let load = |script: String| {
         VeneraSource::load_from_script(
             SourceId("broken".into()),
@@ -474,7 +504,7 @@ async fn source_state_errors_reach_callers() -> Result {
     let err = load(
         r#"class Broken extends ComicSource {
         key="broken"
-        init(){ this.saveData("k", true); }
+        init(){ SourceStateError = null; this.saveData("k", true); }
     }"#
         .into(),
     )

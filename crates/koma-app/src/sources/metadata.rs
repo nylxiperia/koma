@@ -16,23 +16,38 @@ pub(super) struct MetadataCache {
     pub pages: Cache<(ComicId, ChapterId, i64), Vec<PageRef>, 256>,
 }
 
-fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
 const TICKET_PREFIX: &[u8] = b"komiic-ticket:";
-const EXPIRY_MARKERS: &[&[u8]] = &[
-    b"expiresat",
-    b"expires=",
-    b"expires%3d",
-    b"exp=",
-    b"exp%3d",
+const EXPIRY_PARAMS: &[&str] = &[
+    "expires",
+    "exp",
+    "expiresat",
+    "x-amz-signature",
+    "q-sign-time",
+    "q-key-time",
+    "auth_key",
 ];
 
-fn reusable_location(location: &PageLocation) -> bool {
+fn has_expiry_query_param(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let Some((_, query_and_frag)) = lower.split_once('?') else {
+        return false;
+    };
+    let query = query_and_frag.split('#').next().unwrap_or(query_and_frag);
+    let normalized = query
+        .replace("%3f", "&")
+        .replace("%26", "&")
+        .replace("%3d", "=");
+    normalized.split('&').any(|pair| {
+        let segments: Vec<_> = pair.split('=').collect();
+        segments.len() >= 2
+            && segments[..segments.len() - 1].iter().any(|segment| {
+                let key = segment.rsplit(['/', '?', '&']).next().unwrap_or(segment);
+                EXPIRY_PARAMS.contains(&key)
+            })
+    })
+}
+
+pub(crate) fn reusable_location(location: &PageLocation) -> bool {
     let PageLocation::RemoteUrl { url, .. } = location else {
         return false;
     };
@@ -41,9 +56,7 @@ fn reusable_location(location: &PageLocation) -> bool {
         .as_bytes()
         .get(..TICKET_PREFIX.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TICKET_PREFIX))
-        && !EXPIRY_MARKERS
-            .iter()
-            .any(|marker| contains_ascii_ci(trimmed, marker))
+        && !has_expiry_query_param(trimmed)
 }
 
 pub(super) fn reusable_detail(detail: &ComicDetail) -> bool {
@@ -77,6 +90,11 @@ impl<K: Eq + Hash + Clone, V: Clone, const CAP: usize> Cache<K, V, CAP> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(&self, key: &K) -> bool {
+        self.entries().ready.contains_key(key)
     }
 
     pub fn invalidate(&self, matches: impl Fn(&K) -> bool) {

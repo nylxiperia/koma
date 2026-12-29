@@ -61,7 +61,6 @@ fn chapter(order: usize) -> Chapter {
         order,
         group: None,
         page_count: None,
-        is_downloaded: false,
     }
 }
 
@@ -72,7 +71,6 @@ fn apply_keeps_task_slots_and_sorted_downloads_in_sync() -> Result<()> {
         tasks: Vec::new(),
         index: HashMap::new(),
         completed: HashMap::new(),
-        generation: 0,
         store: DownloadStore::open(root.path())?,
         commands: mpsc::unbounded_channel().0,
     };
@@ -97,7 +95,7 @@ fn apply_keeps_task_slots_and_sorted_downloads_in_sync() -> Result<()> {
     let second = chapter(2);
     let queued = task(&comic, &second, Status::Queued);
     manager.apply(Update::Changed(queued.clone(), None))?;
-    assert_eq!(manager.generation(), 1);
+    assert!(!manager.is_downloaded(&comic, &second.id));
     assert_eq!(manager.task(&comic, &second.id), Some(&queued));
     assert!(manager.downloaded_detail(&comic).is_none());
 
@@ -107,7 +105,9 @@ fn apply_keeps_task_slots_and_sorted_downloads_in_sync() -> Result<()> {
     for (task, ch) in [(&done, &second), (&foreign, &second), (&earlier, &first)] {
         manager.apply(Update::Changed(task.clone(), Some(Box::new(ch.clone()))))?;
     }
-    assert_eq!(manager.generation(), 4);
+    assert!(manager.is_downloaded(&comic, &first.id));
+    assert!(manager.is_downloaded(&comic, &second.id));
+    assert!(manager.is_downloaded(&other, &second.id));
     assert_eq!(manager.tasks().len(), 3);
     assert_eq!(manager.task(&comic, &second.id), Some(&done));
     let detail = manager
@@ -117,7 +117,8 @@ fn apply_keeps_task_slots_and_sorted_downloads_in_sync() -> Result<()> {
 
     // Removing the first slot shifts both a different comic and a sibling chapter.
     manager.apply(Update::Removed(key(&done)))?;
-    assert_eq!(manager.generation(), 5);
+    assert!(!manager.is_downloaded(&comic, &second.id));
+    assert!(manager.is_downloaded(&comic, &first.id));
     assert!(manager.task(&comic, &second.id).is_none());
     assert_eq!(manager.task(&other, &second.id), Some(&foreign));
     assert_eq!(manager.task(&comic, &first.id), Some(&earlier));
@@ -129,7 +130,7 @@ fn apply_keeps_task_slots_and_sorted_downloads_in_sync() -> Result<()> {
         [first]
     );
     manager.apply(Update::Removed(key(&earlier)))?;
-    assert_eq!(manager.generation(), 6);
+    assert!(!manager.is_downloaded(&comic, &earlier.chapter_id));
     assert!(!manager.index.contains_key(&comic));
     assert!(manager.downloaded_detail(&comic).is_none());
     assert_eq!(manager.task(&other, &second.id), Some(&foreign));
@@ -158,6 +159,24 @@ fn wait_for(
         })
         .await
         .with_context(|| format!("timed out: {:?}", queue.manager.tasks()))?
+    })
+}
+
+fn wait_for_failure(rt: &Runtime, queue: &mut Started) -> Result<DownloadTask> {
+    rt.block_on(async {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let update = queue.updates.recv().await.context("worker stopped")?;
+                queue.manager.apply(update)?;
+                let task = &queue.manager.tasks()[0];
+                match task.status {
+                    Status::Failed => return Ok(task.clone()),
+                    Status::Completed => anyhow::bail!("unexpected completion"),
+                    _ => {}
+                }
+            }
+        })
+        .await?
     })
 }
 
@@ -289,6 +308,37 @@ struct MockServer {
 }
 
 impl MockServer {
+    fn next_request(&mut self, rt: &Runtime) -> Result<String> {
+        rt.block_on(async { timeout(Duration::from_secs(3), self.requests.recv()).await })?
+            .context("expected HTTP request")
+    }
+
+    fn expect_full_slots(&mut self, rt: &Runtime, episodes: [&str; CHAPTER_LIMIT]) -> Result<()> {
+        rt.block_on(async {
+            let mut hits = HashSet::new();
+            timeout(Duration::from_secs(3), async {
+                for _ in 0..CHAPTER_LIMIT * PAGE_LIMIT {
+                    let uri = self.requests.recv().await.context("request")?;
+                    ensure!(hits.insert(uri), "duplicate request");
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            for episode in episodes {
+                assert_eq!(
+                    hits.iter().filter(|uri| uri.starts_with(episode)).count(),
+                    PAGE_LIMIT
+                );
+            }
+            assert!(
+                timeout(Duration::from_millis(150), self.requests.recv())
+                    .await
+                    .is_err()
+            );
+            Ok(())
+        })
+    }
+
     fn start(paths: &AppPaths, sources: &mut SourceManager, code: &str) -> Result<Self> {
         let rt = sources.runtime.clone();
         let listener = rt.block_on(TcpListener::bind("127.0.0.1:0"))?;
@@ -322,20 +372,7 @@ fn html_with_success_status_fails_before_write_and_can_retry() -> Result<()> {
         let comic = book();
         let ep = chapter(0);
         queue.manager.enqueue_chapter(&comic, &ep);
-        rt.block_on(async {
-            timeout(Duration::from_secs(10), async {
-                loop {
-                    let update = queue.updates.recv().await.context("worker stopped")?;
-                    queue.manager.apply(update)?;
-                    match queue.manager.tasks()[0].status {
-                        Status::Failed => return Ok::<_, anyhow::Error>(()),
-                        Status::Completed => anyhow::bail!("HTML marked complete"),
-                        _ => {}
-                    }
-                }
-            })
-            .await?
-        })?;
+        wait_for_failure(&rt, &mut queue)?;
         let row = &db.list_download_tasks()?[0];
         assert_eq!(row.status, Status::Failed);
         assert!(
@@ -364,53 +401,167 @@ fn html_with_success_status_fails_before_write_and_can_retry() -> Result<()> {
 }
 
 #[test]
-fn pause_and_remove_hold_slots_until_source_replies() -> Result<()> {
+fn pause_and_remove_free_slots_before_source_replies() -> Result<()> {
     with_library("slots", |paths, db, mut sources| {
         let rt = sources.runtime.clone();
         let mut mock = MockServer::start(paths, &mut sources, SCRIPT)?;
         let mut queue = DownloadManager::start(db.clone(), &paths.downloads_dir(), Some(sources))?;
         let comic = book();
-        let parts = [chapter(1), chapter(2), chapter(3)];
-        queue.manager.enqueue_chapters(&comic, &parts[..2]);
-        rt.block_on(async {
-            for _ in 0..CHAPTER_LIMIT * PAGE_LIMIT {
-                timeout(Duration::from_secs(8), mock.requests.recv())
-                    .await?
-                    .context("request")?;
-            }
-            Ok::<_, anyhow::Error>(())
-        })?;
+        let parts = [chapter(1), chapter(2), chapter(3), chapter(4)];
+        queue.manager.enqueue_chapters(&comic, &parts);
+        mock.expect_full_slots(&rt, ["/ep1/", "/ep2/"])?;
+        let paused = queue.manager.store.chapter_dir(&comic.id, &parts[0].id);
+        let removed = queue.manager.store.chapter_dir(&comic.id, &parts[1].id);
+        let manifest = fs::read(paused.join("manifest.json"))?;
         queue.manager.pause(&comic.id, &parts[0].id);
         queue.manager.remove(&comic.id, &parts[1].id);
-        wait_for(&rt, &mut queue, |tasks| {
-            tasks.len() == 1 && tasks[0].status == Status::Paused
-        })?;
-        assert_eq!(db.list_download_tasks()?[0].status, Status::Paused);
-        queue.manager.resume(&comic.id, &parts[0].id);
-        queue.manager.enqueue_chapter(&comic, &parts[2]);
-        wait_for(&rt, &mut queue, |tasks| tasks.len() == 2)?;
-        assert!(
-            queue
-                .manager
-                .tasks()
-                .iter()
-                .all(|t| t.status == Status::Queued)
-        );
-        assert!(
-            rt.block_on(async { timeout(Duration::from_millis(250), mock.requests.recv()).await })
-                .is_err()
-        );
+        mock.expect_full_slots(&rt, ["/ep3/", "/ep4/"])?;
         mock.release.send(true)?;
         wait_for(&rt, &mut queue, |tasks| {
-            tasks.iter().all(|t| t.status == Status::Completed)
+            tasks.len() == 3
+                && tasks[0].status == Status::Paused
+                && tasks[1..].iter().all(|t| t.status == Status::Completed)
         })?;
-        let mut resumed = Vec::new();
-        while let Ok(path) = mock.requests.try_recv() {
-            resumed.push(path);
+        stop(queue)?;
+        assert_eq!(fs::read(paused.join("manifest.json"))?, manifest);
+        assert_eq!(fs::read_dir(paused)?.count(), 1);
+        assert!(!removed.exists());
+        let rows = db.list_download_tasks()?;
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|t| t.chapter_id == parts[0].id
+            && t.status == Status::Paused
+            && t.completed_pages == 0));
+        Ok(())
+    })
+}
+
+#[test]
+fn immediate_resume_cancels_stalled_page_list_for_same_chapter() -> Result<()> {
+    with_library("page-list", |paths, db, mut sources| {
+        let rt = sources.runtime.clone();
+        let script = SCRIPT.replace(
+            "loadEp:(id,ep)=>(",
+            "loadEp:async (id,ep)=>(await Network.get('https://'+ep+'.demo/'+ep+'/list'),",
+        );
+        let mut mock = MockServer::start(paths, &mut sources, &script)?;
+        let queue = DownloadManager::start(db.clone(), &paths.downloads_dir(), Some(sources))?;
+        let comic = book();
+        let ep = chapter(1);
+        queue.manager.enqueue_chapter(&comic, &ep);
+        assert_eq!(mock.next_request(&rt)?, "/ep1/list");
+        let dir = queue.manager.store.chapter_dir(&comic.id, &ep.id);
+        let before = fs::read(dir.join("manifest.json"))?;
+        queue.manager.pause(&comic.id, &ep.id);
+        queue.manager.resume(&comic.id, &ep.id);
+        assert_eq!(mock.next_request(&rt)?, "/ep1/list");
+        stop(queue)?;
+        assert_eq!(fs::read(dir.join("manifest.json"))?, before);
+        assert_eq!(db.list_download_tasks()?[0].status, Status::Paused);
+        Ok(())
+    })
+}
+
+#[test]
+fn shutdown_joins_with_stalled_http_and_persists_pause() -> Result<()> {
+    with_library("shutdown", |paths, db, mut sources| {
+        let rt = sources.runtime.clone();
+        let mut mock = MockServer::start(paths, &mut sources, SCRIPT)?;
+        let queue = DownloadManager::start(db.clone(), &paths.downloads_dir(), Some(sources))?;
+        queue.manager.enqueue_chapter(&book(), &chapter(1));
+        mock.next_request(&rt)?;
+        queue.manager.shutdown();
+        rt.block_on(async {
+            timeout(
+                Duration::from_millis(1500),
+                tokio::task::spawn_blocking(move || queue.worker.join()),
+            )
+            .await
+        })??
+        .map_err(|_| anyhow::anyhow!("download worker panicked"))?;
+        let rows = db.list_download_tasks()?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, Status::Paused);
+        assert_eq!(rows[0].completed_pages, 0);
+        Ok(())
+    })
+}
+
+fn replace_transform(sources: &SourceManager) -> Result<()> {
+    sources.change(
+        Change::Replace {
+            catalog: None,
+            source_id: book().id.source_id,
+            script: SCRIPT.replace("copyRange(1,", "copyRange(0,"),
+        },
+        2,
+        &HashSet::new(),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn resume_after_transform_change_refetches_every_page_at_identical_urls() -> Result<()> {
+    with_library("transform", |paths, db, mut sources| {
+        let rt = sources.runtime.clone();
+        let mock = MockServer::start(paths, &mut sources, SCRIPT)?;
+        let mut queue = DownloadManager::start(db, &paths.downloads_dir(), Some(sources.clone()))?;
+        let comic = book();
+        let ep = chapter(0);
+        queue.manager.enqueue_chapter(&comic, &ep);
+        wait_for(&rt, &mut queue, |tasks| {
+            tasks.first().is_some_and(|t| t.completed_pages == 1)
+        })?;
+        queue.manager.pause(&comic.id, &ep.id);
+        wait_for(&rt, &mut queue, |tasks| tasks[0].status == Status::Paused)?;
+        let dir = queue.manager.checked_dir(&queue.manager.tasks()[0])?;
+        assert_eq!(
+            image::open(dir.join("0001.png"))?.to_rgba8().as_raw(),
+            &[0, 0, 255, 255]
+        );
+        replace_transform(&sources)?;
+        queue.manager.resume(&comic.id, &ep.id);
+        mock.release.send(true)?;
+        wait_for(&rt, &mut queue, |tasks| {
+            tasks[0].status == Status::Completed
+        })?;
+        let pages = queue
+            .manager
+            .offline_chapter_pages(&comic.id, &ep.id)
+            .context("offline chapter")?;
+        assert_eq!(pages.len(), 7);
+        for page in pages {
+            let PageLocation::LocalFile { path } = page.location else {
+                anyhow::bail!("missing local page")
+            };
+            assert_eq!(image::open(path)?.to_rgba8().as_raw(), &[255, 0, 0, 255]);
         }
-        assert_eq!(resumed.iter().filter(|p| p.starts_with("/ep1/")).count(), 7);
-        assert_eq!(resumed.iter().filter(|p| p.starts_with("/ep3/")).count(), 7);
-        assert_eq!(db.list_download_tasks()?.len(), 2);
+        stop(queue)
+    })
+}
+
+#[test]
+fn replaced_source_cannot_commit_in_flight_images() -> Result<()> {
+    with_library("stale", |paths, db, mut sources| {
+        let rt = sources.runtime.clone();
+        let mut mock = MockServer::start(paths, &mut sources, SCRIPT)?;
+        let mut queue = DownloadManager::start(db, &paths.downloads_dir(), Some(sources.clone()))?;
+        queue.manager.enqueue_chapter(&book(), &chapter(1));
+        mock.next_request(&rt)?;
+        replace_transform(&sources)?;
+        mock.release.send(true)?;
+        let failed = wait_for_failure(&rt, &mut queue)?;
+        assert_eq!(failed.completed_pages, 0);
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .is_some_and(|s| s.contains("漫画源已变更"))
+        );
+        let dir = queue.manager.checked_dir(&queue.manager.tasks()[0])?;
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        queue.manager.clear_failed();
+        wait_for(&rt, &mut queue, <[DownloadTask]>::is_empty)?;
+        assert!(!dir.exists());
         stop(queue)
     })
 }
@@ -456,6 +607,150 @@ fn resume_refetches_changed_first_url_with_same_page_count() -> Result<()> {
         }
         assert!(hits.iter().any(|p| p == "/ep0/new?name=fake.jpg"));
         stop(queue)
+    })
+}
+
+#[test]
+fn failed_repair_stays_protected_across_restart_until_explicit_remove() -> Result<()> {
+    with_library("repair", |paths, db, mut sources| {
+        let rt = sources.runtime.clone();
+        let mock = MockServer::start(paths, &mut sources, SCRIPT)?;
+        mock.release.send(true)?;
+        let comic = book();
+        let ep = chapter(0);
+        let mut queue =
+            DownloadManager::start(db.clone(), &paths.downloads_dir(), Some(sources.clone()))?;
+        queue.manager.enqueue_chapter(&comic, &ep);
+        wait_for(&rt, &mut queue, |tasks| {
+            tasks.first().is_some_and(|t| t.status == Status::Completed)
+        })?;
+        let dir = queue.manager.checked_dir(&queue.manager.tasks()[0])?;
+        let saved = fs::read(dir.join("0001.png"))?;
+        fs::remove_file(dir.join("0007.png"))?;
+        assert!(
+            queue
+                .manager
+                .offline_chapter_pages(&comic.id, &ep.id)
+                .is_none()
+        );
+        assert_eq!(wait_for_failure(&rt, &mut queue)?.completed_pages, 7);
+        sources.change(
+            Change::Replace {
+                catalog: None,
+                source_id: comic.id.source_id.clone(),
+                script: SCRIPT
+                    .replace("modifyImage:", "unused:")
+                    .replace("fake.jpg", "error.html"),
+            },
+            2,
+            &HashSet::new(),
+        )?;
+        queue.manager.resume(&comic.id, &ep.id);
+        assert_eq!(wait_for_failure(&rt, &mut queue)?.completed_pages, 0);
+        stop(queue)?;
+        let mut queue = DownloadManager::start(db.clone(), &paths.downloads_dir(), None)?;
+        queue.manager.clear_failed();
+        let update = rt
+            .block_on(async { timeout(Duration::from_secs(3), queue.updates.recv()).await })?
+            .context("protected repair notification")?;
+        assert!(matches!(update, Update::Error(e) if e.contains("已保留")));
+        assert_eq!(fs::read(dir.join("0001.png"))?, saved);
+        queue.manager.remove(&comic.id, &ep.id);
+        wait_for(&rt, &mut queue, <[DownloadTask]>::is_empty)?;
+        assert!(!dir.exists());
+        stop(queue)
+    })
+}
+
+#[test]
+#[cfg(windows)]
+fn locked_manifest_preserves_completed_download_on_restart_recheck_and_enqueue() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    with_library("locked", |paths, db, mut sources| {
+        let rt = sources.runtime.clone();
+        let mock = MockServer::start(paths, &mut sources, SCRIPT)?;
+        mock.release.send(true)?;
+        let comic = book();
+        let ep = chapter(0);
+        let mut queue =
+            DownloadManager::start(db.clone(), &paths.downloads_dir(), Some(sources.clone()))?;
+        queue.manager.enqueue_chapter(&comic, &ep);
+        wait_for(&rt, &mut queue, |tasks| {
+            tasks.first().is_some_and(|t| t.status == Status::Completed)
+        })?;
+        let task = queue.manager.tasks()[0].clone();
+        let dir = queue.manager.checked_dir(&task)?;
+        stop(queue)?;
+
+        let manifest = dir.join("manifest.json");
+        let saved = fs::read(&manifest)?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&manifest)?;
+        let mut queue = DownloadManager::start(db.clone(), &paths.downloads_dir(), Some(sources))?;
+        assert_eq!(queue.manager.tasks(), std::slice::from_ref(&task));
+        assert_eq!(
+            queue
+                .manager
+                .downloaded_detail(&comic.id)
+                .context("offline detail")?
+                .chapters[0]
+                .id,
+            ep.id
+        );
+        assert!(
+            queue
+                .manager
+                .offline_chapter_pages(&comic.id, &ep.id)
+                .is_none()
+        );
+        queue.manager.enqueue_chapter(&comic, &ep);
+        for _ in 0..3 {
+            let update = rt
+                .block_on(async { timeout(Duration::from_secs(3), queue.updates.recv()).await })?
+                .context("temporary failure notification")?;
+            assert!(matches!(update, Update::Error(e) if e.contains("暂时无法验证")));
+        }
+        queue.manager.clear_failed();
+        stop(queue)?;
+        assert_eq!(db.list_download_tasks()?, std::slice::from_ref(&task));
+        drop(lock);
+        assert_eq!(fs::read(&manifest)?, saved);
+        let queue = DownloadManager::start(db.clone(), &paths.downloads_dir(), None)?;
+        assert_eq!(
+            queue
+                .manager
+                .offline_chapter_pages(&comic.id, &ep.id)
+                .context("offline pages")?
+                .len(),
+            7
+        );
+        stop(queue)?;
+
+        // A stale SQLite row alone cannot establish that a directory is disposable.
+        let mut stale = task;
+        stale.status = Status::Failed;
+        stale.completed_pages -= 1;
+        db.upsert_download_task(&stale)?;
+        for locked in [false, true] {
+            let _lock = locked
+                .then(|| {
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(&manifest)
+                })
+                .transpose()?;
+            let queue = DownloadManager::start(db.clone(), &paths.downloads_dir(), None)?;
+            queue.manager.clear_failed();
+            stop(queue)?;
+            assert_eq!(db.list_download_tasks()?, std::slice::from_ref(&stale));
+            assert!(dir.join("0001.png").is_file());
+        }
+        assert_eq!(fs::read(&manifest)?, saved);
+        Ok(())
     })
 }
 
@@ -621,6 +916,12 @@ fn venera_pause_resume_offline_and_remove() -> Result<()> {
         queue.manager.apply(update)?;
         assert_eq!(queue.manager.tasks()[0].status, Status::Failed);
         assert_eq!(db.list_download_tasks()?[0].status, Status::Failed);
+        queue.manager.clear_failed();
+        let update = rt
+            .block_on(async { timeout(Duration::from_secs(5), queue.updates.recv()).await })?
+            .context("protected download notification")?;
+        assert!(matches!(update, Update::Error(e) if e.contains("已保留")));
+        assert!(dir.join("0001.png").is_file());
         queue.manager.remove(&comic.id, ep);
         wait_for(&rt, &mut queue, <[DownloadTask]>::is_empty)?;
         stop(queue)?;

@@ -11,9 +11,11 @@ use crate::{
     },
 };
 use gpui::{Div, ScrollStrategy, Window, div, prelude::*, px, rems, uniform_list};
-use koma_core::{Chapter, ChapterId, ComicDetail, ComicId, ComicSummary, DownloadStatus, SourceId};
+use koma_core::{Chapter, ChapterId, ComicDetail, ComicId, ComicSummary, SourceId};
+#[cfg(test)]
+pub(super) use loader::OpenState;
 use loader::chapter_route;
-pub(super) use loader::{OpenTarget, reveal_path};
+pub(super) use loader::{OpenSession, OpenTarget};
 use std::{ops::Range, rc::Rc};
 
 #[derive(Default)]
@@ -23,7 +25,6 @@ pub(super) struct DetailCache {
     first_chapter: Option<ChapterId>,
     last_chapter: Option<ChapterId>,
     chapter_group: usize,
-    downloads_gen: Option<u64>,
     groups: Vec<Option<String>>,
     indices: Rc<[usize]>,
 }
@@ -34,7 +35,6 @@ impl DetailCache {
         self.chapter_count = 0;
         self.first_chapter = None;
         self.last_chapter = None;
-        self.downloads_gen = None;
         self.groups.clear();
         self.indices = Rc::from([]);
     }
@@ -57,7 +57,6 @@ impl DetailCache {
                 .into_iter()
                 .map(|g| g.map(str::to_owned))
                 .collect();
-            self.downloads_gen = None;
         }
         if !same_detail || self.chapter_group != chapter_group {
             self.chapter_group = chapter_group;
@@ -92,10 +91,7 @@ impl ContextMenu {
     pub(super) fn reveal_file(self, raw: String) -> Self {
         self.item("在资源管理器中显示", move |_, _, cx| {
             let path = raw.clone();
-            cx.background_spawn(async move {
-                reveal_path(&path);
-            })
-            .detach();
+            AppShell::open_in_explorer(move || Ok(path.into()), true, cx);
         })
     }
 }
@@ -223,29 +219,8 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        if let Some(detail) = &mut self.detail {
+        if let Some(detail) = &self.detail {
             self.detail_cache.sync(detail, self.chapter_group);
-            if detail.summary.id.source_id.0 != SourceId::LOCAL {
-                let downloads_gen = self
-                    .downloads
-                    .as_ref()
-                    .map(crate::downloads::DownloadManager::generation);
-                if self.detail_cache.downloads_gen != downloads_gen {
-                    let completed = self
-                        .downloads
-                        .iter()
-                        .flat_map(crate::downloads::DownloadManager::tasks)
-                        .filter(|t| {
-                            t.comic_id == detail.summary.id && t.status == DownloadStatus::Completed
-                        })
-                        .map(|t| &t.chapter_id)
-                        .collect::<std::collections::HashSet<_>>();
-                    for chapter in &mut detail.chapters {
-                        chapter.is_downloaded = completed.contains(&chapter.id);
-                    }
-                    self.detail_cache.downloads_gen = downloads_gen;
-                }
-            }
         }
         let detail = self.detail.as_ref();
         let cover = detail.and_then(|d| d.summary.cover.as_ref());
@@ -584,6 +559,11 @@ impl AppShell {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let online = detail.summary.id.source_id.0 != SourceId::LOCAL;
+        let downloaded = !online
+            || self
+                .downloads
+                .as_ref()
+                .is_some_and(|m| m.is_downloaded(&detail.summary.id, &chapter.id));
         let progress = self.reading_progress.get(&detail.summary.id);
         let route = chapter_route(&detail.summary.id, &chapter.id);
         let chapter_id = chapter.id.clone();
@@ -651,7 +631,7 @@ impl AppShell {
                     },
                 ),
         )
-        .when(online && chapter.is_downloaded, |el| {
+        .when(online && downloaded, |el| {
             el.child(
                 div()
                     .flex_none()

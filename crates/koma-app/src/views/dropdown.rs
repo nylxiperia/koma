@@ -1,12 +1,12 @@
-use super::{AppShell, dialogs::Dialog, pages};
+use super::{AppShell, dialogs::Dialog, pages, shell::ActivePopover};
 use crate::{
     sources::SourceInfo,
     theme::{TEXT_CONTROL, ThemePalette},
     ui::{CONTROL_HEIGHT, ContextMenu, button, icon, popover, scrollbar},
 };
 use gpui::{
-    Anchor, AnchoredPositionMode, Bounds, Div, MouseButton, Pixels, ScrollHandle, anchored,
-    deferred, div, point, prelude::*, px, rems, size,
+    Anchor, AnchoredPositionMode, Bounds, Div, MouseButton, Pixels, anchored, deferred, div, point,
+    prelude::*, px, rems, size,
 };
 use koma_core::{FavoriteFolder, SourceId, ThemeStyle};
 
@@ -18,16 +18,13 @@ pub(super) enum DropdownKind {
     Style,
 }
 
-#[derive(Default)]
-pub(super) struct Dropdown {
-    pub(super) open: Option<DropdownKind>,
-    scroll: ScrollHandle,
-}
-
-impl Dropdown {
-    fn toggle(&mut self, kind: DropdownKind) {
-        self.open = (self.open != Some(kind)).then_some(kind);
-        self.scroll.set_offset(point(px(0.), px(0.)));
+impl ActivePopover {
+    fn toggle_dropdown(&mut self, kind: DropdownKind) {
+        *self = if matches!(self, Self::Dropdown(open) if *open == kind) {
+            Self::Closed
+        } else {
+            Self::Dropdown(kind)
+        };
     }
 }
 
@@ -201,9 +198,9 @@ impl AppShell {
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> Div {
-        let state = &self.dropdown;
+        let scroll = &self.dropdown_scroll;
         let kind = current.kind();
-        let open = state.open == Some(kind);
+        let open = matches!(self.popover, ActivePopover::Dropdown(current) if current == kind);
         let chevron = if open {
             "M6 15l6-6 6 6"
         } else {
@@ -221,9 +218,8 @@ impl AppShell {
             palette,
             true,
             cx.listener(move |shell, _, _, cx| {
-                shell.settings.close_picker();
-                shell.mode_menu.dismiss();
-                shell.dropdown.toggle(kind);
+                shell.popover.toggle_dropdown(kind);
+                shell.dropdown_scroll.set_offset(point(px(0.), px(0.)));
                 cx.notify();
             }),
         )
@@ -264,7 +260,7 @@ impl AppShell {
                         true,
                         cx.listener(move |shell, _, window, cx| {
                             window.focus(&shell.focus_handle(), cx);
-                            shell.dropdown.open = None;
+                            shell.close_popovers();
                             if selected {
                                 cx.notify();
                             } else {
@@ -277,7 +273,12 @@ impl AppShell {
                         cx.listener(move |shell, event: &gpui::MouseDownEvent, _, cx| {
                             if let Some(menu) = target.catalog_menu(&remove_name, event.position) {
                                 cx.stop_propagation();
-                                shell.context_menu = menu;
+                                if matches!(
+                                    shell.popover,
+                                    ActivePopover::Dropdown(DropdownKind::Catalog)
+                                ) {
+                                    shell.context_menu = menu;
+                                }
                                 cx.notify();
                             } else if let Some(dialog) = target.folder_dialog(can_delete) {
                                 cx.stop_propagation();
@@ -301,7 +302,7 @@ impl AppShell {
                 .child(
                     div()
                         .id("source-choices")
-                        .track_scroll(&state.scroll)
+                        .track_scroll(scroll)
                         .flex()
                         .flex_col()
                         .max_h(px(240.))
@@ -322,7 +323,7 @@ impl AppShell {
                             )
                         }),
                 )
-                .child(scrollbar("source-picker-scrollbar", &state.scroll, palette));
+                .child(scrollbar("source-picker-scrollbar", scroll, palette));
             let menu = anchored()
                 .position_mode(AnchoredPositionMode::Local)
                 .anchor(Anchor::TopLeft)
@@ -381,7 +382,7 @@ mod tests {
 
     #[test]
     fn only_one_picker_can_be_open_and_reclicking_closes_it() {
-        let mut dropdown = Dropdown::default();
+        let mut dropdown = ActivePopover::default();
         for kind in [
             DropdownKind::Source,
             DropdownKind::Folder,
@@ -389,10 +390,10 @@ mod tests {
             DropdownKind::Catalog,
             DropdownKind::Style,
         ] {
-            dropdown.toggle(kind);
-            assert_eq!(dropdown.open, Some(kind));
+            dropdown.toggle_dropdown(kind);
+            assert!(matches!(dropdown, ActivePopover::Dropdown(current) if current == kind));
         }
-        dropdown.toggle(DropdownKind::Style);
-        assert_eq!(dropdown.open, None);
+        dropdown.toggle_dropdown(DropdownKind::Style);
+        assert!(!dropdown.is_open());
     }
 }

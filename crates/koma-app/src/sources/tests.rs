@@ -3,7 +3,6 @@ use super::*;
 use koma_source_js::http::COOKIE_STORE_KEY;
 use std::collections::HashSet;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const SCRIPT: &str = r#"class Demo extends ComicSource {
         key="demo"
@@ -360,7 +359,7 @@ fn import_catalog_update_restore_image_hooks_and_removal() -> Result<()> {
     let disabled = manager.installed()?.pop().context("disabled")?;
     assert!(!disabled.enabled);
     manager.change(Change::Toggle(disabled), 4, &pending)?;
-    manager.unload(&id);
+    manager.unload(&id)?;
     manager.restore(&record)?;
     assert_eq!(manager.detail(&comic)?.summary.title, "reset");
     manager.change(Change::Remove(record), 5, &pending)?;
@@ -374,25 +373,26 @@ fn import_catalog_update_restore_image_hooks_and_removal() -> Result<()> {
     Ok(())
 }
 
+impl SourceManager {
+    fn unload(&self, id: &SourceId) -> Result<()> {
+        self.retire_on_commit(&mut self.starting(), id, || Ok(()))
+    }
+}
+
 fn with_installed(
     test: impl FnOnce(&SourceManager, InstalledSourceRecord, &Path) -> Result<()>,
 ) -> Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
-        "koma-install-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir(&root)?;
-    let db = LibraryDb::open(root.join("db"), root.join("gallery"))?;
-    let manager = SourceManager::new(db, &root.join("sources"))?;
-    let path = root.join("import.js");
+    let root = tempfile::tempdir()?;
+    let paths = koma_storage::AppPaths::under_root(root.path());
+    let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
+    let manager = SourceManager::new(db, &paths.sources_dir())?;
+    let path = root.path().join("import.js");
     fs::write(&path, SCRIPT)?;
     manager.change(Change::Import(path.clone()), 1, &HashSet::new())?;
     let record = manager.installed()?.pop().context("initial install")?;
     let result = test(&manager, record, &path);
     drop(manager);
-    fs::remove_dir_all(root)?;
+    root.close()?;
     result
 }
 
@@ -479,7 +479,7 @@ fn replacement_merges_init_cookies_with_authenticated_session_across_restart() -
             .load_data("demo", COOKIE_STORE_KEY)?
             .context("cookies")?;
         assert_eq!(snapshot.as_array().map(Vec::len), Some(2));
-        manager.unload(&record.id);
+        manager.unload(&record.id)?;
         manager.restore(&manager.installed()?.remove(0))?;
         check()
     })
@@ -529,7 +529,7 @@ fn replacement_inherits_only_untouched_cookies_and_retires_old_writers() -> Resu
         let original = manager.source(id)?;
         assert!(
             manager
-                .retire_on_commit(id, || anyhow::bail!("rollback"))
+                .retire_on_commit(&mut manager.starting(), id, || anyhow::bail!("rollback"))
                 .is_err()
         );
         manager.login(id, "alice", "secret")?;
@@ -543,7 +543,7 @@ fn replacement_inherits_only_untouched_cookies_and_retires_old_writers() -> Resu
         manager
             .runtime
             .block_on(original.run_setting_callback("stale"))?;
-        manager.unload(id);
+        manager.unload(id)?;
         manager.restore(&manager.installed()?.pop().context("replacement")?)?;
         check("authenticated")?;
         let old = manager.source(id)?;
@@ -600,7 +600,7 @@ fn cookie_credentials_survive_restart_and_are_removed_on_logout_and_uninstall() 
         #[cfg(windows)]
         assert!(cred::wrapped(&raw) && !raw.to_string().contains("private-session"));
         assert!(raw.is_object() || raw.is_array());
-        manager.unload(id);
+        manager.unload(id)?;
         manager.restore(&updated)?;
         assert_eq!(
             manager.store().load_data("demo", "restored")?,
@@ -863,6 +863,7 @@ fn catalog_changes_require_confirmation_and_preserve_original_until_commit() -> 
         assert!(matches!(update(&entry, "4")?, ImportOutcome::Loaded(..)));
         let mut other = entry.clone();
         other.catalog_url = "https://demo/other/index.json".into();
+        other.download_url = "https://demo/other/demo.js".into();
         let prompt = update(&other, "5")?;
         assert_eq!(manager.installed()?[0].version, "4");
         assert_eq!(manager.db.source_catalog("demo")?, Some(entry.catalog_url));
@@ -1334,4 +1335,395 @@ fn compares_versions_numerically() {
     assert!(!newer_version("1.0", "2.0"));
     assert!(newer_version("1.2", "1.2-rc.1"));
     assert!(!newer_version("1.2.0+other", "1.2"));
+}
+
+#[test]
+fn retired_workers_cannot_read_or_mutate_state() -> Result<()> {
+    with_installed(|manager, record, _| {
+        let id = &record.id;
+        let pending = HashSet::new();
+        let script = SCRIPT.replace(
+            "settings={",
+            r#"settings={
+            write:{callback:async()=>{await Promise.resolve(); this.saveData("key","stale")}},
+            remove:{callback:async()=>this.deleteData("key")},
+            read:{callback:async()=>this.loadData("key")},
+            setting:{callback:async()=>this.saveSetting("base","stale")},
+            readSetting:{callback:async()=>this.loadSetting("base")},"#,
+        );
+        let replace = || {
+            manager.change(
+                Change::Replace {
+                    source_id: id.clone(),
+                    script: script.clone(),
+                    catalog: None,
+                },
+                2,
+                &pending,
+            )
+        };
+        let check = |old: &VeneraSource, expected: Option<Value>| -> Result<()> {
+            let epoch = manager.db.cache_generation("demo")?;
+            for key in ["write", "remove", "read", "setting", "readSetting"] {
+                let error = manager
+                    .runtime
+                    .block_on(old.run_setting_callback(key))
+                    .err()
+                    .with_context(|| format!("retired {key} succeeded"))?;
+                assert!(
+                    error.to_string().contains("漫画源已停用或已替换"),
+                    "{key}: {error}"
+                );
+                assert_eq!(manager.store().load_data("demo", "key")?, expected);
+                assert_eq!(
+                    manager.store().load_setting("demo", "base")?,
+                    Some("fresh".into())
+                );
+                assert_eq!(manager.db.cache_generation("demo")?, epoch);
+            }
+            Ok(())
+        };
+        replace()?;
+        let old = manager.source(id)?;
+        replace()?;
+        manager.set(id, "base", Some(&"fresh".into()))?;
+        manager.store().save_data("demo", "key", &"fresh".into())?;
+        check(&old, Some("fresh".into()))?;
+        let updated = manager.installed()?.remove(0);
+        let old = manager.source(id)?;
+        manager.change(Change::Toggle(updated.clone()), 3, &pending)?;
+        check(&old, Some("fresh".into()))?;
+        manager.change(Change::Toggle(manager.installed()?.remove(0)), 4, &pending)?;
+        let old = manager.source(id)?;
+        manager.change(Change::Remove(updated), 5, &pending)?;
+        check(&old, None)
+    })
+}
+
+#[test]
+fn pending_blocks_toggle_and_remove_before_any_side_effect() -> Result<()> {
+    with_installed(|manager, record, _| {
+        let pending = HashSet::from([record.id.clone()]);
+        let source = manager.source(&record.id)?;
+        for change in [
+            Change::Toggle(record.clone()),
+            Change::Remove(record.clone()),
+        ] {
+            let err = manager
+                .change(change, 2, &pending)
+                .err()
+                .context("pending mutation")?;
+            assert!(err.to_string().contains("正在启动"));
+            assert_eq!(manager.installed()?, std::slice::from_ref(&record));
+            assert!(manager.source(&record.id)?.same_worker(&source));
+            assert_eq!(fs::read_to_string(manager.managed_path(&record)?)?, SCRIPT);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn restore_cannot_republish_after_disable_or_remove() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    for (remove, direct_db) in [(false, false), (true, false), (false, true), (true, true)] {
+        with_installed(|manager, record, _| {
+            let mut manager = manager.clone();
+            manager.unload(&record.id)?;
+            let listener = manager
+                .runtime
+                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+            manager.use_loopback(listener.local_addr()?)?;
+            fs::write(
+                manager.managed_path(&record)?,
+                SCRIPT.replace(
+                    "settings={",
+                    r#"
+                async init() {
+                    const response = await Network.get("https://demo/start");
+                    if (response.body === "write") this.saveData("late", true);
+                }
+                settings={"#,
+                ),
+            )?;
+            std::thread::scope(|scope| -> Result<()> {
+                let restore = scope.spawn(|| manager.restore(&record));
+                // Block inside init until the competing transaction has committed.
+                let mut socket = manager.runtime.block_on(async {
+                    let (mut socket, _) =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                            .await??;
+                    BufReader::new(&mut socket)
+                        .read_line(&mut String::new())
+                        .await?;
+                    anyhow::Ok(socket)
+                })?;
+                let starting = manager
+                    .starting()
+                    .get(&record.id)
+                    .cloned()
+                    .context("missing starting store")?;
+                let body = if direct_db {
+                    // Bypass the manager so only the final DB check can catch this race.
+                    if remove {
+                        assert!(manager.db.remove_installed_source("demo")?);
+                    } else {
+                        assert!(manager.db.set_installed_source_enabled("demo", false)?);
+                    }
+                    ""
+                } else {
+                    let change = if remove {
+                        Change::Remove(record.clone())
+                    } else {
+                        Change::Toggle(record.clone())
+                    };
+                    manager.change(change, 2, &HashSet::new())?;
+                    assert!(starting.load_data("demo", "late").is_err());
+                    "write"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                manager
+                    .runtime
+                    .block_on(socket.write_all(response.as_bytes()))?;
+                assert!(
+                    restore
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("restore panicked"))?
+                        .is_err()
+                );
+                assert!(manager.source(&record.id).is_err());
+                assert!(starting.save_data("demo", "late", &true.into()).is_err());
+                assert_eq!(manager.store().load_data("demo", "late")?, None);
+                assert!(manager.installed()?.iter().all(|r| !r.enabled));
+                Ok(())
+            })
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_logins_publish_settings_and_auth_epochs() -> Result<()> {
+    with_installed(|manager, record, _| {
+        let id = &record.id;
+        let script = SCRIPT.replace(
+            "settings={",
+            r#"
+            account={
+                login:()=>{this.saveSetting("base","changed"); throw "password failed"},
+                loginWithCookies:{fields:["session"],validate:()=>{
+                    this.deleteData("account"); throw "cookies failed"
+                }}
+            }
+            settings={"#,
+        );
+        manager.change(
+            Change::Replace {
+                source_id: id.clone(),
+                script,
+                catalog: None,
+            },
+            2,
+            &HashSet::new(),
+        )?;
+        let before = manager.source_and_epoch(id)?.epoch;
+        let error = manager
+            .login(id, "alice", "pw")
+            .err()
+            .context("password login succeeded")?;
+        assert!(error.to_string().contains("password failed"));
+        assert_eq!(manager.settings(id)?["base"], "changed");
+        let next = manager.source_and_epoch(id)?.epoch;
+        assert!(next > before);
+        assert_eq!(next, manager.db.cache_generation("demo")?);
+        manager
+            .store()
+            .save_data("demo", "account", &serde_json::json!(["old"]))?;
+        let error = manager
+            .login_with_cookies(id, vec!["new".into()])
+            .err()
+            .context("cookie login succeeded")?;
+        assert!(error.to_string().contains("cookies failed"));
+        assert!(!manager.account_status_from_db(id, true).logged_in);
+        assert!(manager.source_and_epoch(id)?.epoch > next);
+        assert_eq!(
+            manager.source_and_epoch(id)?.epoch,
+            manager.db.cache_generation("demo")?
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn check_update_reports_catalog_failure_without_fallback() -> Result<()> {
+    with_installed(|manager, record, _| {
+        let mut manager = manager.clone();
+        let listener = manager
+            .runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        manager.use_loopback(listener.local_addr()?)?;
+        let server = manager.runtime.spawn(serve(listener));
+        let error = manager
+            .change(
+                check_update(
+                    &record,
+                    &[
+                        "https://demo/offline/index.json",
+                        "https://demo/other/index.json",
+                    ],
+                ),
+                2,
+                &HashSet::new(),
+            )
+            .err()
+            .context("missing catalog error")?;
+        server.abort();
+        assert!(error.to_string().contains("503"), "{error}");
+        Ok(())
+    })
+}
+
+#[test]
+fn removal_failure_keeps_script_worker_and_metadata_until_commit() -> Result<()> {
+    with_installed(|manager, record, _| {
+        let id = &record.id;
+        let path = manager.managed_path(&record)?;
+        let old = manager.source_and_epoch(id)?;
+        let comic = ComicId {
+            source_id: id.clone(),
+            raw_id: "book".into(),
+        };
+        let chapter = manager.detail(&comic)?.chapters[0].id.clone();
+        manager
+            .runtime
+            .block_on(manager.load_chapter_pages(&comic, &chapter))?;
+        let check_cache = |present| {
+            assert_eq!(
+                manager
+                    .metadata
+                    .details
+                    .contains(&(comic.clone(), old.epoch)),
+                present
+            );
+            assert_eq!(
+                manager
+                    .metadata
+                    .pages
+                    .contains(&(comic.clone(), chapter.clone(), old.epoch)),
+                present
+            );
+        };
+        check_cache(true);
+        // Fail precisely at the DB boundary. Even before rollback the file must exist.
+        let result = manager.remove(record.clone(), |key| {
+            assert_eq!(key, "demo");
+            assert_eq!(fs::read_to_string(&path)?, SCRIPT);
+            Err(koma_storage::StorageError::DatabaseLockPoisoned.into())
+        });
+        assert!(
+            result
+                .err()
+                .context("remove committed")?
+                .is::<koma_storage::StorageError>()
+        );
+        assert_eq!(fs::read_to_string(&path)?, SCRIPT);
+        assert_eq!(manager.installed()?, std::slice::from_ref(&record));
+        assert!(old.source.same_worker(&manager.source(id)?));
+        check_cache(true);
+        manager
+            .runtime
+            .block_on(old.source.run_setting_callback("reset"))?;
+        assert_eq!(manager.settings(id)?["base"], "reset");
+        manager.change(Change::Remove(record), 3, &HashSet::new())?;
+        assert!(!path.exists());
+        check_cache(false);
+        Ok(())
+    })
+}
+
+#[test]
+fn cross_origin_302_requires_confirmation_and_drops_catalog_trust() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    with_installed(|manager, mut record, _| {
+        // Use the normal redirect-following transport with two local origins.
+        let repo = manager.runtime.block_on(TcpListener::bind("127.0.0.1:0"))?;
+        let mirror = manager.runtime.block_on(TcpListener::bind("127.0.0.1:0"))?;
+        let index = format!("http://{}/custom/index.json", repo.local_addr()?);
+        let original = format!("http://{}/custom/upgrade.js", repo.local_addr()?);
+        let target = format!("http://{}/custom/upgrade.js", mirror.local_addr()?);
+        let response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {target}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        let redirects = manager.runtime.spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = repo.accept().await?;
+                BufReader::new(&mut socket)
+                    .read_line(&mut String::new())
+                    .await?;
+                socket.write_all(response.as_bytes()).await?;
+            }
+            io::Result::Ok(())
+        });
+        let server = manager.runtime.spawn(serve(mirror));
+        record.source_url = Some(original.clone());
+        manager.db.commit_source_install(
+            &record,
+            Some(&index),
+            &HashMap::new(),
+            &HashMap::new(),
+        )?;
+        manager
+            .store()
+            .save_data("demo", "token", &"secret".into())?;
+        let pending = HashSet::new();
+        let old = manager.source(&record.id)?;
+        let install = Change::Install {
+            entry: SourceCatalogEntry {
+                catalog_url: index.clone(),
+                download_url: original,
+                ..catalog_entry("3")
+            },
+            overwrite: true,
+        };
+        for change in [install, check_update(&record, &[])] {
+            let direct = matches!(change, Change::CheckUpdate { .. });
+            let ImportOutcome::NeedsReplaceConfirmation {
+                script, catalog, ..
+            } = manager.change(change, 2, &pending)?
+            else {
+                anyhow::bail!("redirect inherited catalog trust")
+            };
+            let origin = catalog.as_ref().context("missing effective URL")?;
+            assert_eq!(origin.catalog_url, target);
+            assert_eq!(origin.download_url, target);
+            assert!(old.same_worker(&manager.source(&record.id)?));
+            assert_eq!(manager.installed()?, std::slice::from_ref(&record));
+            assert_eq!(manager.db.source_catalog("demo")?.as_ref(), Some(&index));
+            assert_eq!(
+                manager.store().load_data("demo", "token")?,
+                Some("secret".into())
+            );
+            if direct {
+                manager.change(
+                    Change::ConfirmUpdate {
+                        record: record.clone(),
+                        script,
+                        catalog,
+                    },
+                    3,
+                    &pending,
+                )?;
+            }
+        }
+        manager.runtime.block_on(redirects)??;
+        server.abort();
+        let updated = manager.installed()?.remove(0);
+        assert_eq!(updated.version, "3");
+        assert_eq!(updated.source_url, Some(target));
+        assert_eq!(manager.db.source_catalog("demo")?, None);
+        Ok(())
+    })
 }

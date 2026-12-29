@@ -27,7 +27,6 @@ fn jump_matches_only_the_first_case_insensitive_title_substring() {
         group: None,
         order: 0,
         page_count: None,
-        is_downloaded: false,
     });
     let refs = chapters.each_ref();
     for (query, target) in [
@@ -56,7 +55,6 @@ fn groups_preserve_first_appearance_and_ungrouped_chapters() {
         group: name.map(str::to_owned),
         order: 0,
         page_count: None,
-        is_downloaded: false,
     };
     let mut chapters = vec![chapter(None), chapter(None)];
     assert_eq!(chapter_groups(&chapters), [None]);
@@ -95,7 +93,6 @@ fn explicit_destinations_override_progress_and_missing_chapters_fall_back() {
                 order,
                 page_count: Some(30),
                 group: None,
-                is_downloaded: true,
             })
             .collect(),
     };
@@ -196,7 +193,6 @@ fn headless_detail_restores_progress_across_groups_and_history() -> anyhow::Resu
                 group: Some("默认".into()),
                 order: 0,
                 page_count: Some(12),
-                is_downloaded: false,
             },
             Chapter {
                 id: ChapterId("ch2".into()),
@@ -204,7 +200,6 @@ fn headless_detail_restores_progress_across_groups_and_history() -> anyhow::Resu
                 group: Some("番外".into()),
                 order: 1,
                 page_count: None,
-                is_downloaded: true,
             },
         ],
     };

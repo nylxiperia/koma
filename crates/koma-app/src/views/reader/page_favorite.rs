@@ -28,14 +28,20 @@ pub(super) enum PageFavoriteOutcome {
     ContentChanged,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct DisplayedPage<'a> {
+    pub(super) dimensions: Option<(u32, u32)>,
+    pub(super) content_id: Option<&'a FavoriteImageId>,
+    pub(super) source_bytes: Option<&'a [u8]>,
+}
+
 impl PageFavoriteAction {
     pub(super) fn apply(
         self,
         db: &LibraryDb,
         reader: &PageReader,
         location: &PageLocation,
-        dimensions: Option<(u32, u32)>,
-        source_bytes: Option<&[u8]>,
+        displayed: DisplayedPage<'_>,
         mut meta: FavoriteImageMeta,
     ) -> anyhow::Result<PageFavoriteOutcome> {
         let context = meta
@@ -43,7 +49,7 @@ impl PageFavoriteAction {
             .as_ref()
             .zip(meta.source_chapter_id.as_ref());
         let fetched;
-        let bytes = if let Some(bytes) = source_bytes {
+        let bytes = if let Some(bytes) = displayed.source_bytes {
             bytes
         } else {
             fetched = reader
@@ -59,7 +65,14 @@ impl PageFavoriteAction {
             db.remove_favorite_image(&id)?;
             return Ok(PageFavoriteOutcome::Removed(id));
         }
-        (meta.width, meta.height) = if let Some(size) = dimensions {
+        if let Some(expected) = displayed.content_id
+            && expected.0 != content_hash_hex(bytes)
+        {
+            return Ok(PageFavoriteOutcome::ContentChanged);
+        }
+        (meta.width, meta.height) = if let Some(size) = displayed.dimensions
+            && (displayed.source_bytes.is_some() || displayed.content_id.is_some())
+        {
             size
         } else {
             let decoded = koma_imaging::decode_bgra8(bytes)?;
@@ -183,22 +196,33 @@ impl AppShell {
             .media
             .get(&location)
             .and_then(|result| result.as_ref().ok());
-        let (dimensions, source_bytes) = if matches!(location, PageLocation::RemoteUrl { .. }) {
-            if self
-                .media
-                .mounted_remote(&location, &page.comic_id, &page.chapter_id)
-            {
-                let Some(image) = image else {
-                    self.page_hint(&page, "当前页尚未加载完成", cx);
-                    return;
-                };
-                (Some(image.original_size), image.source_bytes.clone())
+        let (dimensions, content_id, source_bytes) =
+            if matches!(location, PageLocation::RemoteUrl { .. }) {
+                if self
+                    .media
+                    .mounted_remote(&location, &page.comic_id, &page.chapter_id)
+                {
+                    let Some(image) = image else {
+                        self.page_hint(&page, "当前页尚未加载完成", cx);
+                        return;
+                    };
+                    (
+                        Some(image.original_size),
+                        image.content_id.clone(),
+                        image.source_bytes.clone(),
+                    )
+                } else {
+                    (None, None, None)
+                }
             } else {
-                (None, None)
-            }
-        } else {
-            (image.map(|image| image.original_size), None)
-        };
+                match image {
+                    Some(image) if image.content_id.is_some() => {
+                        (Some(image.original_size), image.content_id.clone(), None)
+                    }
+                    _ => (None, None, None),
+                }
+            };
+        let is_save = matches!(action, PageFavoriteAction::Save);
         self.persistence.saving.insert(page.clone());
         cx.notify();
         let reader = self.media.page_reader();
@@ -218,8 +242,11 @@ impl AppShell {
                     db,
                     &reader,
                     &location,
-                    dimensions,
-                    source_bytes.as_deref(),
+                    DisplayedPage {
+                        dimensions,
+                        content_id: content_id.as_ref(),
+                        source_bytes: source_bytes.as_deref(),
+                    },
                     meta,
                 )
             },
@@ -227,7 +254,13 @@ impl AppShell {
                 shell.persistence.saving.remove(&page);
                 let hint = match outcome {
                     None => return,
-                    Some(PageFavoriteOutcome::ContentChanged) => "当前页内容已变化，保留原收藏",
+                    Some(PageFavoriteOutcome::ContentChanged) => {
+                        if is_save {
+                            "图片文件已变动，请重新加载页面后再收藏。"
+                        } else {
+                            "当前页内容已变化，保留原收藏"
+                        }
+                    }
                     Some(PageFavoriteOutcome::Removed(id)) => {
                         shell.forget_image(&id);
                         "已取消收藏"

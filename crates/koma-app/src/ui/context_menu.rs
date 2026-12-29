@@ -130,6 +130,7 @@ pub trait ContextMenuExt: InteractiveElement {
             cx.listener(move |shell, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 window.focus(&shell.focus_handle(), cx);
+                shell.close_popovers();
                 shell.context_menu = build(shell, event.position);
                 cx.notify();
             }),

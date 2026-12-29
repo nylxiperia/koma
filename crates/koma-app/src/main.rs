@@ -10,17 +10,27 @@ mod theme;
 mod ui;
 mod views;
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, io, process::ExitCode, rc::Rc};
 
 use anyhow::{Result, anyhow};
 use gpui::{
     App, Bounds, Entity, QuitMode, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
     prelude::*, px, size,
 };
-use koma_storage::{AppPaths, ConfigStore};
+use koma_storage::{AppPaths, ConfigStore, StorageError};
 use views::AppShell;
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
     let smoke = std::env::args_os().skip(1).any(|arg| arg == "--smoke");
     let mut args = std::env::args_os().skip(1);
     let screenshots = if smoke && args.any(|arg| arg == "--screenshot") {
@@ -34,6 +44,15 @@ fn main() -> Result<()> {
         None
     };
     let paths = AppPaths::discover()?;
+    let process_lock = paths.lock_data_root().map_err(|error| match &error {
+        StorageError::Io { path, source } if source.kind() == io::ErrorKind::WouldBlock => {
+            anyhow!(
+                "另一个 Koma 实例正在使用当前数据目录（{}），请关闭已有实例后再试。",
+                path.display()
+            )
+        }
+        _ => anyhow!("无法锁定 Koma 数据目录：{error}"),
+    })?;
     let store = ConfigStore::new(paths.config_file());
     let config = store.load()?;
     let result = Rc::new(Cell::new(None));
@@ -98,6 +117,7 @@ fn main() -> Result<()> {
     if smoke {
         println!("SMOKE_OK: koma-app rendered 3 frames");
     }
+    drop(process_lock);
     Ok(())
 }
 

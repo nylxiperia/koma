@@ -112,14 +112,6 @@ impl AppShell {
                 move |m| m.restore(&record),
                 move |shell, result, cx| {
                     shell.explore.restoring.remove(&id);
-                    if shell
-                        .waiting_for_source
-                        .as_ref()
-                        .is_some_and(|(comic, _)| comic.source_id == id)
-                        && let Some((comic, target)) = shell.waiting_for_source.take()
-                    {
-                        shell.load_detail(comic, target, cx);
-                    }
                     match result {
                         Ok(info) => {
                             // A disk-only lookup could have preceded cookie validation.
@@ -134,12 +126,14 @@ impl AppShell {
                             shell.explore.broken.insert(id, message);
                         }
                     }
+                    shell.settle_source_open(cx);
                     shell.select_restored_source(cx);
                 },
             )
             .detach();
         }
         self.explore.installed = records;
+        self.settle_source_open(cx);
         self.select_restored_source(cx);
     }
 
@@ -169,7 +163,7 @@ impl AppShell {
             self.toast.show("漫画源正在保存，请稍后再试。".into(), cx);
             return;
         }
-        self.dropdown.open = None;
+        self.close_popovers();
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             directories: false,
             files: true,
@@ -184,7 +178,9 @@ impl AppShell {
             if let Err(e) = shell.update(cx, |shell, cx| {
                 match selected {
                     Ok(Some(paths)) => {
-                        if let Some(path) = paths.into_iter().next() {
+                        if shell.explore.mutation.is_some() {
+                            shell.toast.show("漫画源正在保存，请稍后再试。".into(), cx);
+                        } else if let Some(path) = paths.into_iter().next() {
                             shell.change_source(Change::Import(path), cx);
                         }
                     }
@@ -204,7 +200,7 @@ impl AppShell {
             return;
         }
         self.settings.sources.drag = None;
-        let dialog_gen = self.dialog_gen;
+        let dialog_gen = self.dialog.generation;
         let check_update = matches!(
             change,
             Change::CheckUpdate { .. } | Change::ConfirmUpdate { .. }
@@ -236,8 +232,8 @@ impl AppShell {
                     }) => {
                         if shell.history.current() != &crate::router::Route::Settings
                             || state.mutation_gen != operation
-                            || shell.dialog_gen != dialog_gen
-                            || shell.dialog.is_some()
+                            || shell.dialog.generation != dialog_gen
+                            || shell.dialog.current().is_some()
                         {
                             return;
                         }
@@ -359,9 +355,6 @@ impl AppShell {
     }
 
     pub(in crate::views) fn escape_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.picker_open() {
-            return;
-        }
         let state = &mut self.settings.sources;
         if state.drag.take().is_some() {
             cx.stop_propagation();

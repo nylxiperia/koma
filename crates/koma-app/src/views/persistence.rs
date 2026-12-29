@@ -10,12 +10,22 @@ use crate::{
 };
 use gpui::{Context, Task, prelude::*};
 use koma_core::{
-    ComicId, FavoriteImage, FavoriteImageId, ReadingDirection, ReadingMode, ReadingProgress,
-    model::PageId,
+    ComicId, FavoriteImage, FavoriteImageId, PageLocation, ReadingDirection, ReadingMode,
+    ReadingProgress, model::PageId,
 };
 use koma_storage::{AppPaths, DiskCache, DiskCacheStats, LibraryDb, StorageResult};
 
 use super::AppShell;
+#[cfg(test)]
+use super::detail::OpenState;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SnapshotState {
+    #[default]
+    Loading,
+    Ready,
+    Failed,
+}
 
 #[derive(Default)]
 pub(super) struct Persistence {
@@ -24,6 +34,7 @@ pub(super) struct Persistence {
     cache_job: Option<Task<()>>,
     download_worker: Option<std::thread::JoinHandle<()>>,
     db: Arc<OnceLock<Result<LibraryDb, String>>>,
+    pub(super) snapshot_state: SnapshotState,
     pub(super) pending: Option<Task<()>>,
     debounce: Option<Task<()>>,
     debounce_until: Option<Instant>,
@@ -74,6 +85,13 @@ fn same_position(old: &ReadingProgress, current: &ReadingProgress) -> bool {
         && (old.scroll_fraction - current.scroll_fraction).abs() < f32::EPSILON
 }
 
+fn persistable_cover(location: &PageLocation) -> bool {
+    match location {
+        PageLocation::LocalFile { .. } | PageLocation::ArchiveEntry { .. } => true,
+        PageLocation::RemoteUrl { .. } => crate::sources::reusable_location(location),
+    }
+}
+
 pub(crate) fn timestamp() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -105,13 +123,31 @@ impl Persistence {
             }
         }
         if !result.errors.is_empty() {
-            self.report(format!("保存阅读进度失败。{}", result.errors.join("\n")));
+            self.report(&format!("保存阅读进度失败。{}", result.errors.join("\n")));
         }
     }
 
-    pub(super) fn report(&mut self, message: String) {
+    pub(super) fn report(&mut self, message: &str) {
         eprintln!("{message}");
-        self.notice = Some(message);
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match &mut self.notice {
+            Some(existing) => {
+                for line in trimmed
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                {
+                    if !existing.lines().any(|present| present == line) {
+                        existing.push('\n');
+                        existing.push_str(line);
+                    }
+                }
+            }
+            None => self.notice = Some(trimmed.to_owned()),
+        }
     }
 }
 
@@ -153,7 +189,7 @@ impl AppShell {
                     Ok(stats) => shell.persistence.cache_stats = Some(stats),
                     Err(error) => shell
                         .persistence
-                        .report(format!("图片缓存操作失败。{error}")),
+                        .report(&format!("图片缓存操作失败。{error}")),
                 }
                 cx.notify();
             }) {
@@ -229,9 +265,14 @@ impl AppShell {
             if let Err(error) = shell.update(cx, |shell, cx| {
                 match result {
                     Ok(snapshot) => shell.merge_library(snapshot, cx),
-                    Err(error) => shell
-                        .persistence
-                        .report(format!("书架数据库不可用，收藏和阅读进度无法保存。{error}")),
+                    Err(error) => {
+                        shell.persistence.snapshot_state = SnapshotState::Failed;
+                        shell.persistence.report(&format!(
+                            "书架数据库不可用，收藏和阅读进度无法保存。{error}"
+                        ));
+                        shell.settle_source_open(cx);
+                        shell.resume_snapshot_open(cx);
+                    }
                 }
                 cx.notify();
             }) {
@@ -248,7 +289,7 @@ impl AppShell {
                     self.refresh_cache_stats(cx);
                 }
             }
-            Err(error) => self.persistence.report(format!("磁盘缓存不可用。{error}")),
+            Err(error) => self.persistence.report(&format!("磁盘缓存不可用。{error}")),
         }
         match snapshot.downloads {
             Ok(Started {
@@ -325,7 +366,7 @@ impl AppShell {
                                         }
                                         Ok(None) => {}
                                         Err(e) => {
-                                            shell.persistence.report(e.to_string());
+                                            shell.persistence.report(&e.to_string());
                                             should_notify = true;
                                         }
                                     }
@@ -342,11 +383,7 @@ impl AppShell {
                 })
                 .detach();
             }
-            Err(e) => self.persistence.report(format!("下载队列初始化失败。{e}")),
-        }
-        match snapshot.sources {
-            Ok((manager, records)) => self.restore_sources(manager, records, cx),
-            Err(e) => self.persistence.report(format!("漫画源初始化失败。{e}")),
+            Err(e) => self.persistence.report(&format!("下载队列初始化失败。{e}")),
         }
         match snapshot.directions {
             Ok(directions) => {
@@ -365,7 +402,7 @@ impl AppShell {
             }
             Err(error) => self
                 .persistence
-                .report(format!("无法读取漫画阅读方向。{error}")),
+                .report(&format!("无法读取漫画阅读方向。{error}")),
         }
         match snapshot.modes {
             Ok(modes) => {
@@ -384,7 +421,7 @@ impl AppShell {
             }
             Err(error) => self
                 .persistence
-                .report(format!("无法读取漫画阅读模式。{error}")),
+                .report(&format!("无法读取漫画阅读模式。{error}")),
         }
         match snapshot.progress {
             Ok(rows) => {
@@ -394,10 +431,13 @@ impl AppShell {
                         .or_insert(row);
                 }
                 self.persistence.history_dirty = true;
+                self.persistence.snapshot_state = SnapshotState::Ready;
             }
-            Err(error) => self
-                .persistence
-                .report(format!("无法读取阅读进度。{error}")),
+            Err(error) => {
+                self.persistence.snapshot_state = SnapshotState::Failed;
+                self.persistence
+                    .report(&format!("无法读取阅读进度。{error}"));
+            }
         }
         match snapshot.images {
             Ok(images) if self.favorite_images.is_empty() => self.favorite_images = images,
@@ -415,8 +455,24 @@ impl AppShell {
             }
             Err(error) => self
                 .persistence
-                .report(format!("无法读取收藏图片。{error}")),
+                .report(&format!("无法读取收藏图片。{error}")),
         }
+        match snapshot.sources {
+            Ok((manager, records)) => self.restore_sources(manager, records, cx),
+            Err(e) => {
+                if self.persistence.disk_cache.is_some() {
+                    self.media.set_sources(
+                        None,
+                        self.persistence.disk_cache.clone(),
+                        self.config.decode_cache_mib,
+                        cx,
+                    );
+                }
+                self.persistence.report(&format!("漫画源初始化失败。{e}"));
+                self.settle_source_open(cx);
+            }
+        }
+        self.resume_snapshot_open(cx);
     }
 
     // Await the previous operation before starting any I/O. The tail therefore
@@ -460,15 +516,15 @@ impl AppShell {
                     Ok(value) => Some(value),
                     Err(error) => {
                         failed = true;
-                        shell.persistence.report(format!("{action}失败。{error}"));
+                        shell.persistence.report(&format!("{action}失败。{error}"));
                         None
                     }
                 };
-                let had_notice = shell.persistence.notice.is_some();
+                let notice_len = shell.persistence.notice.as_ref().map_or(0, String::len);
                 complete(shell, saved, cx);
                 if notify_on_success
                     || failed
-                    || (!had_notice && shell.persistence.notice.is_some())
+                    || shell.persistence.notice.as_ref().map_or(0, String::len) != notice_len
                 {
                     cx.notify();
                 }
@@ -479,7 +535,7 @@ impl AppShell {
     }
 
     pub(super) fn remove_history(&mut self, comic: Option<ComicId>, cx: &mut Context<Self>) {
-        if self.opening_comic.as_ref().is_some_and(|pending| {
+        if self.open.comic().is_some_and(|pending| {
             comic.as_ref().map_or_else(
                 || {
                     matches!(
@@ -490,7 +546,7 @@ impl AppShell {
                 |id| id == pending,
             )
         }) {
-            self.cancel_open();
+            self.open.cancel();
         }
         // Remove dirty entries before queuing the delete behind in-flight saves.
         // A later read of the same comic will have its own generation.
@@ -537,13 +593,20 @@ impl AppShell {
                 .iter()
                 .find(|ch| ch.id == progress.chapter_id)
                 .map(|ch| ch.title.clone());
-            progress.cover.clone_from(&detail.summary.cover);
+            progress.cover = detail
+                .summary
+                .cover
+                .as_ref()
+                .filter(|cover| persistable_cover(cover))
+                .cloned();
         }
         if progress.cover.is_none() {
             progress.cover = self
                 .reading_progress
                 .get(&progress.comic_id)
-                .and_then(|old| old.cover.clone());
+                .and_then(|old| old.cover.as_ref())
+                .filter(|cover| persistable_cover(cover))
+                .cloned();
         }
         Some(progress)
     }

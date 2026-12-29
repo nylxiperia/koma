@@ -104,12 +104,12 @@ fn startup_isolates_broken_sources_and_resumes_a_remote_favorite() -> anyhow::Re
                 let titles: Vec<_> = sections[0].1.iter().map(|c| c.title.as_str()).collect();
                 assert_eq!(titles, ["First", "Second"]);
                 s.load_detail(id, OpenTarget::Browse, cx);
-                s.opening.take()
+                s.open.take_task()
             });
             if let Some(detail) = detail {
                 detail.await;
             }
-            if let Some(pages) = shell.update(cx, |s, _| s.opening.take()) {
+            if let Some(pages) = shell.update(cx, |s, _| s.open.take_task()) {
                 pages.await;
             }
             let pending = shell.update(cx, |s, cx| {
@@ -188,4 +188,61 @@ fn pagination_accepts_page_or_cursor() {
     assert!(pages::has_more(&p));
     p.next_cursor = None;
     assert!(!pages::has_more(&p));
+}
+
+#[gpui::test]
+fn category_search_escape_defocuses_before_clearing_the_same_input(cx: &mut gpui::TestAppContext) {
+    use koma_storage::{AppPaths, ConfigStore};
+    let Ok(root) = tempfile::tempdir() else {
+        panic!("temp directory")
+    };
+    let paths = AppPaths::under_root(root.path());
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        let mut s = AppShell::new(
+            koma_core::AppConfig::default(),
+            ConfigStore::new(paths.config_file()),
+            &paths,
+            cx,
+        );
+        s.persistence.pending = None;
+        window.focus(&s.focus_handle(), cx);
+        let id = SourceId("demo".into());
+        let mut info = crate::views::test_source(&id);
+        info.descriptor.capabilities.search = true;
+        s.explore.loaded.insert(id.clone(), info);
+        s.explore.active = Some(id);
+        s.history.navigate(Route::Explore);
+        s.open_category(
+            CategoryItem {
+                label: "标签".into(),
+                target: Some("原词".into()),
+                attributes: None,
+                param: None,
+                triggers_search: true,
+            },
+            cx,
+        );
+        s
+    });
+    let field = shell.read_with(cx, |s, _| {
+        let BrowseState::Search { query, keyword, .. } = &s.explore.browser.state else {
+            panic!("search")
+        };
+        assert_eq!(keyword, "原词");
+        query.clone()
+    });
+    cx.update(|window, cx| field.update(cx, |input, cx| input.focus_and_select_all(window, cx)));
+    cx.run_until_parked();
+    cx.simulate_input("新词");
+    cx.simulate_keystrokes("escape");
+    cx.update(|window,cx| {
+        assert_eq!(field.read(cx).text,"新词");
+        assert!(!field.read(cx).is_focused(window));
+        assert!(matches!(&shell.read(cx).explore.browser.state,BrowseState::Search {query,keyword,..} if *query==field && keyword=="原词"));
+    });
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx,|s,cx|{
+        assert!(matches!(&s.explore.browser.state,BrowseState::Search {query,keyword,..} if *query==field && keyword.is_empty()));
+        assert_eq!(field.read(cx).text, "");
+    });
 }

@@ -4,9 +4,10 @@ mod cookies;
 use crate::{SourceJsError, SourceJsResult};
 pub use controls::{DiagnosticsSnapshot, RequestDiagnostic};
 use controls::{HostControls, RequestLane};
+pub use cookies::Cookie;
 use cookies::Cookies;
-pub use cookies::{COOKIE_STORE_KEY, Cookie};
 use encoding_rs::{Encoding, UTF_8};
+pub use koma_core::COOKIE_STORE_KEY;
 use reqwest::{
     Client, Method, Response, StatusCode,
     header::{CONTENT_TYPE, RETRY_AFTER, USER_AGENT},
@@ -258,16 +259,21 @@ impl HttpClient {
         };
         let (response, _flight) = self.send(method, url, headers, body, lane).await?;
         let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str().to_ascii_lowercase(),
-                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                )
-            })
-            .collect();
+        let mut headers = HashMap::<String, String>::new();
+        for (name, value) in response.headers() {
+            let entry = headers.entry(name.to_string());
+            // Set-Cookie may contain commas in Expires. Preserve line boundaries.
+            let combined = entry
+                .and_modify(|text| {
+                    text.push_str(if name == reqwest::header::SET_COOKIE {
+                        "\n"
+                    } else {
+                        ", "
+                    });
+                })
+                .or_default();
+            combined.push_str(&String::from_utf8_lossy(value.as_bytes()));
+        }
         let body = if as_bytes {
             HttpBody::Bytes(read_limited(response, MAX_BINARY_RESPONSE_BYTES).await?)
         } else {
@@ -280,7 +286,10 @@ impl HttpClient {
         })
     }
 
-    pub(crate) async fn fetch_text(&self, url: &str) -> SourceJsResult<String> {
+    pub(crate) async fn fetch_text_with_origin(
+        &self,
+        url: &str,
+    ) -> SourceJsResult<(String, String)> {
         for attempt in 0..2 {
             let (response, flight) = self
                 .send(Method::GET, url, &HashMap::new(), None, RequestLane::Api)
@@ -293,7 +302,14 @@ impl HttpClient {
                     continue;
                 }
             }
-            return read_text(response.error_for_status()?).await;
+            // The offline transport substitutes a socket and disables redirects.
+            // Its loopback address is never the catalog's logical origin.
+            let final_url = if self.loopback.is_some() {
+                Url::parse(url)?.to_string()
+            } else {
+                response.url().to_string()
+            };
+            return Ok((read_text(response.error_for_status()?).await?, final_url));
         }
         Err(SourceJsError::Invalid("unexpected empty retry loop".into()))
     }
@@ -311,14 +327,7 @@ fn is_retryable_send_error(err: &reqwest::Error) -> bool {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn redirect_cools_final_host_and_strips_signed_url_from_error() -> SourceJsResult<()> {
-        use tokio::{
-            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-            net::TcpListener,
-        };
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
+    fn redirect_client(address: SocketAddr) -> SourceJsResult<HttpClient> {
         let client = HttpClient {
             active: Arc::default(),
             controls: Arc::default(),
@@ -330,6 +339,68 @@ mod tests {
             .resolve("cdn.example.org", address)
             .build()?;
         assert!(client.active().client.set(transport).is_ok());
+        Ok(client)
+    }
+
+    #[tokio::test]
+    async fn scripts_and_catalog_use_effective_cross_origin_url() -> SourceJsResult<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let client = redirect_client(listener.local_addr()?)?;
+        let script = "http://cdn.example.org/src/demo.js";
+        let index = "http://cdn.example.org/src/index.json?rev=2";
+        let json = r#"[{"name":"Demo","fileName":"demo.js","key":"d","version":"1"}]"#;
+        let server = async {
+            for (target, body) in [(script, "source"), (index, json)] {
+                for (status, text) in [
+                    (format!("302 Found\r\nLocation: {target}"), ""),
+                    ("200 OK".into(), body),
+                ] {
+                    let (socket, _) = listener.accept().await?;
+                    let mut reader = BufReader::new(socket);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await? != 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",
+                        text.len()
+                    );
+                    reader.get_mut().write_all(reply.as_bytes()).await?;
+                }
+            }
+            SourceJsResult::Ok(())
+        };
+        let fetch = async {
+            let result = client
+                .fetch_script_with_origin("http://api.example.org/script")
+                .await?;
+            assert_eq!(result, ("source".into(), script.into()));
+            let entries = client.fetch_catalog("http://api.example.org/index").await?;
+            assert_eq!(entries[0].catalog_url, index);
+            assert_eq!(entries[0].download_url, script);
+            SourceJsResult::Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(fetch, server)
+        })
+        .await
+        .map_err(|_| SourceJsError::Timeout("redirect"))??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn redirect_cools_final_host_and_strips_signed_url_from_error() -> SourceJsResult<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let client = redirect_client(address)?;
         let server = async {
             for response in [
                 "302 Found\r\nLocation: http://cdn.example.org/private?ticket=secret",
@@ -348,7 +419,7 @@ mod tests {
             }
             SourceJsResult::Ok(())
         };
-        let request = client.fetch_text("http://api.example.org/start");
+        let request = client.fetch_script("http://api.example.org/start");
         let (result, fixture) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(request, server)
         })
@@ -364,7 +435,7 @@ mod tests {
             "cdn.example.org"
         );
         assert!(matches!(
-            client.fetch_text("http://cdn.example.org/next").await,
+            client.fetch_script("http://cdn.example.org/next").await,
             Err(SourceJsError::RateLimited { .. })
         ));
         drop(
@@ -411,7 +482,7 @@ mod tests {
             _ = listener.accept() => panic!("second request reached server"),
         }
         assert!(matches!(
-            client.fetch_text(url).await,
+            client.fetch_script(url).await,
             Err(SourceJsError::RateLimited { .. })
         ));
         let stats = client.diagnostics_snapshot();
@@ -478,10 +549,9 @@ mod tests {
             }
             SourceJsResult::Ok(())
         };
-        let (body, ()) = tokio::try_join!(
-            client.fetch_text("https://catalog.example/index.json"),
-            server
-        )?;
+        let url = "https://catalog.example/index.json";
+        let ((body, origin), ()) = tokio::try_join!(client.fetch_script_with_origin(url), server)?;
+        assert_eq!(origin, url);
         assert_eq!(body, "ok");
         assert_eq!(client.diagnostics_snapshot().total_requests, 2);
         Ok(())
@@ -521,7 +591,9 @@ mod tests {
             get_counter.fetch_add(1, Ordering::SeqCst);
             reader
                 .get_mut()
-                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 7\r\n\r\nretried")
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 7\r\n\r\nretried",
+                )
                 .await?;
             drop(reader);
 

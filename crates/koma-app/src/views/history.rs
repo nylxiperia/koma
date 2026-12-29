@@ -87,7 +87,9 @@ impl AppShell {
             .collect::<Vec<_>>();
         self.media.thumbnails(&locations, window, cx);
         let content = grid.rows(height, |i| {
-            let (row, title, cover) = cards[i - grid.cards.start];
+            let Some(&(row, title, cover)) = cards.get(i - grid.cards.start) else {
+                return div().into_any_element();
+            };
             let id = row.comic_id.clone();
             let target = id.clone();
             let card = button(

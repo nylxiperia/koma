@@ -564,8 +564,23 @@ fn installed_sources_and_download_tasks_round_trip() -> TestResult {
         error: None,
         updated_at_unix: 7,
     };
-    db.upsert_download_task(&task)?;
-    task.status = DownloadStatus::Failed;
+    for status in [
+        DownloadStatus::Queued,
+        DownloadStatus::Downloading,
+        DownloadStatus::Paused,
+        DownloadStatus::Completed,
+        DownloadStatus::Failed,
+    ] {
+        task.status = status;
+        db.upsert_download_task(&task)?;
+        assert_eq!(db.list_download_tasks()?, std::slice::from_ref(&task));
+    }
+    Connection::open(paths.library_db())?
+        .execute("UPDATE download_tasks SET status='invalid'", [])?;
+    assert!(matches!(
+        db.list_download_tasks(),
+        Err(StorageError::Database(_))
+    ));
     task.completed_pages = 3;
     task.error = Some("offline".into());
     db.upsert_download_task(&task)?;

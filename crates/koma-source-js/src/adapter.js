@@ -1,3 +1,6 @@
+((SourceStateError, sendMessage, __buffer, __modify, race) => (joinLogin) => {
+let __koma_source;
+
 // Normalize ordered Maps and objects before crossing the JSON boundary.
 function __entries(value) {
     return value instanceof Map ? Array.from(value) : Object.entries(value ?? {});
@@ -40,6 +43,7 @@ function __setting([key, spec]) {
 }
 
 function __metadata(s) {
+    __koma_source = s;
     ComicSource.sources[s.key] = s;
     const cookieFields = Array.isArray(s.account?.loginWithCookies?.fields)
         ? s.account.loginWithCookies.fields.map(String)
@@ -104,9 +108,7 @@ async function __initialize(s, strict) {
             if (Array.isArray(saved) && saved.length > 0) {
                 const ok = await s.account.loginWithCookies.validate(saved.map(String));
                 if (!ok) {
-                    s.deleteData("account");
-                    s.deleteData("token");
-                    __clear_all_cookies();
+                    clearCredentials(s);
                 }
             }
         }
@@ -119,6 +121,19 @@ async function __initialize(s, strict) {
 
 function __clear_all_cookies() {
     sendMessage({ method: "cookie", function: "clear_all" });
+}
+
+function clearCredentials(s) {
+    let failed = false, first;
+    for (const clean of [() => s.deleteData("account"), () => s.deleteData("token"), __clear_all_cookies]) {
+        try {
+            clean();
+        } catch (error) {
+            if (!failed) first = error;
+            failed = true;
+        }
+    }
+    if (failed) throw first;
 }
 
 function __remote(url) {
@@ -263,7 +278,6 @@ async function __detail(s, id, implicitSingle) {
             group,
             order: chapters.length,
             page_count: null,
-            is_downloaded: false,
         });
     }
     if (info.chapters == null) add(implicitSingle, "正文", null);
@@ -284,7 +298,6 @@ async function __detail(s, id, implicitSingle) {
 
 let __auth_gen = 0;
 let __logout_in_progress = 0;
-let __relogin_promise = null;
 
 function __is_login_expired(err) {
     const msg = String(err?.message ?? err ?? "").toLowerCase();
@@ -293,22 +306,15 @@ function __is_login_expired(err) {
 
 async function __relogin(s, gen) {
     if (__logout_in_progress || gen !== __auth_gen) return false;
-    if (__relogin_promise) return __relogin_promise;
     if (typeof s.account?.login !== "function") return false;
-    const saved = s.loadData("account");
-    if (!Array.isArray(saved) || saved.length < 2) return false;
-    // Defer invocation so even synchronous failures settle the published promise.
-    const p = Promise.resolve().then(async () => {
+    return joinLogin(async (start) => {
+        await start;
         if (__logout_in_progress || gen !== __auth_gen) return false;
+        const saved = s.loadData("account");
+        if (!Array.isArray(saved) || saved.length < 2) return false;
         await s.account.login(String(saved[0]), String(saved[1]));
         return !__logout_in_progress && gen === __auth_gen;
     });
-    __relogin_promise = p;
-    const clear = () => {
-        if (__relogin_promise === p) __relogin_promise = null;
-    };
-    p.then(clear, clear);
-    return p;
 }
 
 async function __with_relogin(s, fn) {
@@ -381,7 +387,7 @@ async function __image(s, url, comic, ep) {
     }
 }
 
-async function __koma_call(op, args) {
+async function __koma_call(op, args, cancelled) {
     const s = __koma_source;
     switch (op) {
         case "initialize":
@@ -420,9 +426,7 @@ async function __koma_call(op, args) {
             const gen = ++__auth_gen;
             await s.account.login(String(args[0]), String(args[1]));
             if (gen !== __auth_gen) {
-                s.deleteData("account");
-                s.deleteData("token");
-                __clear_all_cookies();
+                clearCredentials(s);
                 throw new Error("login canceled by logout");
             }
             s.saveData("account", [String(args[0]), String(args[1])]);
@@ -441,9 +445,7 @@ async function __koma_call(op, args) {
                 throw new Error("cookie validation failed");
             }
             if (gen !== __auth_gen) {
-                s.deleteData("account");
-                s.deleteData("token");
-                __clear_all_cookies();
+                clearCredentials(s);
                 throw new Error("login canceled by logout");
             }
             s.saveData("account", values);
@@ -453,18 +455,16 @@ async function __koma_call(op, args) {
             __logout_in_progress++;
             __auth_gen++;
             try {
-                if (__relogin_promise) {
-                    try {
-                        await __relogin_promise;
-                    } catch (_) {}
+                try {
+                    await joinLogin();
+                } catch (error) {
+                    if (error?.name === "AbortError") return null;
                 }
-                await s.account?.logout?.();
+                await race([s.account?.logout?.(), cancelled]);
             } finally {
                 __auth_gen++;
                 __logout_in_progress--;
-                s.deleteData("account");
-                s.deleteData("token");
-                __clear_all_cookies();
+                clearCredentials(s);
             }
             return null;
         }
@@ -499,3 +499,6 @@ async function __koma_call(op, args) {
             throw new Error("unknown source operation");
     }
 }
+
+return { metadata: __metadata, call: __koma_call };
+})(SourceStateError, sendMessage, __buffer, __modify, Promise.race.bind(Promise))

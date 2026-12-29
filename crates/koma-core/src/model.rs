@@ -72,7 +72,6 @@ pub struct Chapter {
     pub group: Option<String>,
     pub order: usize,
     pub page_count: Option<usize>,
-    pub is_downloaded: bool,
 }
 
 /// Where the raw encoded bytes of a comic page live.
@@ -294,6 +293,29 @@ pub enum DownloadStatus {
     Paused,
     Completed,
     Failed,
+}
+
+impl DownloadStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Downloading => "downloading",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn decode(value: &str) -> Option<Self> {
+        match value {
+            "queued" => Some(Self::Queued),
+            "downloading" => Some(Self::Downloading),
+            "paused" => Some(Self::Paused),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

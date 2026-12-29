@@ -3,7 +3,9 @@ use super::{
     drawer::{page_from_fraction, page_index},
     hud::{adjacent_chapters, parse_zoom_percent},
     layout::horizontal_turn,
-    page_favorite::{PageFavoriteAction, PageFavoriteOutcome, extension, matches_page},
+    page_favorite::{
+        DisplayedPage, PageFavoriteAction, PageFavoriteOutcome, extension, matches_page,
+    },
 };
 use crate::media::PageReader;
 use crate::router::Route;
@@ -49,7 +51,6 @@ fn neighbors_follow_source_order_without_crossing_groups() {
         group: None,
         order: 0,
         page_count: None,
-        is_downloaded: false,
     });
     let [first, second, third, fourth, last] = chapters.each_ref().map(|ch| ch.id.clone());
     assert_eq!(adjacent_chapters(&chapters, &first), [None, Some(&second)]);
@@ -204,7 +205,6 @@ fn reader_hud_only_renders_available_chapter_buttons(cx: &mut gpui::TestAppConte
                         order,
                         group: None,
                         page_count: Some(1),
-                        is_downloaded: true,
                     })
                     .collect(),
             });
@@ -252,7 +252,10 @@ fn mode_menu_blocks_reader_shortcuts(cx: &mut gpui::TestAppContext) {
     for key in ["right", "space", "=", "-"] {
         cx.simulate_keystrokes(key);
         shell.read_with(cx, |s, _| {
-            assert!(s.mode_menu != crate::views::mode_picker::ModeMenu::Closed);
+            assert!(matches!(
+                s.popover,
+                crate::views::shell::ActivePopover::Mode(_)
+            ));
             let Some(view) = &s.reader else {
                 panic!("reader")
             };
@@ -466,11 +469,11 @@ fn headless_reader_toolbar_and_open_drawer_render_in_every_mode() -> anyhow::Res
                     assert_eq!(view.page_label(), "08 / 24");
                     shell.reader = Some(view);
                     for menu in crate::views::mode_picker::ModeMenu::STATES {
-                        shell.mode_menu = menu;
+                        shell.popover = menu;
                         let _ = shell.reader_hud(palette, None, cx);
                     }
                     shell.dismiss_overlays();
-                    assert!(shell.mode_menu == crate::views::mode_picker::ModeMenu::Closed);
+                    assert!(!shell.popover.is_open());
                     let Some(view) = &mut shell.reader else {
                         panic!("missing reader")
                     };
@@ -571,8 +574,7 @@ fn changed_page_preserves_original_favorite_and_removes_only_matching_bytes() ->
             &db,
             &local,
             &location,
-            None,
-            None,
+            DisplayedPage::default(),
             FavoriteImageMeta {
                 source_comic_id: Some(page.comic_id.clone()),
                 source_chapter_id: Some(page.chapter_id.clone()),
@@ -636,8 +638,11 @@ fn remote_favorites_hash_and_save_the_displayed_bytes_offline() -> anyhow::Resul
             &db,
             &PageReader::default(),
             &location,
-            Some((3, 2)),
-            Some(&bytes),
+            DisplayedPage {
+                dimensions: Some((3, 2)),
+                content_id: Some(&id),
+                source_bytes: Some(&bytes),
+            },
             FavoriteImageMeta {
                 source_comic_id: Some(ComicId {
                     source_id: SourceId("demo".into()),
@@ -658,6 +663,125 @@ fn remote_favorites_hash_and_save_the_displayed_bytes_offline() -> anyhow::Resul
     assert_eq!(db.list_favorite_images()?, []);
     drop(db);
     std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn rendered_local_page_save_verifies_content_hash_and_rejects_modified_file() -> anyhow::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let db = LibraryDb::open(
+        root.path().join("library.sqlite"),
+        root.path().join("gallery"),
+    )?;
+    let path = root.path().join("local_page.png");
+    let location = PageLocation::LocalFile {
+        path: path.to_string_lossy().into_owned(),
+    };
+    let local = PageReader::default();
+    let page = reader(1, ReadingMode::HorizontalPaged).page_id();
+    let meta = || FavoriteImageMeta {
+        source_comic_id: Some(page.comic_id.clone()),
+        source_chapter_id: Some(page.chapter_id.clone()),
+        source_page_index: Some(page.index),
+        ..FavoriteImageMeta::default()
+    };
+
+    image::RgbaImage::new(2, 2).save(&path)?;
+    let rendered_id = FavoriteImageId(content_hash_hex(&std::fs::read(&path)?));
+
+    // Mutate the file on disk after rendering (different dimensions and content).
+    image::RgbaImage::new(5, 3).save(&path)?;
+    let updated_id = FavoriteImageId(content_hash_hex(&std::fs::read(&path)?));
+    assert_ne!(rendered_id, updated_id);
+
+    // Saving with the stale rendered content_id must be rejected without writing stale dimensions.
+    let stale_outcome = PageFavoriteAction::Save.apply(
+        &db,
+        &local,
+        &location,
+        DisplayedPage {
+            dimensions: Some((2, 2)),
+            content_id: Some(&rendered_id),
+            source_bytes: None,
+        },
+        meta(),
+    )?;
+    assert!(matches!(stale_outcome, PageFavoriteOutcome::ContentChanged));
+    assert_eq!(db.list_favorite_images()?, []);
+
+    // Once reloaded with matching content_id and dimensions, save succeeds.
+    let fresh_outcome = PageFavoriteAction::Save.apply(
+        &db,
+        &local,
+        &location,
+        DisplayedPage {
+            dimensions: Some((5, 3)),
+            content_id: Some(&updated_id),
+            source_bytes: None,
+        },
+        meta(),
+    )?;
+    let PageFavoriteOutcome::Saved(saved) = fresh_outcome else {
+        anyhow::bail!("expected matching local page to be saved");
+    };
+    assert_eq!(saved.id, updated_id);
+    assert_eq!((saved.width, saved.height), (5, 3));
+    Ok(())
+}
+
+#[test]
+fn headless_rendered_local_page_save_rejects_file_modified_after_render() -> anyhow::Result<()> {
+    use koma_core::AppConfig;
+    use koma_storage::{AppPaths, ConfigStore};
+
+    let root = tempfile::tempdir()?;
+    let paths = AppPaths::under_root(root.path());
+    paths.ensure_all()?;
+    let path = root.path().join("target.png");
+    image::RgbaImage::new(3, 2).save(&path)?;
+    let location = PageLocation::LocalFile {
+        path: path.to_string_lossy().into_owned(),
+    };
+    let mut view = reader(2, ReadingMode::VerticalContinuous);
+    view.pages[1].location = location.clone();
+
+    let paths_for_ui = paths.clone();
+    gpui_platform::headless().run(move |cx| {
+        let store = ConfigStore::new(paths_for_ui.config_file());
+        let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths_for_ui, cx));
+        cx.spawn(async move |cx| {
+            if let Some(startup) = shell.update(cx, |s, _| s.persistence.pending.take()) {
+                startup.await;
+            }
+            let save = shell.update(cx, |s, cx| {
+                s.reader = Some(view);
+                s.media.mount_local_page(location.clone());
+                // Overwrite the image file on disk after the reader rendered it.
+                assert!(image::RgbaImage::new(7, 4).save(&path).is_ok());
+                s.update_reader_page(1, PageFavoriteAction::Save, cx);
+                s.persistence.pending.take()
+            });
+            if let Some(save) = save {
+                save.await;
+            }
+            shell.update(cx, |s, _| {
+                assert_eq!(s.favorite_images, []);
+                assert_eq!(
+                    s.reader
+                        .as_ref()
+                        .and_then(|r| r.hint.as_ref().map(|(text, _)| *text)),
+                    Some("图片文件已变动，请重新加载页面后再收藏。")
+                );
+            });
+            shell.update(cx, AppShell::close_services).await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+
+    let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
+    assert_eq!(db.list_favorite_images()?, []);
     Ok(())
 }
 
@@ -860,4 +984,73 @@ fn horizontal_shortcuts_follow_direction_and_vertical_keys_follow_axis() {
             Some(Command::Reset)
         );
     }
+}
+
+#[gpui::test]
+fn escape_from_reader_fields_keeps_drawer_and_dropdown_blocks_shortcuts(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::views::{dropdown::DropdownKind, shell::ActivePopover};
+    use koma_storage::{AppPaths, ConfigStore};
+    let Ok(root) = tempfile::tempdir() else {
+        panic!("temp directory")
+    };
+    let paths = AppPaths::under_root(root.path());
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        let mut s = AppShell::new(
+            koma_core::AppConfig::default(),
+            ConfigStore::new(paths.config_file()),
+            &paths,
+            cx,
+        );
+        s.persistence.pending = None;
+        let mut view = reader(5, ReadingMode::HorizontalPaged);
+        view.toggle_drawer();
+        let page = view.page_id();
+        s.history.navigate(Route::Reader {
+            comic_id: page.comic_id,
+            chapter_id: page.chapter_id,
+        });
+        s.reader = Some(view);
+        window.focus(&s.focus_handle(), cx);
+        s
+    });
+    let fields = shell.read_with(cx, |s, _| [s.page_input.clone(), s.zoom_input.clone()]);
+    for field in fields {
+        cx.update(|window, cx| {
+            field.update(cx, |input, cx| {
+                input.focus_and_select_all(window, cx);
+                input.replace(None, "42", false, None, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            assert!(!field.read(cx).is_focused(window));
+            assert_eq!(field.read(cx).text, "42");
+            assert!(
+                shell
+                    .read(cx)
+                    .reader
+                    .as_ref()
+                    .is_some_and(|v| v.drawer_open)
+            );
+        });
+    }
+    cx.simulate_keystrokes("escape");
+    shell.update(cx, |s, cx| {
+        assert!(s.reader.as_ref().is_some_and(|v| !v.drawer_open));
+        s.popover = ActivePopover::Dropdown(DropdownKind::Style);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab right space escape");
+    shell.read_with(cx, |s, _| {
+        assert!(!s.popover.is_open());
+        assert!(
+            s.reader
+                .as_ref()
+                .is_some_and(|v| v.state.current_page() == 0)
+        );
+    });
 }

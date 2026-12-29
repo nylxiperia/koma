@@ -1,13 +1,13 @@
 use super::chapter_groups;
 use crate::{
     router::Route,
-    views::{AppShell, reader::ReaderView},
+    views::{AppShell, persistence::SnapshotState, reader::ReaderView},
 };
 use gpui::{Window, prelude::*};
 use koma_core::{ChapterId, ComicDetail, ComicId, DownloadStatus, ReadingProgress, SourceId};
 use koma_storage::{load_chapter_pages, load_comic_detail};
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::views) enum OpenTarget {
     Browse,
     Detail,
@@ -15,6 +15,71 @@ pub(in crate::views) enum OpenTarget {
     Page(ChapterId, usize),
     History,
     Refresh,
+}
+
+#[derive(Default)]
+pub(in crate::views) struct OpenSession {
+    generation: u64,
+    pub(in crate::views) state: OpenState,
+}
+
+#[derive(Default)]
+pub(in crate::views) enum OpenState {
+    #[default]
+    Idle,
+    Loading {
+        comic: ComicId,
+        task: gpui::Task<()>,
+    },
+    WaitingForSource {
+        comic: ComicId,
+        target: OpenTarget,
+    },
+    WaitingForSnapshot {
+        comic: ComicId,
+        pending: PendingSnapshotOpen,
+    },
+}
+
+pub(in crate::views) enum PendingSnapshotOpen {
+    Detail(OpenTarget),
+    Pages(ChapterId),
+}
+
+impl OpenSession {
+    pub(in crate::views) fn comic(&self) -> Option<&ComicId> {
+        match &self.state {
+            OpenState::Idle => None,
+            OpenState::Loading { comic, .. }
+            | OpenState::WaitingForSource { comic, .. }
+            | OpenState::WaitingForSnapshot { comic, .. } => Some(comic),
+        }
+    }
+
+    pub(in crate::views) fn cancel(&mut self) -> u64 {
+        self.generation += 1;
+        if let OpenState::Loading { task, .. } = std::mem::take(&mut self.state) {
+            drop(task);
+        }
+        self.generation
+    }
+
+    fn finish(&mut self, generation: u64) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.state = OpenState::Idle;
+        true
+    }
+
+    #[cfg(test)]
+    pub(in crate::views) fn take_task(&mut self) -> Option<gpui::Task<()>> {
+        if let OpenState::Loading { task, .. } = &mut self.state {
+            Some(std::mem::replace(task, gpui::Task::ready(())))
+        } else {
+            None
+        }
+    }
 }
 
 pub(super) fn chapter_route(comic: &ComicId, chapter: &ChapterId) -> Route {
@@ -71,21 +136,73 @@ pub(super) fn explorer_path(path: &str) -> String {
     }
 }
 
-pub(in crate::views) fn reveal_path(raw: &str) {
-    let path = explorer_path(raw);
-    if let Err(error) = std::process::Command::new("explorer.exe")
-        .arg("/select,")
-        .arg(&path)
-        .status()
-    {
-        eprintln!("Could not show {path} in Explorer: {error}");
-    }
-}
-
 impl AppShell {
+    pub(in crate::views) fn open_in_explorer(
+        path: impl FnOnce() -> anyhow::Result<std::path::PathBuf> + Send + 'static,
+        select: bool,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |shell, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let path = path()?;
+                    let mut command = std::process::Command::new("explorer.exe");
+                    if select {
+                        std::fs::metadata(&path)?;
+                    } else {
+                        std::fs::create_dir_all(&path)?;
+                    }
+                    let path = path
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("路径无法转换为文本。"))?;
+                    let mut normalized = explorer_path(path);
+                    while normalized.len() > 3 && normalized.ends_with('\\') {
+                        normalized.pop();
+                    }
+                    anyhow::ensure!(!normalized.contains('"'), "路径包含无效字符。");
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        let quoted = if normalized.ends_with('\\')
+                            && !normalized.contains([',', ' ', '\t'])
+                        {
+                            normalized
+                        } else {
+                            let trailing =
+                                normalized.chars().rev().take_while(|&c| c == '\\').count();
+                            let pad = "\\".repeat(trailing);
+                            format!("\"{normalized}{pad}\"")
+                        };
+                        if select {
+                            command.raw_arg(format!("/select,{quoted}"));
+                        } else {
+                            command.raw_arg(quoted);
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        if select {
+                            command.arg("/select,");
+                        }
+                        command.arg(normalized);
+                    }
+                    command.spawn()?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await;
+            if let Err(error) = result {
+                let _ = shell.update(cx, |shell, cx| {
+                    shell
+                        .toast
+                        .show(format!("无法在资源管理器中打开。{error}"), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(in crate::views) fn open_status(&self) -> Option<String> {
-        (self.opening.is_some() || self.waiting_for_source.is_some())
-            .then(|| "正在加载…".to_owned())
+        self.open.comic().is_some().then(|| "正在加载…".to_owned())
     }
 
     pub(in crate::views) fn refresh_detail(&mut self, cx: &mut Context<Self>) {
@@ -112,17 +229,64 @@ impl AppShell {
         }
     }
 
-    pub(in crate::views) fn cancel_open(&mut self) {
-        self.opening_gen += 1;
-        self.opening = None;
-        self.opening_comic = None;
-        self.waiting_for_source = None;
+    pub(in crate::views) fn resume_snapshot_open(&mut self, cx: &mut Context<Self>) {
+        if let OpenState::WaitingForSnapshot { comic, pending } = &self.open.state {
+            match pending {
+                PendingSnapshotOpen::Detail(target) => {
+                    self.load_detail(comic.clone(), target.clone(), cx);
+                }
+                PendingSnapshotOpen::Pages(chapter) => {
+                    self.load_pages(comic.clone(), chapter.clone(), None, cx);
+                }
+            }
+        }
     }
 
-    fn begin_open(&mut self, comic: &ComicId) -> u64 {
-        self.cancel_open();
-        self.opening_comic = Some(comic.clone());
-        self.opening_gen
+    fn awaiting_source(&self, id: &SourceId) -> bool {
+        self.explore.restoring.contains(id)
+            || (id.0 != SourceId::LOCAL
+                && self.sources.is_none()
+                && self.persistence.snapshot_state == SnapshotState::Loading)
+    }
+
+    fn required_chapter<'a>(&'a self, target: &'a OpenTarget) -> Option<&'a ChapterId> {
+        match (target, self.history.current()) {
+            (OpenTarget::Page(chapter, _), _)
+            | (
+                OpenTarget::History,
+                Route::Reader {
+                    chapter_id: chapter,
+                    ..
+                },
+            ) => Some(chapter),
+            _ => None,
+        }
+    }
+
+    pub(in crate::views) fn settle_source_open(&mut self, cx: &mut Context<Self>) {
+        let OpenState::WaitingForSource { comic, target } = &self.open.state else {
+            return;
+        };
+        let id = &comic.source_id;
+        if self.explore.restoring.contains(id) {
+            return;
+        }
+        if self.explore.loaded.contains_key(id)
+            || self.downloaded_detail(comic).is_some_and(|detail| {
+                self.required_chapter(target)
+                    .is_none_or(|chapter| detail.chapters.iter().any(|c| &c.id == chapter))
+            })
+        {
+            self.load_detail(comic.clone(), target.clone(), cx);
+        } else {
+            // A failed restore has already shown the more specific source error.
+            if !self.explore.broken.contains_key(id) {
+                self.toast
+                    .show("无法打开漫画。漫画源不可用或已禁用。".into(), cx);
+            }
+            self.open.cancel();
+            cx.notify();
+        }
     }
 
     // The shell owns a single navigation task. Replacing or dropping it
@@ -137,28 +301,32 @@ impl AppShell {
         let sources = self.sources.clone();
         let fallback = self.downloaded_detail(&comic);
         cx.notify();
-        let generation = self.begin_open(&comic);
-        let requested = match (&target, self.history.current()) {
-            (OpenTarget::Page(chapter, _), _)
-            | (
-                OpenTarget::History,
-                Route::Reader {
-                    chapter_id: chapter,
-                    ..
-                },
-            ) => Some(chapter),
-            (OpenTarget::Browse, _) => self.reading_progress.get(&comic).map(|p| &p.chapter_id),
-            _ => None,
+        let generation = self.open.cancel();
+        if target == OpenTarget::Browse
+            && self.persistence.snapshot_state == SnapshotState::Loading
+            && !self.reading_progress.contains_key(&comic)
+        {
+            self.open.state = OpenState::WaitingForSnapshot {
+                comic,
+                pending: PendingSnapshotOpen::Detail(target),
+            };
+            return;
+        }
+        let requested = if target == OpenTarget::Browse {
+            self.reading_progress.get(&comic).map(|p| &p.chapter_id)
+        } else {
+            self.required_chapter(&target)
         };
-        if self.explore.restoring.contains(&comic.source_id)
+        if self.awaiting_source(&comic.source_id)
             && fallback.as_ref().is_none_or(|detail| {
                 requested.is_some_and(|id| !detail.chapters.iter().any(|c| &c.id == id))
             })
         {
-            self.waiting_for_source = Some((comic, target));
+            self.open.state = OpenState::WaitingForSource { comic, target };
             return;
         }
-        self.opening = Some(cx.spawn(async move |shell, cx| {
+        let pending_comic = comic.clone();
+        let task = cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_spawn(async move {
                     if comic.source_id.0 == SourceId::LOCAL {
@@ -175,11 +343,9 @@ impl AppShell {
                 })
                 .await;
             if let Err(error) = shell.update(cx, |shell, cx| {
-                if shell.opening_gen != generation {
+                if !shell.open.finish(generation) {
                     return;
                 }
-                shell.opening = None;
-                shell.opening_comic = None;
                 let partial = result.is_err();
                 let result = result.or_else(|error| {
                     if fallback.is_some() {
@@ -220,7 +386,24 @@ impl AppShell {
             }) {
                 eprintln!("Updating comic: {error}");
             }
-        }));
+        });
+        self.open.state = OpenState::Loading {
+            comic: pending_comic,
+            task,
+        };
+    }
+
+    fn wait_for_chapter(&mut self, comic: ComicId, chapter: ChapterId, start: Option<usize>) {
+        let index = start.unwrap_or_else(|| {
+            self.reading_progress
+                .get(&comic)
+                .filter(|p| p.chapter_id == chapter)
+                .map_or(0, |p| p.page_index)
+        });
+        self.open.state = OpenState::WaitingForSource {
+            comic,
+            target: OpenTarget::Page(chapter, index),
+        };
     }
 
     pub(in crate::views) fn load_pages(
@@ -238,10 +421,25 @@ impl AppShell {
                 .clone();
             Some((manager.reader(), task))
         });
+        let generation = self.open.cancel();
+        if start.is_none()
+            && self.persistence.snapshot_state == SnapshotState::Loading
+            && !self.reading_progress.contains_key(&comic)
+        {
+            self.open.state = OpenState::WaitingForSnapshot {
+                comic,
+                pending: PendingSnapshotOpen::Pages(chapter),
+            };
+            return;
+        }
+        if offline.is_none() && self.awaiting_source(&comic.source_id) {
+            self.wait_for_chapter(comic, chapter, start);
+            return;
+        }
         let comic_id = comic.clone();
         let chapter_id = chapter.clone();
-        let generation = self.begin_open(&comic);
-        self.opening = Some(cx.spawn(async move |shell, cx| {
+        let pending_comic = comic.clone();
+        let task = cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_spawn(async move {
                     let pages = if comic.source_id.0 == SourceId::LOCAL {
@@ -261,11 +459,9 @@ impl AppShell {
                 })
                 .await;
             if let Err(error) = shell.update(cx, |shell, cx| {
-                if shell.opening_gen != generation {
+                if !shell.open.finish(generation) {
                     return;
                 }
-                shell.opening = None;
-                shell.opening_comic = None;
                 match result {
                     Ok((comic, chapter, pages)) if !pages.is_empty() => {
                         let saved = shell
@@ -299,20 +495,9 @@ impl AppShell {
                     Ok(_) => shell.toast.show("本话没有可阅读的页面。".into(), cx),
                     Err(error) => {
                         if comic_id.source_id.0 != SourceId::LOCAL
-                            && (shell.sources.is_none()
-                                || shell.explore.restoring.contains(&comic_id.source_id))
+                            && shell.explore.restoring.contains(&comic_id.source_id)
                         {
-                            let target = OpenTarget::Page(
-                                chapter_id.clone(),
-                                start.unwrap_or_else(|| {
-                                    shell
-                                        .reading_progress
-                                        .get(&comic_id)
-                                        .filter(|p| p.chapter_id == chapter_id)
-                                        .map_or(0, |p| p.page_index)
-                                }),
-                            );
-                            shell.waiting_for_source = Some((comic_id.clone(), target));
+                            shell.wait_for_chapter(comic_id, chapter_id, start);
                         } else {
                             shell.toast.show(format!("无法打开章节。{error}"), cx);
                         }
@@ -322,6 +507,10 @@ impl AppShell {
             }) {
                 eprintln!("Updating chapter: {error}");
             }
-        }));
+        });
+        self.open.state = OpenState::Loading {
+            comic: pending_comic,
+            task,
+        };
     }
 }

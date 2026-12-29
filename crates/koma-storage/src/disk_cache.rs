@@ -17,7 +17,7 @@ use papaya::{Compute, Operation};
 use rusqlite::{Connection, TransactionBehavior, params};
 use tempfile::NamedTempFile;
 
-use crate::{StorageError, StorageResult};
+use crate::{ProcessLock, StorageError, StorageResult};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DiskCacheStats {
@@ -102,6 +102,7 @@ enum ActorMsg {
 
 pub struct DiskCache {
     blobs: PathBuf,
+    staging: PathBuf,
     index: Index,
     tx: SyncSender<ActorMsg>,
     worker: Option<JoinHandle<()>>,
@@ -123,24 +124,13 @@ impl DiskCache {
         let dir = cache_dir.as_ref();
         let blobs = dir.join("blobs");
         fs::create_dir_all(&blobs).map_err(|e| StorageError::io(&blobs, e))?;
-        let lock_path = dir.join("cache.lock");
-        let lock = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| StorageError::io(&lock_path, e))?;
-        lock.try_lock().map_err(|error| {
-            let cause = match error {
-                fs::TryLockError::WouldBlock => std::io::Error::new(
-                    ErrorKind::WouldBlock,
-                    "image cache is already in use by another instance",
-                ),
-                fs::TryLockError::Error(e) => e,
-            };
-            StorageError::io(&lock_path, cause)
-        })?;
+        let lock = ProcessLock::acquire(
+            &dir.join("cache.lock"),
+            "image cache is already in use by another instance",
+        )?;
+        // Only startup under the exclusive lock can know that no put is staging bytes.
+        let staging = dir.join("staging");
+        reset_staging(&staging).map_err(|e| StorageError::io(&staging, e))?;
         let db = Connection::open(dir.join("index.sqlite"))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
@@ -169,6 +159,7 @@ impl DiskCache {
             .map_err(|e| StorageError::io(dir, e))?;
         Ok(Self {
             blobs,
+            staging,
             index,
             tx,
             worker: Some(worker),
@@ -270,9 +261,8 @@ impl DiskCache {
         {
             return Ok(false);
         }
-        // Stage beside blobs/ so a concurrent clear cannot sweep an in-progress put.
-        let dir = self.blobs.parent().unwrap_or(&self.blobs);
-        let mut temp_file = NamedTempFile::new_in(dir).map_err(|e| StorageError::io(dir, e))?;
+        let mut temp_file =
+            NamedTempFile::new_in(&self.staging).map_err(|e| StorageError::io(&self.staging, e))?;
         temp_file
             .write_all(bytes)
             .map_err(|e| StorageError::io(temp_file.path(), e))?;
@@ -307,7 +297,23 @@ struct Actor {
     blobs: PathBuf,
     index: Index,
     touches: HashMap<Digest, i64>,
-    _lock: fs::File,
+    _lock: ProcessLock,
+}
+
+fn reset_staging(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(std::io::Error::other("invalid cache staging directory"));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 impl Actor {

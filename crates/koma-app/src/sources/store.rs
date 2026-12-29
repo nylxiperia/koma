@@ -1,7 +1,7 @@
 #[cfg(windows)]
 use super::cred;
 use anyhow::Result;
-use koma_core::{CoreResult, InstalledSourceRecord, SourceStateStore};
+use koma_core::{CoreError, CoreResult, InstalledSourceRecord, SourceStateStore};
 use koma_storage::LibraryDb;
 use serde_json::Value;
 use std::{
@@ -81,6 +81,7 @@ pub(super) struct SwitchableSourceStore {
 enum StorePhase {
     Isolated(Staged),
     Live(SourceStore),
+    Retired,
 }
 
 impl SwitchableSourceStore {
@@ -88,6 +89,35 @@ impl SwitchableSourceStore {
         Self {
             phase: RwLock::new(StorePhase::Isolated(Staged::default())),
         }
+    }
+
+    pub(super) fn live(store: SourceStore) -> Self {
+        Self {
+            phase: RwLock::new(StorePhase::Live(store)),
+        }
+    }
+
+    fn retired() -> CoreError {
+        CoreError::Storage("漫画源已停用或已替换。".into())
+    }
+
+    pub(super) fn retire(&self) {
+        *self
+            .phase
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = StorePhase::Retired;
+    }
+
+    // Drain in-flight access before the SQLite transaction. A failed commit
+    // must leave the original worker live, without an intervening write gap.
+    pub(super) fn retire_on_commit(&self, commit: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut phase = self
+            .phase
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        commit()?;
+        *phase = StorePhase::Retired;
+        Ok(())
     }
 
     pub(super) fn commit_to_live(
@@ -117,7 +147,11 @@ impl SwitchableSourceStore {
         store
             .0
             .commit_source_install_checked(record, catalog, data, &staged.settings, expected)?;
-        *phase = StorePhase::Live(store);
+        *phase = if record.enabled {
+            StorePhase::Live(store)
+        } else {
+            StorePhase::Retired
+        };
         Ok(())
     }
 
@@ -131,6 +165,7 @@ impl SwitchableSourceStore {
                 staged.data.insert(key.to_owned(), value.cloned());
                 Ok(())
             }
+            StorePhase::Retired => Err(Self::retired()),
             StorePhase::Live(store) => match value {
                 Some(value) => store.save_data(source, key, value),
                 None => store.delete_data(source, key),
@@ -147,6 +182,7 @@ impl SourceStateStore for SwitchableSourceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             StorePhase::Isolated(staged) => Ok(staged.data.get(key).cloned().flatten()),
+            StorePhase::Retired => Err(Self::retired()),
             StorePhase::Live(store) => store.load_data(source, key),
         }
     }
@@ -166,6 +202,7 @@ impl SourceStateStore for SwitchableSourceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             StorePhase::Isolated(staged) => Ok(staged.settings.get(key).cloned()),
+            StorePhase::Retired => Err(Self::retired()),
             StorePhase::Live(store) => store.load_setting(source, key),
         }
     }
@@ -180,6 +217,7 @@ impl SourceStateStore for SwitchableSourceStore {
                 staged.settings.insert(key.to_owned(), value.clone());
                 Ok(())
             }
+            StorePhase::Retired => Err(Self::retired()),
             StorePhase::Live(store) => store.save_setting(source, key, value),
         }
     }

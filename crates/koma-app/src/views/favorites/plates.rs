@@ -95,13 +95,8 @@ impl AppShell {
     }
 
     pub(super) fn open_image_directory(&mut self, cx: &mut Context<Self>) {
-        if let Err(e) = std::fs::create_dir_all(&self.images_dir).and_then(|()| {
-            std::process::Command::new("explorer.exe")
-                .arg(&self.images_dir)
-                .spawn()
-        }) {
-            self.toast.show(format!("无法打开图片目录。{e}"), cx);
-        }
+        let path = self.images_dir.clone();
+        Self::open_in_explorer(move || Ok(path), false, cx);
     }
 
     pub(super) fn image_grid(

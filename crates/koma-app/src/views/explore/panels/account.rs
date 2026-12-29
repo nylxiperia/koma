@@ -37,28 +37,29 @@ impl AppShell {
             cx.notify();
             return;
         }
-        let source = id.clone();
-        self.mutate_source(
+        self.mutate_source_state(
+            id.clone(),
+            true,
             cx,
-            move |m| m.login(&source, &username, &password),
-            move |shell, result, cx| match result {
-                Ok(status) => {
-                    if let Some(info) = shell.explore.loaded.get_mut(&id) {
-                        info.account_status = status;
-                    }
-                    if let Some(Panel::Settings {
+            move |m, source| m.login(source, &username, &password),
+            move |shell, result, cx| {
+                if (result.is_ok()
+                    || shell
+                        .explore
+                        .loaded
+                        .get(&id)
+                        .is_some_and(|info| info.account_status.logged_in))
+                    && let Some(Panel::Settings {
                         id: current,
                         account_pass,
                         ..
                     }) = &shell.settings.sources.panel
-                        && *current == id
-                        && let Some(pass) = account_pass
-                    {
-                        pass.update(cx, |input, cx| input.set_text(String::new(), cx));
-                    }
-                    shell.on_source_auth_changed(&id, cx);
+                    && *current == id
+                    && let Some(pass) = account_pass
+                {
+                    pass.update(cx, |input, cx| input.set_text(String::new(), cx));
                 }
-                Err(e) => {
+                if let Err(e) = result {
                     let msg = format!("登录失败。{e}");
                     shell.toast.show(msg, cx);
                 }
@@ -81,29 +82,30 @@ impl AppShell {
             cx.notify();
             return;
         }
-        let source = id.clone();
-        self.mutate_source(
+        self.mutate_source_state(
+            id.clone(),
+            true,
             cx,
-            move |m| m.login_with_cookies(&source, values),
-            move |shell, result, cx| match result {
-                Ok(status) => {
-                    if let Some(info) = shell.explore.loaded.get_mut(&id) {
-                        info.account_status = status;
-                    }
-                    if let Some(Panel::Settings {
+            move |m, source| m.login_with_cookies(source, values),
+            move |shell, result, cx| {
+                if (result.is_ok()
+                    || shell
+                        .explore
+                        .loaded
+                        .get(&id)
+                        .is_some_and(|info| info.account_status.logged_in))
+                    && let Some(Panel::Settings {
                         id: current,
                         cookie_inputs,
                         ..
                     }) = &shell.settings.sources.panel
-                        && *current == id
-                    {
-                        for (_, field) in cookie_inputs {
-                            field.update(cx, |input, cx| input.set_text(String::new(), cx));
-                        }
+                    && *current == id
+                {
+                    for (_, field) in cookie_inputs {
+                        field.update(cx, |input, cx| input.set_text(String::new(), cx));
                     }
-                    shell.on_source_auth_changed(&id, cx);
                 }
-                Err(e) => {
+                if let Err(e) = result {
                     let msg = format!("Cookie 登录失败。{e}");
                     shell.toast.show(msg, cx);
                 }
@@ -115,39 +117,43 @@ impl AppShell {
         if self.explore.mutation.is_some() {
             return;
         }
-        let source = id.clone();
-        self.mutate_source(
+        self.mutate_source_state(
+            id.clone(),
+            true,
             cx,
-            move |m| m.logout(&source),
-            move |shell, result, cx| match result {
-                Ok((status, remote_err)) => {
-                    if let Some(info) = shell.explore.loaded.get_mut(&id) {
-                        info.account_status = status;
-                    }
-                    if let Some(Panel::Settings {
+            crate::sources::SourceManager::logout,
+            move |shell, result, cx| {
+                if (result.is_ok()
+                    || shell
+                        .explore
+                        .loaded
+                        .get(&id)
+                        .is_none_or(|info| !info.account_status.logged_in))
+                    && let Some(Panel::Settings {
                         id: current,
                         account_pass,
                         cookie_inputs,
                         ..
                     }) = &shell.settings.sources.panel
-                        && *current == id
-                    {
-                        if let Some(pass) = account_pass {
-                            pass.update(cx, |input, cx| input.set_text(String::new(), cx));
-                        }
-                        for (_, field) in cookie_inputs {
-                            field.update(cx, |input, cx| input.set_text(String::new(), cx));
-                        }
+                    && *current == id
+                {
+                    if let Some(pass) = account_pass {
+                        pass.update(cx, |input, cx| input.set_text(String::new(), cx));
                     }
-                    shell.on_source_auth_changed(&id, cx);
-                    if let Some(err) = remote_err {
+                    for (_, field) in cookie_inputs {
+                        field.update(cx, |input, cx| input.set_text(String::new(), cx));
+                    }
+                }
+                match result {
+                    Ok((_, Some(err))) => {
                         let msg = format!("已清除本地登录态，但远端退出失败。{err}");
                         shell.toast.show(msg, cx);
                     }
-                }
-                Err(e) => {
-                    let msg = format!("退出登录失败。{e}");
-                    shell.toast.show(msg, cx);
+                    Ok((_, None)) => {}
+                    Err(e) => {
+                        let msg = format!("退出登录失败。{e}");
+                        shell.toast.show(msg, cx);
+                    }
                 }
             },
         );

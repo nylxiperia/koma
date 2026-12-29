@@ -38,18 +38,61 @@ pub(super) struct Explore {
 
 #[derive(Default)]
 struct Browser {
-    mode: Option<Mode>,
-    tab: usize,
-    query: Option<Entity<Input>>,
-    keyword: String,
-    catalog: Option<CategoryCatalog>,
-    category: Option<CategoryItem>,
-    options: Vec<String>,
+    state: BrowseState,
     content: Option<ExploreContent>,
     grids: Vec<Grid>,
     scroll: ScrollHandle,
     pending: Option<Task<()>>,
     started: bool,
+}
+
+#[derive(Default)]
+enum BrowseState {
+    #[default]
+    Inactive,
+    Discover {
+        tab: usize,
+    },
+    Latest,
+    Categories {
+        catalog: Option<CategoryCatalog>,
+        selected: Option<CategorySelection>,
+    },
+    Search {
+        query: Entity<Input>,
+        keyword: String,
+        options: Vec<String>,
+    },
+}
+
+struct CategorySelection {
+    item: CategoryItem,
+    options: Vec<String>,
+}
+
+impl BrowseState {
+    fn mode(&self) -> Option<Mode> {
+        Some(match self {
+            Self::Inactive => return None,
+            Self::Discover { .. } => Mode::Discover,
+            Self::Latest => Mode::Latest,
+            Self::Categories { .. } => Mode::Categories,
+            Self::Search { .. } => Mode::Search,
+        })
+    }
+
+    fn search(text: String, info: Option<&SourceInfo>, cx: &mut Context<AppShell>) -> Self {
+        let options = info
+            .into_iter()
+            .flat_map(|s| &s.search)
+            .map(|group| default_option(&group.options))
+            .collect();
+        Self::Search {
+            keyword: text.trim().to_owned(),
+            query: Input::new(text, cx),
+            options,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -168,14 +211,17 @@ impl Request {
 
 impl Browser {
     fn request(&self) -> Option<Request> {
-        Some(match self.mode? {
-            Mode::Discover => Request::Discover(self.tab),
-            Mode::Latest => Request::Latest,
-            Mode::Categories => self.category.clone().map_or(Request::Categories, |item| {
-                Request::Category(item, self.options.clone())
-            }),
-            Mode::Search if self.keyword.is_empty() => return None,
-            Mode::Search => Request::Search(self.keyword.clone(), self.options.clone()),
+        Some(match &self.state {
+            BrowseState::Discover { tab } => Request::Discover(*tab),
+            BrowseState::Latest => Request::Latest,
+            BrowseState::Categories { selected: None, .. } => Request::Categories,
+            BrowseState::Categories {
+                selected: Some(s), ..
+            } => Request::Category(s.item.clone(), s.options.clone()),
+            BrowseState::Search {
+                keyword, options, ..
+            } if !keyword.is_empty() => Request::Search(keyword.clone(), options.clone()),
+            BrowseState::Inactive | BrowseState::Search { .. } => return None,
         })
     }
 
@@ -188,7 +234,11 @@ impl Browser {
 
     fn accept(&mut self, response: Response, append: bool) {
         match response {
-            Response::Categories(catalog) => self.catalog = Some(catalog),
+            Response::Categories(next) => {
+                if let BrowseState::Categories { catalog, .. } = &mut self.state {
+                    *catalog = Some(next);
+                }
+            }
             Response::Feed(mut content) => {
                 if append
                     && let (Some(ExploreContent::Paged(old)), ExploreContent::Paged(new)) =
@@ -206,17 +256,6 @@ impl Browser {
                 self.content = Some(content);
             }
         }
-    }
-
-    fn category_filters(&self) -> impl Iterator<Item = &CategoryOptionGroup> {
-        self.catalog
-            .iter()
-            .flat_map(|c| &c.option_groups)
-            .filter(|group| {
-                self.category
-                    .as_ref()
-                    .is_some_and(|item| visible(group, target(item)))
-            })
     }
 
     fn sections(&self) -> Vec<(&str, &[ComicSummary])> {
@@ -298,7 +337,10 @@ impl AppShell {
     }
 
     fn activate_source(&mut self, id: Option<SourceId>, cx: &mut Context<Self>) {
-        self.dropdown.open = None;
+        // Startup can select a source while an unrelated settings picker is open.
+        if matches!(self.popover, super::shell::ActivePopover::Dropdown(_)) {
+            self.close_popovers();
+        }
         let active = id.as_ref().map(|source| source.0.clone());
         if (active.is_some() || self.explore.restoring.is_empty())
             && self.config.active_source != active
@@ -309,29 +351,32 @@ impl AppShell {
         self.gallery.reset_remote();
         self.start_favorites(cx);
         let mode = self.explore.info().and_then(|s| modes(s).next());
-        self.explore.browser = Browser::default();
         if let Some(mode) = mode {
             self.select_mode(mode, cx);
+        } else {
+            self.explore.browser = Browser::default();
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn select_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        let mut browser = Browser {
-            mode: Some(mode),
+        let state = match mode {
+            Mode::Discover => BrowseState::Discover { tab: 0 },
+            Mode::Latest => BrowseState::Latest,
+            Mode::Categories => BrowseState::Categories {
+                catalog: None,
+                selected: None,
+            },
+            Mode::Search => BrowseState::search(String::new(), self.explore.info(), cx),
+        };
+        self.show_browser(state, cx);
+    }
+
+    fn show_browser(&mut self, state: BrowseState, cx: &mut Context<Self>) {
+        self.explore.browser = Browser {
+            state,
             ..Browser::default()
         };
-        if mode == Mode::Search {
-            browser.query = Some(Input::new(String::new(), cx));
-            if let Some(info) = self.explore.info() {
-                browser.options = info
-                    .search
-                    .iter()
-                    .map(|g| default_option(&g.options))
-                    .collect();
-            }
-        }
-        self.explore.browser = browser;
         self.start_exploring(cx);
         cx.notify();
     }
@@ -346,7 +391,7 @@ impl AppShell {
     }
 
     pub(super) fn refresh_explore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dropdown.open = None;
+        self.close_popovers();
         window.focus(&self.focus_handle(), cx);
         self.media.reset(self.config.decode_cache_mib, cx);
         self.fetch_feed(false, cx);
@@ -389,35 +434,35 @@ impl AppShell {
     }
 
     fn submit_search(&mut self, cx: &mut Context<Self>) {
-        let browser = &mut self.explore.browser;
-        if let Some(query) = &browser.query {
-            browser.keyword = query.read(cx).text.trim().to_owned();
+        if let BrowseState::Search { query, keyword, .. } = &mut self.explore.browser.state {
+            query.read(cx).text.trim().clone_into(keyword);
             self.fetch_feed(false, cx);
         }
     }
 
     fn open_category(&mut self, item: CategoryItem, cx: &mut Context<Self>) {
         if item.triggers_search {
-            self.select_mode(Mode::Search, cx);
-            self.explore.browser.query = Some(Input::new(target(&item).to_owned(), cx));
-            self.submit_search(cx);
-        } else {
-            let browser = &mut self.explore.browser;
-            browser.category = Some(item);
-            let options = browser
-                .category_filters()
+            let state = BrowseState::search(target(&item).to_owned(), self.explore.info(), cx);
+            self.show_browser(state, cx);
+        } else if let BrowseState::Categories {
+            catalog: Some(catalog),
+            selected,
+        } = &mut self.explore.browser.state
+        {
+            let options = catalog
+                .option_groups
+                .iter()
+                .filter(|g| visible(g, target(&item)))
                 .map(|g| default_option(&g.options))
                 .collect();
-            browser.options = options;
+            *selected = Some(CategorySelection { item, options });
             self.fetch_feed(false, cx);
         }
     }
 
     pub(super) fn escape_explore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dropdown.open.is_some() {
-            self.dropdown.open = None;
-        } else if self.explore.browser.mode == Some(Mode::Search) {
-            self.explore.browser.query = Some(Input::new(String::new(), cx));
+        if let BrowseState::Search { query, .. } = &self.explore.browser.state {
+            query.update(cx, |input, cx| input.set_text(String::new(), cx));
             self.submit_search(cx);
         } else {
             return;
@@ -450,35 +495,34 @@ impl AppShell {
         let mut column = div().flex().flex_none().flex_col().w_full().gap(px(20.));
         if let Some(info) = state.info() {
             column = column.child(self.running_head(info, palette, cx));
-            match browser.mode {
-                Some(Mode::Search) => {
-                    if let Some(query) = &browser.query {
-                        column = column.child(
-                            div()
-                                .flex()
-                                .max_w(px(480.))
-                                .gap(px(6.))
-                                .items_center()
-                                .child(input::field(
-                                    query,
-                                    "搜索漫画…",
-                                    palette,
-                                    Some(window),
-                                    cx,
-                                    |s, _, cx| s.submit_search(cx),
-                                ))
-                                .child(pages::pill(
-                                    "submit-search",
-                                    "搜索",
-                                    false,
-                                    palette,
-                                    cx.listener(|s, _, _, cx| s.submit_search(cx)),
-                                )),
-                        );
-                    }
+            match &browser.state {
+                BrowseState::Search { query, options, .. } => {
+                    column = column.child(
+                        div()
+                            .flex()
+                            .max_w(px(480.))
+                            .gap(px(6.))
+                            .items_center()
+                            .child(input::field(
+                                query,
+                                "搜索漫画…",
+                                palette,
+                                Some(window),
+                                cx,
+                                |s, _, cx| s.submit_search(cx),
+                            ))
+                            .child(pages::pill(
+                                "submit-search",
+                                "搜索",
+                                false,
+                                palette,
+                                cx.listener(|s, _, _, cx| s.submit_search(cx)),
+                            )),
+                    );
                     for (i, group) in info.search.iter().enumerate() {
-                        column = column.child(self.options(
+                        column = column.child(Self::options(
                             i,
+                            options.get(i),
                             &group.label,
                             &group.options,
                             palette,
@@ -486,7 +530,12 @@ impl AppShell {
                         ));
                     }
                 }
-                Some(Mode::Categories) => column = column.child(self.categories(palette, cx)),
+                BrowseState::Categories {
+                    catalog: Some(catalog),
+                    selected,
+                } => {
+                    column = column.child(self.categories(catalog, selected.as_ref(), palette, cx));
+                }
                 _ => {}
             }
         } else if !state.loaded.is_empty() {
@@ -586,7 +635,7 @@ impl AppShell {
                 pages::pill(
                     mode.label(),
                     mode.label(),
-                    browser.mode == Some(mode),
+                    browser.state.mode() == Some(mode),
                     palette,
                     cx.listener(move |shell, _, _, cx| shell.select_mode(mode, cx)),
                 )
@@ -597,18 +646,22 @@ impl AppShell {
             .gap(pages::HEADER_GAP)
             .child(head)
             .when(
-                browser.mode == Some(Mode::Discover) && info.pages.len() > 1,
+                matches!(browser.state, BrowseState::Discover { .. }) && info.pages.len() > 1,
                 |el| {
                     el.child(pills().children(info.pages.iter().map(|page| {
                         let i = page.index;
                         pages::pill(
                             ("page", i),
                             page.title.clone(),
-                            browser.tab == i,
+                            matches!(browser.state,BrowseState::Discover {tab} if tab == i),
                             palette,
                             cx.listener(move |shell, _, _, cx| {
-                                shell.explore.browser.tab = i;
-                                shell.fetch_feed(false, cx);
+                                if let BrowseState::Discover { tab } =
+                                    &mut shell.explore.browser.state
+                                {
+                                    *tab = i;
+                                    shell.fetch_feed(false, cx);
+                                }
                             }),
                         )
                     })))
@@ -616,10 +669,15 @@ impl AppShell {
             )
     }
 
-    fn categories(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
-        let browser = &self.explore.browser;
+    fn categories(
+        &self,
+        catalog: &CategoryCatalog,
+        selection: Option<&CategorySelection>,
+        palette: ThemePalette,
+        cx: &Context<Self>,
+    ) -> Div {
         let mut column = div().flex().flex_col().flex_none().gap(px(18.));
-        if let Some(item) = &browser.category {
+        if let Some(CategorySelection { item, options }) = selection {
             column = column.child(
                 pills()
                     .child(pages::pill(
@@ -630,16 +688,30 @@ impl AppShell {
                         cx.listener(|s, _, _, cx| {
                             let browser = &mut s.explore.browser;
                             browser.reset_results();
-                            browser.category = None;
+                            if let BrowseState::Categories { selected, .. } = &mut browser.state {
+                                *selected = None;
+                            }
                             cx.notify();
                         }),
                     ))
                     .child(pages::heading(self, item.label.clone())),
             );
-            for (i, group) in browser.category_filters().enumerate() {
-                column = column.child(self.options(i, "", &group.options, palette, cx));
+            for (i, group) in catalog
+                .option_groups
+                .iter()
+                .filter(|g| visible(g, target(item)))
+                .enumerate()
+            {
+                column = column.child(Self::options(
+                    i,
+                    options.get(i),
+                    "",
+                    &group.options,
+                    palette,
+                    cx,
+                ));
             }
-        } else if let Some(catalog) = &browser.catalog {
+        } else {
             for (i, group) in catalog.groups.iter().enumerate() {
                 column = column
                     .when(!group.name.is_empty(), |el| {
@@ -663,14 +735,13 @@ impl AppShell {
     }
 
     fn options(
-        &self,
         index: usize,
+        selected: Option<&String>,
         label: &str,
         choices: &[OptionChoice],
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> Div {
-        let selected = self.explore.browser.options.get(index);
         pills()
             .when(!label.is_empty(), |el| {
                 el.child(
@@ -689,9 +760,17 @@ impl AppShell {
                     selected == Some(&value),
                     palette,
                     cx.listener(move |s, _, _, cx| {
-                        if let Some(slot) = s.explore.browser.options.get_mut(index) {
+                        let (BrowseState::Search { options, .. }
+                        | BrowseState::Categories {
+                            selected: Some(CategorySelection { options, .. }),
+                            ..
+                        }) = &mut s.explore.browser.state
+                        else {
+                            return;
+                        };
+                        if let Some(slot) = options.get_mut(index) {
                             slot.clone_from(&value);
-                            if s.explore.browser.mode == Some(Mode::Search) {
+                            if matches!(s.explore.browser.state, BrowseState::Search { .. }) {
                                 s.submit_search(cx);
                             } else {
                                 s.fetch_feed(false, cx);

@@ -1,4 +1,5 @@
 mod fonts;
+pub(super) use fonts::FontPicker;
 
 use gpui::{
     App, Div, FocusHandle, FontWeight, Pixels, ScrollHandle, Window, div, prelude::*, px, rems,
@@ -161,8 +162,7 @@ pub(super) struct SettingsState {
     pub(super) sources: SourceSettings,
     scroll: ScrollHandle,
     appearance: FocusHandle,
-    font_trigger: FocusHandle,
-    picker: Option<fonts::FontPicker>,
+    pub(super) font_trigger: FocusHandle,
     reading: FocusHandle,
     source_section: FocusHandle,
     last_tab_section: Option<usize>,
@@ -177,7 +177,6 @@ impl SettingsState {
             scroll: ScrollHandle::new(),
             appearance: cx.focus_handle(),
             font_trigger: cx.focus_handle().tab_stop(true),
-            picker: None,
             reading: cx.focus_handle(),
             source_section: cx.focus_handle(),
             last_tab_section: None,
@@ -190,80 +189,26 @@ impl SettingsState {
         }
     }
 
-    pub(super) fn picker_open(&self) -> bool {
-        self.picker.is_some()
-    }
-
-    pub fn close_picker(&mut self) {
-        self.picker = None;
-    }
-
     pub fn clear_tab_section(&mut self) {
         self.last_tab_section = None;
     }
 
-    pub fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<AppShell>) {
-        self.close_picker();
-        window.focus(&self.font_trigger, cx);
-    }
-
-    pub fn handle_key(
-        &mut self,
-        stroke: &gpui::Keystroke,
-        window: &mut Window,
-        cx: &mut Context<AppShell>,
-    ) -> Option<fonts::FontChoice> {
-        let key = stroke.key.as_str();
-        let shift = stroke.modifiers.shift;
-        if let Some(picker) = &mut self.picker {
-            if stroke.modifiers.alt || (stroke.modifiers.control && key != "backspace") {
-                return None;
-            }
-            match key {
-                "escape" if picker.is_empty() || !picker.search_focused(window) => {
-                    self.dismiss_picker(window, cx);
-                }
-                "escape" | "backspace" if picker.search_focused(window) => {
-                    picker.erase(key == "escape", window);
-                    picker.reset_caret(cx);
-                }
-                "tab" | "up" | "down" => {
-                    picker.move_focus(key == "up" || (key == "tab" && shift));
-                }
-                "enter" => {
-                    cx.stop_propagation();
-                    let chosen = picker.active_family()?;
-                    self.dismiss_picker(window, cx);
-                    return Some(chosen);
-                }
-                // Native text commits include spaces and composed characters.
-                _ => return None,
-            }
-            cx.notify();
-            cx.stop_propagation();
-        } else if key == "tab" {
-            if shift {
-                window.focus_prev(cx);
-            } else {
-                window.focus_next(cx);
-            }
-            let section = if self.appearance.contains_focused(window, cx) {
-                Some(0)
-            } else if self.reading.contains_focused(window, cx) {
-                Some(1)
-            } else if self.source_section.contains_focused(window, cx) {
-                Some(2)
-            } else {
-                None
-            };
-            if let Some(index) = section
-                && self.last_tab_section != Some(index)
-            {
-                self.scroll.scroll_to_item(index);
-            }
-            self.last_tab_section = section;
+    pub(super) fn scroll_to_focus(&mut self, window: &Window, cx: &App) {
+        let section = if self.appearance.contains_focused(window, cx) {
+            Some(0)
+        } else if self.reading.contains_focused(window, cx) {
+            Some(1)
+        } else if self.source_section.contains_focused(window, cx) {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(index) = section
+            && self.last_tab_section != Some(index)
+        {
+            self.scroll.scroll_to_item(index);
         }
-        None
+        self.last_tab_section = section;
     }
 }
 
@@ -515,7 +460,7 @@ mod tests {
                             for mode in ReadingMode::ALL {
                                 s.config.default_reading_mode = mode;
                                 for menu in crate::views::mode_picker::ModeMenu::STATES {
-                                    s.mode_menu = menu;
+                                    s.popover = menu;
                                     let _ = settings_page(
                                         s,
                                         ThemePalette::resolve(style, theme),

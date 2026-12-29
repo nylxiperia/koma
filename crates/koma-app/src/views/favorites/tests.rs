@@ -70,25 +70,25 @@ fn shared_source_switch_and_cloud_folder_workflow() -> anyhow::Result<()> {
                 assert_eq!(s.explore.loaded.len(), 2, "{:?}", s.toast.message);
                 s.history.navigate(Route::Explore);
                 s.select_source(Some(alpha.clone()), cx);
-                assert!(!s.gallery.remote_started);
+                assert!(matches!(s.gallery.remote, RemoteSyncState::Idle));
                 s.history.navigate(Route::Favorites);
                 s.start_favorites(cx);
-                assert!(s.gallery.remote_started);
+                assert!(!matches!(s.gallery.remote, RemoteSyncState::Idle));
                 assert!(s.can_refresh_favorites());
                 assert_eq!(s.refresh_generation(), None);
                 s.select_source(Some(beta.clone()), cx);
                 assert_eq!(s.explore.info().map(|i| &i.descriptor.id), Some(&beta));
-                assert!(s.gallery.remote_pending.is_some());
+                assert!(s.gallery.remote.busy());
                 s.history.navigate(Route::Explore);
                 s.select_source(Some(alpha.clone()), cx);
-                assert!(s.gallery.remote_pending.is_none());
+                assert!(!s.gallery.remote.busy());
                 s.toggle_remote_favorite(&book, cx);
             });
             if let Some(job) = shell.update(cx, |s, _| s.explore.mutation.take()) {
                 job.await;
             }
             shell.update(cx, |s, cx| {
-                let Some(Dialog::Create { name, pending, .. }) = &s.dialog else {
+                let Some(Dialog::Create { name, pending, .. }) = s.dialog.current() else {
                     panic!("expected create dialog: {:?}", s.toast.message);
                 };
                 assert_eq!(pending.as_ref(), Some(&book.id));
@@ -112,7 +112,7 @@ fn shared_source_switch_and_cloud_folder_workflow() -> anyhow::Result<()> {
             }
             shell.update(cx, |s, cx| {
                 assert!(s.gallery.has_remote_favorite(&book.id));
-                assert!(s.dialog.is_none());
+                assert!(s.dialog.current().is_none());
                 s.create_folder(alpha.clone(), "second".into(), None, cx);
             });
             if let Some(job) = shell.update(cx, |s, _| s.explore.mutation.take()) {
@@ -132,7 +132,7 @@ fn shared_source_switch_and_cloud_folder_workflow() -> anyhow::Result<()> {
                 job.await;
             }
             shell.update(cx, |s, cx| {
-                assert!(s.dialog.is_none());
+                assert!(s.dialog.current().is_none());
                 assert!(s.gallery.has_remote_favorite(&book.id));
                 s.toggle_remote_favorite(&book, cx);
             });
@@ -163,7 +163,7 @@ fn shared_source_switch_and_cloud_folder_workflow() -> anyhow::Result<()> {
                     folders,
                     can_create,
                     ..
-                }) = &s.dialog
+                }) = s.dialog.current()
                 else {
                     panic!("expected a choice of folders")
                 };
@@ -176,7 +176,7 @@ fn shared_source_switch_and_cloud_folder_workflow() -> anyhow::Result<()> {
                 s.gallery.remote_folders.retain(|f| f.id == "first");
                 s.reload_favorites(&alpha, cx);
             });
-            if let Some(job) = shell.update(cx, |s, _| s.gallery.remote_pending.take()) {
+            if let Some(job) = shell.update(cx, |s, _| s.gallery.remote.take_task()) {
                 job.await;
             }
             shell.update(cx, |s, cx| {
@@ -184,7 +184,10 @@ fn shared_source_switch_and_cloud_folder_workflow() -> anyhow::Result<()> {
                 assert_eq!(s.gallery.active_folder.as_deref(), Some("second"));
                 let palette = ThemePalette::from(s.config.theme);
                 assert!(s.sync_button(palette, cx).style().background.is_none());
-                s.gallery.remote_error = Some("offline".into());
+                s.gallery.remote = RemoteSyncState::Failed {
+                    message: "offline".into(),
+                    previous: None,
+                };
                 assert_eq!(
                     s.sync_button(palette, cx).style().background,
                     Some(palette.surface.into())
@@ -194,16 +197,13 @@ fn shared_source_switch_and_cloud_folder_workflow() -> anyhow::Result<()> {
             if let Some(job) = shell.update(cx, |s, _| s.explore.mutation.take()) {
                 job.await;
             }
-            if let Some(job) = shell.update(cx, |s, _| s.gallery.remote_pending.take()) {
+            if let Some(job) = shell.update(cx, |s, _| s.gallery.remote.take_task()) {
                 job.await;
             }
             shell.update(cx, |s, _| {
                 assert_eq!(s.gallery.remote_folders.len(), 1);
                 assert_eq!(s.gallery.active_folder.as_deref(), Some("first"));
-                assert_eq!(
-                    s.gallery.remote_page.as_ref().map(|p| p.items.len()),
-                    Some(1)
-                );
+                assert_eq!(s.gallery.remote.page().map(|p| p.items.len()), Some(1));
             });
             shell.update(cx, AppShell::close_services).await;
             cx.update(|cx| cx.quit());
@@ -250,4 +250,50 @@ fn transient_503_matches_standalone_status_code_only() {
     assert!(!is_transient_503("Invalid status code: 210"));
     assert!(!is_transient_503("Login expired"));
     assert!(!is_transient_503("comic 15032 not found"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn first_sync_failure_renders_retry_and_reload_invalidates_error(cx: &mut gpui::TestAppContext) {
+    use koma_storage::{AppPaths, ConfigStore};
+    let Ok(root) = tempfile::tempdir() else {
+        panic!("temp directory")
+    };
+    let paths = AppPaths::under_root(root.path());
+    let id = SourceId("demo".into());
+    let (shell, cx) = cx.add_window_view(|_, cx| {
+        let mut s = AppShell::new(
+            koma_core::AppConfig::default(),
+            ConfigStore::new(paths.config_file()),
+            &paths,
+            cx,
+        );
+        s.persistence.pending = None;
+        let mut info = crate::views::test_source(&id);
+        info.descriptor.capabilities.favorites = true;
+        s.explore.loaded.insert(id.clone(), info);
+        s.explore.active = Some(id.clone());
+        s.history.navigate(Route::Favorites);
+        s.start_favorites(cx);
+        s
+    });
+    cx.run_until_parked();
+    let Some(retry) = cx.debug_bounds("retry-favorites") else {
+        panic!("missing inline retry")
+    };
+    let generation = shell.read_with(cx, |s,_| {
+        assert!(matches!(&s.gallery.remote, RemoteSyncState::Failed {message, previous:None} if message.contains("漫画源服务尚未就绪")));
+        s.gallery.remote_gen
+    });
+    cx.simulate_click(retry.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        assert!(s.gallery.remote_gen > generation);
+        assert!(matches!(s.gallery.remote, RemoteSyncState::Failed { .. }));
+        let generation = s.gallery.remote_gen;
+        s.history.navigate(Route::Explore);
+        s.reload_favorites(&id, cx);
+        assert!(s.gallery.remote_gen > generation);
+        assert!(matches!(s.gallery.remote, RemoteSyncState::Idle));
+    });
 }

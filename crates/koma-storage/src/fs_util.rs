@@ -4,9 +4,14 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+pub(crate) fn file_matches_hash(path: &Path, hash: &str) -> io::Result<bool> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(path)?)?;
+    Ok(hasher.finalize().to_hex().as_str() == hash)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum WriteMode {
-    Replace,
     ReplaceSynced,
     CreateSynced,
 }
@@ -15,9 +20,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: WriteMode) -> io::Re
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut temp = NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
-    if !matches!(mode, WriteMode::Replace) {
-        temp.as_file().sync_all()?;
-    }
+    temp.as_file().sync_all()?;
     if matches!(mode, WriteMode::CreateSynced) {
         return temp.persist_noclobber(path).map(drop).map_err(|e| e.error);
     }

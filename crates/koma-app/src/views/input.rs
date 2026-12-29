@@ -43,10 +43,6 @@ impl Caret {
         self.visible = !self.visible;
         cx.notify();
     }
-
-    pub(super) fn is_visible(&self) -> bool {
-        self.visible
-    }
 }
 
 impl Render for Caret {
@@ -75,6 +71,7 @@ pub(super) struct Input {
     caret_color: Rc<Cell<Rgba>>,
     blink: Option<Task<()>>,
     blur: Option<gpui::Subscription>,
+    focus_listener: Option<gpui::Subscription>,
 }
 
 impl Input {
@@ -87,9 +84,19 @@ impl Input {
     }
 
     fn build(text: String, masked: bool, cx: &mut Context<AppShell>) -> Entity<Self> {
+        let input = Self::create(text, masked, false, cx);
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        input
+    }
+
+    pub(super) fn font_search(cx: &mut gpui::App) -> Entity<Self> {
+        Self::create(String::new(), false, true, cx)
+    }
+
+    fn create(text: String, masked: bool, compact: bool, cx: &mut gpui::App) -> Entity<Self> {
         let end = text.encode_utf16().count();
-        let (caret, caret_color) = Caret::new(None, false, cx);
-        let input = cx.new(|cx| Self {
+        let (caret, caret_color) = Caret::new(compact.then_some(14.), compact, cx);
+        cx.new(|cx| Self {
             text,
             edit_gen: 0,
             masked,
@@ -100,18 +107,34 @@ impl Input {
             caret_color,
             blink: None,
             blur: None,
-        });
-        cx.observe(&input, |_, _, cx| cx.notify()).detach();
-        input
+            focus_listener: None,
+        })
     }
 
     pub(super) fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
     }
 
+    #[cfg(test)]
+    pub(super) fn blinking(&self) -> bool {
+        self.blink.is_some()
+    }
+
+    pub(super) fn composing(&self) -> bool {
+        self.marked.is_some()
+    }
+
     pub(super) fn focus_and_select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selection = 0..self.text.encode_utf16().count();
         self.focus(window, cx);
+        window.notify_text_input_changed(&self.focus);
+    }
+
+    pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus(window, cx);
+        let len = self.text.encode_utf16().count();
+        self.marked = None;
+        self.replace(Some(0..len), "", false, None, cx);
         window.notify_text_input_changed(&self.focus);
     }
 
@@ -144,7 +167,7 @@ impl Input {
         cx.notify();
     }
 
-    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         self.start_blink(window, cx);
     }
@@ -165,6 +188,9 @@ impl Input {
             return;
         }
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if text.is_empty() && range.is_empty() {
+            return;
+        }
         let start = range.start;
         let len = text.encode_utf16().count();
         units.splice(range, text.encode_utf16());
@@ -264,7 +290,6 @@ pub(super) fn field(
     let value = input.read(cx);
     let focus = value.focus.clone();
     let focused = window.map_or_else(|| value.blink.is_some(), |w| focus.is_focused(w));
-    let needs_blink = focused && value.blink.is_none();
     value.caret_color.set(palette.ink);
     let caret = value.caret.clone();
     let (left, right) = if value.text.is_empty() {
@@ -283,10 +308,8 @@ pub(super) fn field(
             )
         }
     };
-    let entity = input.clone();
     let key = input.clone();
     let click = input.clone();
-    let blink_entity = input.clone();
     div()
         .flex()
         .flex_1()
@@ -318,25 +341,21 @@ pub(super) fn field(
                     cx.stop_propagation();
                 }
             } else if name == "escape" {
-                window.focus(&shell.focus_handle(), cx);
+                if key.read(cx).composing() {
+                    key.update(cx, |input, cx| {
+                        input.marked = None;
+                        window.notify_text_input_changed(&input.focus);
+                        cx.notify();
+                    });
+                } else {
+                    window.focus(&shell.focus_handle(), cx);
+                }
                 cx.stop_propagation();
             } else {
                 key.update(cx, |input, cx| input.key(event, window, cx));
             }
         }))
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), window, cx| {
-                    if needs_blink && focus.is_focused(window) {
-                        blink_entity.update(cx, |input, cx| input.start_blink(window, cx));
-                    }
-                    window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
-                },
-            )
-            .absolute()
-            .size_full(),
-        )
+        .child(input.clone())
         .when(!left.is_empty(), |el| {
             el.child(
                 div()
@@ -361,6 +380,27 @@ pub(super) fn field(
         .when(!right.is_empty(), |el| {
             el.child(div().min_w_0().truncate().child(right))
         })
+}
+
+impl Render for Input {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_listener.is_none() {
+            self.focus_listener = Some(cx.on_focus(&self.focus, window, Self::start_blink));
+            if self.is_focused(window) && self.blink.is_none() {
+                self.start_blink(window, cx);
+            }
+        }
+        let focus = self.focus.clone();
+        let entity = cx.entity();
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
+            },
+        )
+        .absolute()
+        .size_full()
+    }
 }
 
 impl EntityInputHandler for Input {

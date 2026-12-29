@@ -29,6 +29,7 @@ webp = { version = "0.3.1", default-features = false }
 zune-core = "0.5"
 zune-jpeg = "0.5"
 avif-decode = { version = "3.0.0", default-features = false }
+avif-parse = "2.1.0"
 jxl = "0.8.0"
 fast_image_resize = { version = "6.2", features = ["only_u8x4"] }
 moka = { version = "0.12", default-features = false, features = ["sync"] }

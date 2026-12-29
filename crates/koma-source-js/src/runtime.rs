@@ -8,8 +8,10 @@ use oxc_ast::ast::{Expression, Statement};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use rquickjs::{
-    CatchResultExt, Ctx, Function, Object, Promise, Value as JsValue, context::EvalOptions,
-    function::Constructor, promise::PromiseState,
+    CatchResultExt, Ctx, Function, Object, Promise, Value as JsValue,
+    context::EvalOptions,
+    function::{Constructor, Opt},
+    promise::PromiseState,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -99,10 +101,17 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.shutdown.take();
         self.tx.take();
-        if let Some(worker) = self.thread.take()
-            && worker.join().is_err()
-        {
-            eprintln!("Source worker terminated unexpectedly");
+        if let Some(worker) = self.thread.take() {
+            let join = move || {
+                if worker.join().is_err() {
+                    eprintln!("Source worker terminated unexpectedly");
+                }
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(join);
+            } else {
+                join();
+            }
         }
     }
 }
@@ -218,9 +227,9 @@ impl VeneraSource {
                 let setup = || -> SourceJsResult<_> {
                     let rt = Builder::new_current_thread().enable_all().build()?;
                     let budget = Budget::new(deadline, closed);
-                    let context = budget.context()?;
+                    let context = budget.context(256 * 1024 * 1024)?;
                     if let Some(installed) = &state {
-                        worker_http.restore_cookies(installed, strict_init == Some(true));
+                        worker_http.restore_cookies(installed, strict_init == Some(true))?;
                     }
                     Ok((rt, budget, context, Host::new(state, worker_http)))
                 };
@@ -228,14 +237,19 @@ impl VeneraSource {
                     Ok((rt, budget, context, host)) => context.with(|ctx| {
                         let jobs = Jobs::new(budget, operation_timeout);
                         let result = initialize(&ctx, &script, host, &jobs);
-                        let result = if jobs.budget.expired() {
-                            Err(SourceJsError::Timeout("load_from_script"))
-                        } else {
-                            result
-                        };
-                        let installed = result.is_ok() && strict_init.is_some();
-                        if ready.send(result).is_ok() && installed {
-                            LocalSet::new().block_on(&rt, serve(&ctx, &jobs, rx));
+                        if jobs.budget.expired() {
+                            let _ = ready.send(Err(SourceJsError::Timeout("load_from_script")));
+                            return;
+                        }
+                        match result {
+                            Ok((metadata, call)) => {
+                                if ready.send(Ok(metadata)).is_ok() && strict_init.is_some() {
+                                    LocalSet::new().block_on(&rt, serve(&ctx, &jobs, &call, rx));
+                                }
+                            }
+                            Err(err) => {
+                                let _ = ready.send(Err(err));
+                            }
                         }
                     }),
                     Err(err) => {
@@ -512,10 +526,23 @@ fn initialize<'js>(
     script: &str,
     host: Host,
     jobs: &Rc<Jobs<'js>>,
-) -> SourceJsResult<Metadata> {
+) -> SourceJsResult<(Metadata, Function<'js>)> {
     let name = source_class(script)?;
     let host = host.install(ctx, jobs).catch(ctx)?;
-    ctx.eval::<(), _>(include_str!("adapter.js")).catch(ctx)?;
+    let factory: Function = ctx.eval(include_str!("adapter.js")).catch(ctx)?;
+    let queue = Rc::downgrade(jobs);
+    let join_login = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, login: Opt<Function<'js>>| {
+            queue
+                .upgrade()
+                .ok_or(rquickjs::Error::Unknown)?
+                .join_login(&ctx, login.0)
+        },
+    )?;
+    let adapter: Object = factory.call((join_login,)).catch(ctx)?;
+    let metadata_fn: Function = adapter.get("metadata").catch(ctx)?;
+    let call: Function = adapter.get("call").catch(ctx)?;
     let mut options = EvalOptions::default();
     options.strict = false;
     ctx.eval_with_options::<(), _>(script, options).catch(ctx)?;
@@ -528,18 +555,34 @@ fn initialize<'js>(
         .ok_or_else(|| SourceJsError::Invalid("missing source key".into()))?
         .to_string()?;
     host.verify_key(&key)?;
-    ctx.globals().set("__koma_source", source).catch(ctx)?;
-    let metadata: JsValue = ctx.eval("__metadata(__koma_source)").catch(ctx)?;
+    let metadata: JsValue = metadata_fn.call((source,)).catch(ctx)?;
     let metadata: Metadata = serde_json::from_value(bridge::json(&metadata).catch(ctx)?)?;
     validate_id(&metadata.descriptor.id)?;
     host.verify_key(&metadata.descriptor.id.0)?;
-    Ok(metadata)
+    Ok((metadata, call))
 }
 
-fn invoke<'js>(ctx: &Ctx<'js>, command: &Command) -> SourceJsResult<Promise<'js>> {
-    let function: Function = ctx.globals().get("__koma_call").catch(ctx)?;
+struct Invocation<'js> {
+    promise: Promise<'js>,
+    cancel: Option<Function<'js>>,
+}
+
+fn invoke<'js>(
+    ctx: &Ctx<'js>,
+    function: &Function<'js>,
+    command: &Command,
+) -> SourceJsResult<Invocation<'js>> {
     let args = ctx.json_parse(command.args.to_string()).catch(ctx)?;
-    Ok(function.call((command.op, args)).catch(ctx)?)
+    // Cancelling a timer suppresses its callback, so a script-created wrapper
+    // promise may never settle. Give the logout guard its own release signal.
+    let (signal, cancel) = if command.op == "logout" {
+        let (signal, resolve, _) = ctx.promise().catch(ctx)?;
+        (Some(signal), Some(resolve))
+    } else {
+        (None, None)
+    };
+    let promise = function.call((command.op, args, signal)).catch(ctx)?;
+    Ok(Invocation { promise, cancel })
 }
 
 fn finish(promise: &Promise<'_>, op: &str) -> SourceJsResult<Reply> {
@@ -552,36 +595,86 @@ fn finish(promise: &Promise<'_>, op: &str) -> SourceJsResult<Reply> {
             SourceJsError::Script(format!("{op}: {}", crate::error::script_message(&err)))
         })?;
     if op == "image" {
-        Ok(Reply::Image(bridge::bytes(&value).catch(ctx)?))
+        Ok(Reply::Image(bridge::required_bytes(&value).catch(ctx)?))
     } else {
         Ok(Reply::Json(bridge::json(&value).catch(ctx)?))
     }
 }
 
-async fn serve<'js>(ctx: &Ctx<'js>, jobs: &Jobs<'js>, mut rx: mpsc::Receiver<Command>) {
-    let mut pending = Vec::<(Promise, Command, Operation)>::new();
+async fn serve<'js>(
+    ctx: &Ctx<'js>,
+    jobs: &Jobs<'js>,
+    call: &Function<'js>,
+    mut rx: mpsc::Receiver<Command>,
+) {
+    let mut incoming: Option<Command> = None;
+    let mut pending = Vec::<(Invocation, Command, Operation)>::new();
     loop {
-        if let Err(err) = jobs::drain(ctx) {
-            eprintln!("Source job failed: {err}");
+        let unexpired_deadline = pending
+            .iter()
+            .filter(|(_, cmd, _)| !cmd.expired())
+            .map(|(_, cmd, _)| cmd.deadline)
+            .min();
+        if let Some(deadline) = unexpired_deadline {
+            jobs.set_deadline(Some(deadline));
+            if let Err(err) = jobs::drain(ctx) {
+                eprintln!("Source job failed: {err}");
+            }
+        } else if pending.is_empty() {
+            // Bound post-cancellation cleanup microtasks so a runaway handler
+            // cannot hold the worker for a full operation timeout.
+            jobs.set_deadline(Some(jobs.cleanup_deadline()));
+            if let Err(err) = jobs::drain(ctx) {
+                eprintln!("Source job failed: {err}");
+            }
         }
         let mut i = 0;
+        let mut completed = false;
         while i < pending.len() {
-            let (promise, cmd, _) = &pending[i];
+            let (invocation, cmd, _) = &pending[i];
             let expired = cmd.expired();
-            if !expired && promise.state() == PromiseState::Pending && !jobs.is_idle() {
+            let unsettled = invocation.promise.state() == PromiseState::Pending;
+            if !expired && unsettled && (!jobs.is_idle() || completed) {
                 i += 1;
                 continue;
             }
-            let (promise, cmd, owner) = pending.swap_remove(i);
-            jobs.activate(&owner);
+            let (invocation, cmd, owner) = pending.swap_remove(i);
+            completed = true;
+            if unsettled
+                && let Some(cancel) = invocation.cancel
+                && let Err(err) = cancel.call::<_, ()>(()).catch(ctx)
+            {
+                eprintln!("Failed to release logout guard: {err}");
+            }
             let result = if expired {
                 Err(SourceJsError::Timeout(cmd.op))
             } else {
-                finish(&promise, cmd.op)
+                jobs.activate(&owner);
+                finish(&invocation.promise, cmd.op)
             };
             cmd.complete(jobs, &owner, result);
         }
+        jobs.reap_login();
+        // Rejecting a cancelled job enqueues catch/finally microtasks even
+        // when there are no other commands or native events to wake us.
+        if completed {
+            continue;
+        }
         jobs::report_rejections(ctx);
+        // A dropped receiver and its replacement command can become ready
+        // together. Finish cancellation and cleanup before dispatching it.
+        if let Some(cmd) = incoming.take() {
+            if cmd.expired() {
+                let _ = cmd.reply.send(Err(SourceJsError::Timeout(cmd.op)));
+                continue;
+            }
+            let owner = jobs.begin(cmd.deadline);
+            match invoke(ctx, call, &cmd) {
+                Ok(invocation) => pending.push((invocation, cmd, owner)),
+                Err(err) => cmd.complete(jobs, &owner, Err(err)),
+            }
+            continue;
+        }
         let deadline = pending.iter().map(|(_, cmd, _)| cmd.deadline).min();
         tokio::select! {
             // Register the worker waker with every pending receiver. Dropping
@@ -594,23 +687,15 @@ async fn serve<'js>(ctx: &Ctx<'js>, jobs: &Jobs<'js>, mut rx: mpsc::Receiver<Com
                 }
                 std::task::Poll::Pending
             }) => {}
+            () = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await; } },
+                if deadline.is_some() => {}
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                if cmd.expired() {
-                    let _ = cmd.reply.send(Err(SourceJsError::Timeout(cmd.op)));
-                    continue;
-                }
-                let owner = jobs.begin(cmd.deadline);
-                match invoke(ctx, &cmd) {
-                    Ok(promise) => pending.push((promise, cmd, owner)),
-                    Err(err) => cmd.complete(jobs, &owner, Err(err)),
-                }
+                incoming = Some(cmd);
             }
             result = jobs.next() => {
                 if let Err(err) = result.catch(ctx) { eprintln!("Native source job failed: {err}"); }
             }
-            () = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await; } },
-                if deadline.is_some() => {}
         }
     }
 }

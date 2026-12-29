@@ -1,6 +1,6 @@
-use super::{AppShell, Input, Panel, input, pages, row, source_title};
+use super::{AppShell, Input, Panel, input, row, source_title};
 use crate::{
-    sources::{Change, newer_version},
+    sources::{Change, SourceManager, newer_version},
     theme::ThemePalette,
     ui::{CONTROL_HEIGHT, button},
 };
@@ -159,47 +159,93 @@ impl AppShell {
         value: Option<Value>,
         cx: &mut Context<Self>,
     ) {
-        let Some(Panel::Settings { id, fields, .. }) = &self.settings.sources.panel else {
+        let Some(Panel::Settings { id, .. }) = &self.settings.sources.panel else {
             return;
         };
-        let id = id.clone();
+        self.mutate_source_state(
+            id.clone(),
+            false,
+            cx,
+            move |m, source| m.set(source, &key, value.as_ref()),
+            |shell, result, cx| {
+                if let Err(e) = result {
+                    shell.toast.show(format!("源设置操作失败。{e}"), cx);
+                }
+            },
+        );
+    }
+
+    // JS can commit settings or credentials before throwing. Return the
+    // persisted snapshot independently of the operation's success or failure.
+    pub(super) fn mutate_source_state<T: Send + 'static>(
+        &mut self,
+        id: SourceId,
+        auth: bool,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&SourceManager, &SourceId) -> anyhow::Result<T> + Send + 'static,
+        apply: impl FnOnce(&mut Self, anyhow::Result<T>, &mut Context<Self>) + 'static,
+    ) {
         let source = id.clone();
-        // Callbacks may update other fields. Bind the snapshot to the input entity
-        // as well as its edit generation so a reopened panel cannot be overwritten.
-        let submitted: HashMap<_, _> = fields
-            .values()
-            .map(|field| (field.entity_id(), field.read(cx).edit_gen))
-            .collect();
+        let password_login = self
+            .explore
+            .loaded
+            .get(&id)
+            .is_some_and(|info| info.account.has_password_login);
+        // Preserve edits made after submission, including on a reopened panel.
+        let submitted: HashMap<_, _> = match &self.settings.sources.panel {
+            Some(Panel::Settings {
+                id: current,
+                fields,
+                ..
+            }) if *current == id => fields
+                .values()
+                .map(|field| (field.entity_id(), field.read(cx).edit_gen))
+                .collect(),
+            _ => HashMap::new(),
+        };
         self.mutate_source(
             cx,
             move |m| {
-                m.set(&source, &key, value.as_ref())?;
-                m.settings(&source)
+                let before = m.cache_generation(&source);
+                let result = work(m, &source);
+                let status = m.account_status_from_db(&source, password_login);
+                let saved = m.settings(&source);
+                Ok((result, status, saved, before != m.cache_generation(&source)))
             },
-            move |shell, result, cx| {
-                let state = &mut shell.settings.sources;
-                match result {
-                    Ok(saved) => {
-                        if let Some(Panel::Settings {
+            move |shell, snapshot, cx| {
+                let result = snapshot.and_then(|(result, status, saved, changed)| {
+                    let mut auth_changed = auth;
+                    if let Some(info) = shell.explore.loaded.get_mut(&id) {
+                        auth_changed |= status != info.account_status;
+                        info.account_status = status;
+                    }
+                    if let Err(error) = &saved {
+                        shell.toast.show(format!("读取源设置失败。{error}"), cx);
+                    }
+                    if let Ok(saved) = saved
+                        && let Some(Panel::Settings {
                             id: current,
                             values,
                             fields,
                             ..
-                        }) = &mut state.panel
-                            && *current == id
-                        {
-                            for (key, field) in fields {
-                                if let Some(value) = saved.get(key)
-                                    && values.get(key) != Some(value)
-                                    && let Some(&submitted_gen) = submitted.get(&field.entity_id())
-                                {
-                                    field.update(cx, |input, cx| {
-                                        input.sync_saved(submitted_gen, value_text(value), cx);
-                                    });
-                                }
+                        }) = &mut shell.settings.sources.panel
+                        && *current == id
+                    {
+                        for (key, field) in fields {
+                            if let Some(value) = saved.get(key)
+                                && values.get(key) != Some(value)
+                                && let Some(&submitted_gen) = submitted.get(&field.entity_id())
+                            {
+                                field.update(cx, |input, cx| {
+                                    input.sync_saved(submitted_gen, value_text(value), cx);
+                                });
                             }
-                            *values = saved;
                         }
+                        *values = saved;
+                    }
+                    if auth_changed {
+                        shell.on_source_auth_changed(&id, cx);
+                    } else if changed || result.is_ok() {
                         shell.invalidate_source_dialog(&id);
                         shell.media.invalidate_source(&id, cx);
                         if shell.explore.active.as_ref() == Some(&id) {
@@ -207,8 +253,9 @@ impl AppShell {
                             shell.start_exploring(cx);
                         }
                     }
-                    Err(e) => shell.toast.show(format!("源设置操作失败。{e}"), cx),
-                }
+                    result
+                });
+                apply(shell, result, cx);
             },
         );
     }
@@ -281,6 +328,13 @@ impl AppShell {
         })
     }
 
+    fn submit_setting_input(&mut self, key: &str, input: &Entity<Input>, cx: &mut Context<Self>) {
+        if self.explore.mutation.is_none() {
+            let text = input.read(cx).text.clone();
+            self.save_setting(key.to_owned(), Some(Value::String(text)), cx);
+        }
+    }
+
     pub(super) fn setting_row(
         &self,
         spec: &SourceSettingSpec,
@@ -322,21 +376,26 @@ impl AppShell {
                     window,
                     cx,
                     move |s, _, cx| {
-                        let text = input.read(cx).text.clone();
-                        s.save_setting(submit.clone(), Some(Value::String(text)), cx);
+                        s.submit_setting_input(&submit, &input, cx);
                     },
                 ));
                 let input = field.clone();
-                return row.child(pages::pill(
-                    format!("save-{key}"),
-                    "保存",
-                    false,
-                    palette,
-                    cx.listener(move |s, _, _, cx| {
-                        let text = input.read(cx).text.clone();
-                        s.save_setting(key.clone(), Some(Value::String(text)), cx);
-                    }),
-                ));
+                return row.child(
+                    button(
+                        format!("save-{key}"),
+                        "保存",
+                        palette,
+                        self.explore.mutation.is_none(),
+                        cx.listener(move |s, _, _, cx| {
+                            s.submit_setting_input(&key, &input, cx);
+                        }),
+                    )
+                    .px(px(11.))
+                    .h(CONTROL_HEIGHT)
+                    .text_size(gpui::rems(crate::theme::TEXT_CONTROL))
+                    .text_color(palette.muted)
+                    .child("保存"),
+                );
             }
         };
         row.child(
@@ -360,4 +419,95 @@ fn value_text(value: &Value) -> String {
         Value::String(s) => s.clone(),
         _ => value.to_string(),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn sources_panel_reconciles_saved_fields_and_account_before_reporting_errors() -> anyhow::Result<()>
+{
+    use koma_core::AppConfig;
+    use koma_storage::{AppPaths, ConfigStore};
+
+    let root = tempfile::tempdir()?;
+    let paths = AppPaths::under_root(root.path());
+    paths.ensure_all()?;
+    let script = root.path().join("demo.js");
+    std::fs::write(
+        &script,
+        r#"class Demo extends ComicSource {
+        key="demo"
+        name="Demo"
+        version="1"
+        account={login:()=>{
+            this.saveSetting("base","login");
+            this.saveData("token","saved");
+            throw "login error";
+        }}
+        settings={
+            base:{type:"input",default:""},
+            reset:{type:"callback",callback:()=>{
+                this.saveSetting("base","reset");
+                this.deleteData("token");
+                throw "reset error";
+            }}
+        }
+    }"#,
+    )?;
+    gpui_platform::headless().run(move |cx| {
+        let store = ConfigStore::new(paths.config_file());
+        let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
+        cx.spawn(async move |cx| {
+            if let Some(start) = shell.update(cx, |s, _| s.persistence.pending.take()) {
+                start.await;
+            }
+            if let Some(import) = shell.update(cx, |s, cx| {
+                s.change_source(Change::Import(script), cx);
+                s.explore.mutation.take()
+            }) {
+                import.await;
+            }
+            let id = SourceId("demo".into());
+            if let Some(load) = shell.update(cx, |s, cx| {
+                s.open_source_settings(id.clone(), cx);
+                s.settings.sources.panel_job.take()
+            }) {
+                load.await;
+            }
+            for (field, logged_in, error) in [
+                ("login", true, "login error"),
+                ("reset", false, "reset error"),
+            ] {
+                if let Some(task) = shell.update(cx, |s, cx| {
+                    if logged_in {
+                        s.login_source_password(id.clone(), "alice", "test".into(), cx);
+                    } else {
+                        s.save_setting("reset".into(), None, cx);
+                    }
+                    s.explore.mutation.take()
+                }) {
+                    task.await;
+                }
+                shell.update(cx, |s, cx| {
+                    let Some(Panel::Settings { fields, values, .. }) = &s.settings.sources.panel
+                    else {
+                        panic!("settings closed")
+                    };
+                    assert_eq!(values["base"], field);
+                    assert_eq!(fields["base"].read(cx).text, field);
+                    assert_eq!(s.explore.loaded[&id].account_status.logged_in, logged_in);
+                    assert!(
+                        s.toast
+                            .message
+                            .as_ref()
+                            .is_some_and(|msg| msg.contains(error)),
+                        "{:?}",
+                        s.toast.message
+                    );
+                });
+            }
+            shell.update(cx, |_, cx| cx.quit());
+        })
+        .detach();
+    });
+    Ok(())
 }

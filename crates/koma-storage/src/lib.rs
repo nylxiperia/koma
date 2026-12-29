@@ -24,4 +24,4 @@ pub use local_source::{
     load_chapter_pages, load_comic_detail, read_page_bytes, scan_roots,
 };
 pub use natural::natural_cmp;
-pub use paths::AppPaths;
+pub use paths::{AppPaths, ProcessLock};

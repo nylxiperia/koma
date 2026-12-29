@@ -1,11 +1,11 @@
-use super::FavoritesTab;
+use super::{FavoritesTab, RemoteSyncState};
 use crate::{
     router::Route,
     theme::{TEXT_CONTROL, ThemePalette},
     ui::{CONTROL_HEIGHT, ContextMenu, ContextMenuExt, button},
     views::{AppShell, detail::OpenTarget, dialogs::Dialog, grid::card_metrics, pages},
 };
-use gpui::{Div, Window, div, point, prelude::*, px, rems};
+use gpui::{Div, Window, div, prelude::*, px, rems};
 use koma_core::{ComicId, ComicSummary, FavoriteFolder, SourceId, SourcePageResult};
 use std::collections::HashSet;
 
@@ -66,13 +66,13 @@ impl AppShell {
         if !self.can_sync_source_favorites(&id) {
             return;
         }
-        if !self.gallery.remote_started {
+        if matches!(self.gallery.remote, RemoteSyncState::Idle) {
             self.fetch_remote_favorites(id, false, true, cx);
         }
     }
 
     fn refresh_favorites(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dropdown.open = None;
+        self.close_popovers();
         window.focus(&self.focus_handle(), cx);
         let Some(id) = self.explore.active.clone() else {
             return;
@@ -91,6 +91,9 @@ impl AppShell {
         load_folders: bool,
         cx: &mut Context<Self>,
     ) {
+        if !append && !matches!(self.gallery.remote, RemoteSyncState::Idle) {
+            self.gallery.reset_sync();
+        }
         self.fetch_remote_favorites_attempt(id, append, load_folders, !append, cx);
     }
 
@@ -108,26 +111,21 @@ impl AppShell {
             .get(&id)
             .is_some_and(|info| info.descriptor.capabilities.favorites_multi_folder);
         let (page, cursor) = if append {
-            if self.gallery.remote_pending.is_some() {
+            if self.gallery.remote.busy() {
                 return;
             }
-            let Some(current) = &self.gallery.remote_page else {
+            let Some(current) = self.gallery.remote.page() else {
                 return;
             };
             (current.page.saturating_add(1), current.next_cursor.clone())
         } else {
-            self.gallery.remote_gen = self.gallery.remote_gen.wrapping_add(1);
-            self.gallery.remote_pending = None;
-            self.gallery.remote_page = None;
-            self.gallery.comics.scroll.set_offset(point(px(0.), px(0.)));
             (1, None)
         };
         let generation = self.gallery.remote_gen;
         let requested_folder = self.gallery.active_folder.clone();
-        self.gallery.remote_started = true;
         cx.notify();
         let source_for_apply = id.clone();
-        self.gallery.remote_pending = Some(self.source_job(
+        let task = self.source_job(
             cx,
             move |manager| {
                 let (folders, active_folder) = if multi_folder && load_folders {
@@ -160,8 +158,7 @@ impl AppShell {
                 {
                     return;
                 }
-                shell.gallery.remote_pending = None;
-                shell.gallery.remote_error = None;
+                let mut previous = shell.gallery.remote.take_page();
                 let transient_503 = match &result {
                     Ok(payload) => payload
                         .comics
@@ -172,7 +169,7 @@ impl AppShell {
                 };
                 if allow_503_retry && transient_503 {
                     let retry_source = source_for_apply.clone();
-                    shell.gallery.remote_pending = Some(cx.spawn(async move |shell, cx| {
+                    let task = cx.spawn(async move |shell, cx| {
                         cx.background_executor()
                             .timer(STARTUP_503_RETRY_DELAY)
                             .await;
@@ -191,7 +188,11 @@ impl AppShell {
                         }) {
                             eprintln!("Retrying favorites sync: {error}");
                         }
-                    }));
+                    });
+                    shell.gallery.remote = RemoteSyncState::Loading {
+                        _task: task,
+                        previous,
+                    };
                     return;
                 }
                 match result {
@@ -214,14 +215,14 @@ impl AppShell {
                                     let ids =
                                         shell.gallery.remote_folder_ids.entry(key).or_default();
                                     let mut seen: HashSet<ComicId> =
-                                        shell.gallery.remote_page.as_ref().map_or_default(|old| {
+                                        previous.as_ref().map_or_default(|old| {
                                             old.items.iter().map(|c| c.id.clone()).collect()
                                         });
                                     next_page.items.retain(|c| seen.insert(c.id.clone()));
                                     for comic in &next_page.items {
                                         ids.insert(comic.id.clone());
                                     }
-                                    if let Some(old) = &mut shell.gallery.remote_page {
+                                    if let Some(old) = &mut previous {
                                         old.items.append(&mut next_page.items);
                                         std::mem::swap(&mut old.items, &mut next_page.items);
                                     }
@@ -230,11 +231,11 @@ impl AppShell {
                                         next_page.items.iter().map(|c| c.id.clone()).collect();
                                     shell.gallery.remote_folder_ids.insert(key, fresh);
                                 }
-                                shell.gallery.remote_page = Some(next_page);
+                                shell.gallery.remote = RemoteSyncState::Ready(next_page);
                             }
                             Ok(None) => {
                                 shell.gallery.remote_folder_ids.insert(key, HashSet::new());
-                                shell.gallery.remote_page = Some(SourcePageResult {
+                                shell.gallery.remote = RemoteSyncState::Ready(SourcePageResult {
                                     items: Vec::new(),
                                     page: 1,
                                     max_page: Some(1),
@@ -243,17 +244,27 @@ impl AppShell {
                             }
                             Err(err) => {
                                 shell.toast.show(format!("同步收藏失败。{err}"), cx);
-                                shell.gallery.remote_error = Some(err);
+                                shell.gallery.remote = RemoteSyncState::Failed {
+                                    message: err,
+                                    previous,
+                                };
                             }
                         }
                     }
                     Err(e) => {
-                        shell.gallery.remote_error = Some(e.to_string());
+                        shell.gallery.remote = RemoteSyncState::Failed {
+                            message: e.to_string(),
+                            previous,
+                        };
                         shell.toast.show(format!("同步收藏失败。{e}"), cx);
                     }
                 }
             },
-        ));
+        );
+        self.gallery.remote = RemoteSyncState::Loading {
+            _task: task,
+            previous: self.gallery.remote.take_page(),
+        };
     }
 
     pub(in crate::views) fn toggle_remote_favorite(
@@ -280,7 +291,7 @@ impl AppShell {
             let target = comic.clone();
             let route = self.history.current().clone();
             let generation = self.gallery.remote_gen;
-            let dialog_gen = self.dialog_gen;
+            let dialog_gen = self.dialog.generation;
             let epoch = self
                 .sources
                 .as_ref()
@@ -290,13 +301,13 @@ impl AppShell {
                 move |m| m.favorite_folders(&target.source_id, Some(&target.raw_id)),
                 move |shell, result, cx| {
                     if generation != shell.gallery.remote_gen
-                        || shell.dialog_gen != dialog_gen
+                        || shell.dialog.generation != dialog_gen
                         || shell
                             .sources
                             .as_ref()
                             .is_none_or(|m| Some(m.cache_generation(&source)) != epoch)
                         || shell.history.current() != &route
-                        || shell.dialog.is_some()
+                        || shell.dialog.current().is_some()
                     {
                         return;
                     }
@@ -405,9 +416,7 @@ impl AppShell {
 
     pub(super) fn reload_favorites(&mut self, source: &SourceId, cx: &mut Context<Self>) {
         if self.explore.active.as_ref() == Some(source) {
-            self.gallery.remote_started = false;
-            self.gallery.remote_pending = None;
-            self.gallery.remote_page = None;
+            self.gallery.reset_sync();
             self.start_favorites(cx);
         }
     }
@@ -521,16 +530,13 @@ impl AppShell {
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
-        let busy = self.gallery.remote_pending.is_some();
-        let failed = !busy && self.gallery.remote_error.is_some();
-        let status = if busy {
-            "正在同步…"
-        } else if failed {
-            "同步失败"
-        } else if self.gallery.remote_page.is_some() {
-            "已同步"
-        } else {
-            "等待同步"
+        let busy = self.gallery.remote.busy();
+        let failed = matches!(self.gallery.remote, RemoteSyncState::Failed { .. });
+        let status = match self.gallery.remote {
+            RemoteSyncState::Idle => "等待同步",
+            RemoteSyncState::Loading { .. } => "正在同步…",
+            RemoteSyncState::Ready(_) => "已同步",
+            RemoteSyncState::Failed { .. } => "同步失败",
         };
         button(
             "sync-favorites",
@@ -556,8 +562,8 @@ impl AppShell {
         let is_remote = self.can_refresh_favorites();
         let items = self
             .gallery
-            .remote_page
-            .as_ref()
+            .remote
+            .page()
             .filter(|_| is_remote)
             .map_or(&[][..], |p| p.items.as_slice());
 
@@ -611,15 +617,38 @@ impl AppShell {
         });
 
         let can_load_more = is_remote
-            && self.gallery.remote_pending.is_none()
-            && self
-                .gallery
-                .remote_page
-                .as_ref()
-                .is_some_and(pages::has_more);
+            && !self.gallery.remote.busy()
+            && self.gallery.remote.page().is_some_and(pages::has_more);
         let active_online = self.explore.active.clone();
         let mut column = div().flex().flex_col().flex_none().w_full().gap(px(16.));
-        if is_remote && self.gallery.remote_pending.is_some() && items.is_empty() {
+        if is_remote
+            && let RemoteSyncState::Failed {
+                message,
+                previous: None,
+            } = &self.gallery.remote
+        {
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(pages::HEADER_GAP)
+                    .text_size(rems(TEXT_CONTROL))
+                    .text_color(palette.muted)
+                    .child(format!("同步云端收藏失败。{message}"))
+                    .child(
+                        pages::pill(
+                            "retry-favorites",
+                            "重试",
+                            false,
+                            palette,
+                            cx.listener(|shell, _, window, cx| shell.refresh_favorites(window, cx)),
+                        )
+                        .debug_selector(|| "retry-favorites".into()),
+                    ),
+            );
+        }
+        if is_remote && self.gallery.remote.busy() && items.is_empty() {
             column = column.child(
                 div()
                     .text_size(rems(TEXT_CONTROL))
@@ -628,9 +657,9 @@ impl AppShell {
             );
         }
         if is_remote
-            && self.gallery.remote_pending.is_none()
+            && !self.gallery.remote.busy()
             && items.is_empty()
-            && self.gallery.remote_page.is_some()
+            && matches!(self.gallery.remote, RemoteSyncState::Ready(_))
         {
             column = column.child(
                 div()
@@ -642,7 +671,7 @@ impl AppShell {
         column = column.child(content);
 
         let mut footer = None;
-        if is_remote && self.gallery.remote_pending.is_some() && !items.is_empty() {
+        if is_remote && self.gallery.remote.busy() && !items.is_empty() {
             footer = Some(
                 div()
                     .mt(px(16.))

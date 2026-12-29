@@ -1,8 +1,39 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use directories::BaseDirs;
 
 use crate::error::{StorageError, StorageResult};
+
+/// The OS releases the exclusive lock when this handle closes. Keep the lock
+/// file in place so all instances continue to lock the same file.
+#[must_use = "keep the guard alive while using the data directory"]
+#[derive(Debug)]
+pub struct ProcessLock {
+    _file: fs::File,
+}
+
+impl ProcessLock {
+    pub(crate) fn acquire(path: &Path, busy: &'static str) -> StorageResult<Self> {
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| StorageError::io(path, e))?;
+        file.try_lock().map_err(|error| {
+            let cause = match error {
+                fs::TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, busy),
+                fs::TryLockError::Error(e) => e,
+            };
+            StorageError::io(path, cause)
+        })?;
+        Ok(Self { _file: file })
+    }
+}
 
 /// Resolved filesystem locations owned by Koma.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +58,16 @@ impl AppPaths {
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
         }
+    }
+
+    /// Acquire before opening writable stores and hold until shutdown.
+    pub fn lock_data_root(&self) -> StorageResult<ProcessLock> {
+        let root = self.data_dir.parent().ok_or(StorageError::MissingAppDir)?;
+        fs::create_dir_all(root).map_err(|e| StorageError::io(root, e))?;
+        ProcessLock::acquire(
+            &root.join("koma.lock"),
+            "Koma data directory is already in use by another instance",
+        )
     }
 
     pub fn config_file(&self) -> PathBuf {
@@ -68,6 +109,26 @@ impl AppPaths {
                 source,
             })?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_lock_is_exclusive_per_root_until_drop() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let a = AppPaths::under_root(tmp.path().join("a"));
+        let b = AppPaths::under_root(tmp.path().join("b"));
+        let first = a.lock_data_root()?;
+        let _other = b.lock_data_root()?;
+        assert!(matches!(a.clone().lock_data_root(),
+            Err(StorageError::Io { path, source }) if path == tmp.path().join("a/koma.lock")
+                && source.kind() == io::ErrorKind::WouldBlock));
+        drop(first);
+        let _again = a.lock_data_root()?;
         Ok(())
     }
 }

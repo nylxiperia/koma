@@ -1,14 +1,14 @@
 //! A single background writer owns all state transitions, files and SQLite
-//! updates. Canceled jobs retain their slots until their source calls return,
-//! but their replies can no longer change files or task state.
+//! updates. Jobs only fetch and validate data. The queue checks cancellation
+//! and the source generation before committing their replies.
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    fs,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     thread,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, ensure};
@@ -27,8 +27,9 @@ use tokio::{
     },
     task::{Id, JoinSet},
 };
+use tokio_util::sync::CancellationToken;
 
-use crate::{sources::SourceManager, views::persistence::timestamp};
+use crate::sources::{LoadedSource, SourceManager};
 
 #[cfg(test)]
 mod tests;
@@ -36,7 +37,29 @@ mod tests;
 const CHAPTER_LIMIT: usize = 2;
 const PAGE_LIMIT: usize = 4;
 const VALIDATE_LIMIT: usize = 2;
+const REPAIR_MARKER: &str = ".koma-repair";
 type Key = (ComicId, ChapterId);
+
+fn timestamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs().cast_signed())
+}
+
+fn temporarily_unavailable(
+    task: &DownloadTask,
+    e: &io::Error,
+    tx: &UnboundedSender<Update>,
+) -> bool {
+    if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound) {
+        return false;
+    }
+    let _ = tx.send(Update::Error(format!(
+        "暂时无法验证《{}》{}，已保留本地下载。{e}",
+        task.comic_title, task.chapter_title
+    )));
+    true
+}
 
 fn key(task: &DownloadTask) -> Key {
     (task.comic_id.clone(), task.chapter_id.clone())
@@ -44,6 +67,41 @@ fn key(task: &DownloadTask) -> Key {
 
 fn running(status: Status) -> bool {
     matches!(status, Status::Queued | Status::Downloading)
+}
+
+// A manifest can be newer than its SQLite row. Missing, unreadable and
+// untrusted manifests never authorize bulk deletion.
+fn known_partial(dir: &Path, task: &DownloadTask) -> bool {
+    if task.total_pages > 0 && task.completed_pages >= task.total_pages {
+        return false;
+    }
+    let manifest = dir.join("manifest.json");
+    if !manifest.symlink_metadata().is_ok_and(|m| m.is_file())
+        || !manifest.canonicalize().is_ok_and(|p| p == manifest)
+    {
+        return false;
+    }
+    fs::read(manifest)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<ChapterFiles>(&bytes).ok())
+        .is_some_and(|files| files.chapter_id() == &task.chapter_id && !files.is_completed())
+}
+
+// Repair can reset both the progress counters and the completed flag.
+// Preserve the previous protection across failed retries and restarts.
+fn protect_repair(store: &DownloadStore, task: &DownloadTask) -> io::Result<()> {
+    let dir = match store.checked_dir(task) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == ErrorKind::InvalidData => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !known_partial(&dir, task)
+        && let Err(e) = fs::File::create_new(dir.join(REPAIR_MARKER))
+        && e.kind() != ErrorKind::AlreadyExists
+    {
+        return Err(e);
+    }
+    Ok(())
 }
 
 enum Command {
@@ -104,7 +162,6 @@ pub struct DownloadManager {
     tasks: Vec<DownloadTask>,
     index: HashMap<ComicId, HashMap<ChapterId, usize>>,
     completed: HashMap<Key, Chapter>,
-    generation: u64,
     store: DownloadStore,
     commands: UnboundedSender<Command>,
 }
@@ -113,6 +170,7 @@ impl DownloadManager {
     pub fn start(db: LibraryDb, root: &Path, sources: Option<SourceManager>) -> Result<Started> {
         let store = DownloadStore::open(root)?;
         let mut tasks = db.list_download_tasks()?;
+        let (tx, updates) = mpsc::unbounded_channel();
         let mut completed = HashMap::new();
         for task in &mut tasks {
             if running(task.status) {
@@ -124,10 +182,23 @@ impl DownloadManager {
                     Ok(chapter) => {
                         completed.insert(key(task), chapter);
                     }
-                    Err(e) => {
+                    Err(e) if !temporarily_unavailable(task, &e, &tx) => {
                         task.status = Status::Failed;
                         task.error = Some(format!("本地章节不完整。{e}"));
                         db.upsert_download_task(task)?;
+                    }
+                    Err(_) => {
+                        // Keep the chapter reachable even if its manifest is locked.
+                        completed.insert(
+                            key(task),
+                            Chapter {
+                                id: task.chapter_id.clone(),
+                                title: task.chapter_title.clone(),
+                                order: usize::MAX,
+                                group: None,
+                                page_count: Some(task.total_pages),
+                            },
+                        );
                     }
                 }
             }
@@ -140,7 +211,6 @@ impl DownloadManager {
                 .insert(task.chapter_id.clone(), i);
         }
         let (commands, rx) = mpsc::unbounded_channel();
-        let (tx, updates) = mpsc::unbounded_channel();
         let runtime = match &sources {
             Some(manager) => manager.runtime.clone(),
             None => Arc::new(tokio::runtime::Builder::new_current_thread().build()?),
@@ -164,7 +234,6 @@ impl DownloadManager {
                 tasks,
                 index,
                 completed,
-                generation: 0,
                 store,
                 commands,
             },
@@ -173,8 +242,9 @@ impl DownloadManager {
         })
     }
 
-    pub fn generation(&self) -> u64 {
-        self.generation
+    pub fn is_downloaded(&self, comic: &ComicId, chapter: &ChapterId) -> bool {
+        self.task(comic, chapter)
+            .is_some_and(|task| task.status == Status::Completed)
     }
 
     pub fn reader(&self) -> DownloadReader {
@@ -265,7 +335,6 @@ impl DownloadManager {
                         .insert(task.chapter_id.clone(), slot);
                     self.tasks.push(task);
                 }
-                self.generation += 1;
             }
             Update::Removed((comic, chapter)) => {
                 let removed = self
@@ -279,7 +348,6 @@ impl DownloadManager {
                 }
                 invalidate = Some(self.store.chapter_dir(&comic, &chapter));
                 self.completed.remove(&(comic, chapter));
-                self.generation += 1;
             }
             Update::Error(message) => anyhow::bail!(message),
         }
@@ -350,10 +418,10 @@ impl DownloadManager {
     }
 }
 
-#[derive(Default)]
 struct Active {
+    loaded: LoadedSource,
     jobs: HashSet<Id>,
-    canceled: Arc<AtomicBool>,
+    token: CancellationToken,
     pending: VecDeque<(usize, PageRef)>,
     files: Option<ChapterFiles>,
 }
@@ -392,8 +460,7 @@ impl Queue {
                     self.finish(id, reply);
                 }
             }
-            // A paused chapter can already be queued again while its previous
-            // requests drain. Don't let it replace that generation's slots.
+            // Reap cancelled jobs before reusing their slots, even on immediate resume.
             while let Some(sources) = &self.sources
                 && self.active.len() < CHAPTER_LIMIT
                 && let Some(index) = self
@@ -406,24 +473,26 @@ impl Queue {
                     continue;
                 };
                 let mut task = task.clone();
-                task.status = Status::Downloading;
-                let sources = sources.clone();
-                let (comic, chapter) = k.clone();
-                let active = self.active.entry(k).or_default();
-                let canceled = active.canceled.clone();
-                let job = self.jobs.spawn(async move {
-                    ensure!(!canceled.load(Ordering::Acquire), "下载已取消。");
-                    Ok(Reply::Pages(
-                        sources.load_chapter_pages(&comic, &chapter).await?,
-                    ))
-                });
-                active.jobs.insert(job.id());
+                match sources.source_and_epoch(&task.comic_id.source_id) {
+                    Ok(loaded) => {
+                        task.status = Status::Downloading;
+                        let active = Active::start(loaded, k.clone(), &mut self.jobs);
+                        self.active.insert(k, active);
+                    }
+                    Err(e) => {
+                        task.status = Status::Failed;
+                        task.error = Some(e.to_string());
+                    }
+                }
                 self.publish(task);
             }
         }
         self.pause_all();
+        self.jobs.abort_all();
         while let Some(result) = self.jobs.join_next().await {
-            if let Err(e) = result {
+            if let Err(e) = result
+                && !e.is_cancelled()
+            {
                 eprintln!("Finishing download worker: {e}");
             }
         }
@@ -432,7 +501,7 @@ impl Queue {
     fn cancel(&mut self, k: &Key) {
         self.waiting.retain(|queued| queued != k);
         if let Some(active) = self.active.get_mut(k) {
-            active.canceled.store(true, Ordering::Release);
+            active.token.cancel();
             active.pending.clear();
             active.files = None;
             if active.jobs.is_empty() {
@@ -451,6 +520,12 @@ impl Queue {
             task.error = Some(message);
         }
         let chapter = if task.status == Status::Completed {
+            if let Ok(dir) = self.store.checked_dir(&task)
+                && let Err(e) = std::fs::remove_file(dir.join(REPAIR_MARKER))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("Removing download repair marker: {e}");
+            }
             self.active
                 .remove(&k)
                 .and_then(|a| a.files)
@@ -465,16 +540,22 @@ impl Queue {
     fn enqueue(&mut self, mut task: DownloadTask, chapter: Option<&Chapter>) {
         let k = key(&task);
         if let Some(old) = self.tasks.get(&k) {
-            if running(old.status)
-                || (old.status == Status::Completed && self.store.pages(old).is_ok())
-            {
+            if running(old.status) {
                 return;
+            }
+            if old.status == Status::Completed {
+                match self.store.completed_chapter_fast(old) {
+                    Ok(_) => return,
+                    Err(e) if temporarily_unavailable(old, &e, &self.tx) => return,
+                    Err(_) => {}
+                }
             }
             task.completed_pages = old.completed_pages;
             task.total_pages = old.total_pages;
         }
         if let Some(chapter) = chapter
-            && let Err(e) = self.store.record_chapter(&task, chapter)
+            && let Err(e) = protect_repair(&self.store, &task)
+                .and_then(|()| self.store.record_chapter(&task, chapter))
         {
             task.status = Status::Failed;
             task.error = Some(format!("保存章节清单失败。{e}"));
@@ -522,7 +603,7 @@ impl Queue {
         // An untrusted row must still be removable from the queue. Never
         // follow it, or guess a replacement directory to delete.
         if let Err(e) = self.store.remove(task) {
-            if e.kind() != std::io::ErrorKind::InvalidData {
+            if e.kind() != ErrorKind::InvalidData {
                 return Err(e.into());
             }
             eprintln!("Discarding invalid download record without deleting files: {e}");
@@ -538,6 +619,19 @@ impl Queue {
             .filter(|(_, t)| matches(t.status))
             .map(|(k, _)| k.clone())
             .collect()
+    }
+
+    fn can_clear_failed(&self, task: &DownloadTask) -> bool {
+        // A mismatched row can only be discarded, never followed by remove().
+        if Path::new(&task.local_dir) != self.store.chapter_dir(&task.comic_id, &task.chapter_id) {
+            return true;
+        }
+        self.store.checked_dir(task).is_ok_and(|dir| {
+            dir.join(REPAIR_MARKER)
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+                && known_partial(&dir, task)
+        })
     }
 
     fn resume(&mut self, k: &Key) {
@@ -593,6 +687,7 @@ impl Queue {
                 if let Some(mut task) = self.tasks.get(&k).cloned()
                     && task.status == Status::Completed
                     && let Err(e) = self.store.pages(&task)
+                    && !temporarily_unavailable(&task, &e, &self.tx)
                 {
                     task.status = Status::Failed;
                     task.error = Some(format!("本地章节不完整。{e}"));
@@ -606,8 +701,18 @@ impl Queue {
                 }
             }
             Command::ClearFailed => {
+                let mut skipped = 0;
                 for k in self.keys_matching(|s| s == Status::Failed) {
-                    self.remove(&k);
+                    if self.can_clear_failed(&self.tasks[&k]) {
+                        self.remove(&k);
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                if skipped > 0 {
+                    let _ = self.tx.send(Update::Error(format!(
+                        "已保留 {skipped} 个可能含完整下载的任务。如需删除，请逐章选择「删除本地下载」。"
+                    )));
                 }
             }
             Command::Shutdown => {}
@@ -619,7 +724,7 @@ impl Queue {
             return;
         };
         active.jobs.remove(&id);
-        if active.canceled.load(Ordering::Acquire) {
+        if active.token.is_cancelled() {
             if active.jobs.is_empty() {
                 let k = k.clone();
                 self.active.remove(&k);
@@ -627,17 +732,25 @@ impl Queue {
             return;
         }
         let mut task = self.tasks[k].clone();
-        match reply.and_then(|reply| active.accept(&mut task, reply, &self.store)) {
+        match reply.and_then(|reply| {
+            let current = self
+                .sources
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("漫画源服务不可用。"))?
+                .source_and_epoch(&task.comic_id.source_id)?;
+            ensure!(
+                current.source.same_worker(&active.loaded.source)
+                    && current.epoch == active.loaded.epoch,
+                "漫画源已变更，请重新下载本话。"
+            );
+            active.accept(&mut task, reply, &self.store)
+        }) {
             Err(e) => {
                 task.status = Status::Failed;
                 task.error = Some(e.to_string());
             }
             Ok(()) if task.total_pages == task.completed_pages => task.status = Status::Completed,
-            Ok(()) => {
-                if let Some(sources) = &self.sources {
-                    active.fill(&task, sources, &self.validate, &mut self.jobs);
-                }
-            }
+            Ok(()) => active.fill(&task, &self.validate, &mut self.jobs),
         }
         if task.status == Status::Failed {
             self.cancel(&key(&task));
@@ -647,6 +760,30 @@ impl Queue {
 }
 
 impl Active {
+    fn start(
+        loaded: LoadedSource,
+        (comic, chapter): Key,
+        jobs: &mut JoinSet<Result<Reply>>,
+    ) -> Self {
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let source = loaded.source.clone();
+        let job = jobs.spawn(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => anyhow::bail!("下载已取消。"),
+                pages = source.load_chapter_pages(&comic.raw_id, &chapter.0) => Ok(Reply::Pages(pages?)),
+            }
+        });
+        Self {
+            loaded,
+            jobs: HashSet::from([job.id()]),
+            token,
+            pending: VecDeque::new(),
+            files: None,
+        }
+    }
+
     fn accept(
         &mut self,
         task: &mut DownloadTask,
@@ -656,7 +793,8 @@ impl Active {
         match reply {
             Reply::Pages(pages) => {
                 ensure!(!pages.is_empty(), "本话没有可下载的页面。");
-                let files = store.prepare(task, &pages)?;
+                protect_repair(store, task)?;
+                let files = store.prepare_for_epoch(task, &pages, Some(self.loaded.epoch))?;
                 self.pending = pages
                     .into_iter()
                     .enumerate()
@@ -679,39 +817,34 @@ impl Active {
     fn fill(
         &mut self,
         task: &DownloadTask,
-        sources: &SourceManager,
         validate: &Arc<Semaphore>,
         jobs: &mut JoinSet<Result<Reply>>,
     ) {
         while self.jobs.len() < PAGE_LIMIT
             && let Some((index, page)) = self.pending.pop_front()
         {
-            let sources = sources.clone();
-            let canceled = self.canceled.clone();
+            let source = self.loaded.source.clone();
+            let token = self.token.clone();
             let validate = validate.clone();
             let (comic, chapter) = key(task);
             let job = jobs.spawn(async move {
-                let PageLocation::RemoteUrl { source_id, url } = page.location else {
+                let PageLocation::RemoteUrl { url, .. } = page.location else {
                     anyhow::bail!("章节图片来源无效。")
                 };
-                ensure!(!canceled.load(Ordering::Acquire), "下载已取消。");
-                let bytes = sources
-                    .fetch_image(&source_id, &url, Some(&comic.raw_id), Some(&chapter.0))
-                    .await
-                    .map_err(anyhow::Error::msg)?;
-                ensure!(!canceled.load(Ordering::Acquire), "下载已取消。");
-                let _permit = validate
-                    .acquire_owned()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("图片校验信号量不可用。{e}"))?;
-                ensure!(!canceled.load(Ordering::Acquire), "下载已取消。");
-                let bytes = tokio::task::spawn_blocking(move || {
-                    koma_imaging::validate_image_bytes(&bytes)
-                        .map_err(|e| anyhow::anyhow!("第 {} 页图片解码失败。{e}", index + 1))?;
-                    Ok::<_, anyhow::Error>(bytes)
-                })
-                .await??;
-                Ok(Reply::Image(index, bytes))
+                tokio::select! {
+                    biased;
+                    () = token.cancelled() => anyhow::bail!("下载已取消。"),
+                    result = async {
+                        let bytes = source.fetch_image(&url, Some(&comic.raw_id), Some(&chapter.0)).await?;
+                        let permit = validate.acquire_owned().await?;
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            koma_imaging::validate_image_bytes(&bytes)
+                                .map_err(|e| anyhow::anyhow!("第 {} 页图片解码失败。{e}", index + 1))?;
+                            Ok(Reply::Image(index, bytes))
+                        }).await?
+                    } => result,
+                }
             });
             self.jobs.insert(job.id());
         }

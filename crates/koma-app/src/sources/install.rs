@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use koma_core::{
     InstalledSourceRecord, SourceCatalogEntry, SourceDescriptor, SourceId, SourceStateStore,
 };
-use koma_source_js::{VeneraSource, fetch_source_script, http::COOKIE_STORE_KEY};
+use koma_source_js::{VeneraSource, catalog::matches_catalog_origin, http::COOKIE_STORE_KEY};
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -20,7 +20,7 @@ pub enum Change {
     Replace {
         source_id: SourceId,
         script: String,
-        catalog: Option<Box<SourceCatalogEntry>>,
+        catalog: Option<Box<ConfirmationOrigin>>,
     },
     Install {
         entry: SourceCatalogEntry,
@@ -33,7 +33,7 @@ pub enum Change {
     ConfirmUpdate {
         record: InstalledSourceRecord,
         script: String,
-        catalog: Option<Box<SourceCatalogEntry>>,
+        catalog: Option<Box<ConfirmationOrigin>>,
     },
     Toggle(InstalledSourceRecord),
     Remove(InstalledSourceRecord),
@@ -50,20 +50,40 @@ pub enum ImportOutcome {
         incoming_version: String,
         source_id: SourceId,
         script: String,
-        catalog: Option<Box<SourceCatalogEntry>>,
+        catalog: Option<Box<ConfirmationOrigin>>,
     },
     Loaded(InstalledSourceRecord, Box<SourceInfo>),
     Disabled(InstalledSourceRecord),
     Removed(SourceId),
 }
 
+// The existing confirmation dialog displays catalog_url. For a redirect
+// outside the catalog, show the effective script URL and grant no catalog trust.
+pub struct ConfirmationOrigin {
+    pub catalog_url: String,
+    pub download_url: String,
+    from_catalog: bool,
+}
+
+impl ConfirmationOrigin {
+    fn index(&self) -> Option<&str> {
+        self.from_catalog.then_some(&self.catalog_url)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
     Local,
-    Confirmed(&'a SourceId, Option<&'a SourceCatalogEntry>),
+    Confirmed(&'a SourceId, Option<&'a ConfirmationOrigin>),
     Catalog(&'a SourceCatalogEntry),
-    Installed(&'a InstalledSourceRecord),
-    ApprovedUpdate(&'a InstalledSourceRecord, Option<&'a SourceCatalogEntry>),
+    Installed(&'a InstalledSourceRecord, &'a str),
+    ApprovedUpdate(&'a InstalledSourceRecord, Option<&'a ConfirmationOrigin>),
+}
+
+struct ValidatedOrigin<'a> {
+    source_url: Option<&'a str>,
+    catalog: Option<&'a str>,
+    update: Option<&'a InstalledSourceRecord>,
 }
 
 impl<'a> Origin<'a> {
@@ -71,35 +91,52 @@ impl<'a> Origin<'a> {
         self,
         meta: &SourceDescriptor,
         previous: Option<&InstalledSourceRecord>,
-    ) -> Result<(
-        Option<&'a SourceCatalogEntry>,
-        Option<&'a InstalledSourceRecord>,
-    )> {
-        let (catalog, update) = match self {
-            Origin::Local => (None, None),
-            Origin::Installed(record) => (None, Some(record)),
-            Origin::ApprovedUpdate(record, catalog) => (catalog, Some(record)),
-            Origin::Confirmed(id, catalog) => {
+        attribution: Option<&'a str>,
+    ) -> Result<ValidatedOrigin<'a>> {
+        let (source_url, catalog, update) = match self {
+            Origin::Local => (None, None, None),
+            Origin::Installed(record, url) => (Some(url), attribution, Some(record)),
+            Origin::Catalog(entry) => {
+                ensure!(entry.key == meta.id.0, "脚本标识与仓库记录不符。");
+                ensure!(
+                    koma_core::AppConfig::catalog_url(&entry.catalog_url).is_some(),
+                    "仓库地址无效。"
+                );
+                (
+                    Some(entry.download_url.as_str()),
+                    Some(entry.catalog_url.as_str()),
+                    None,
+                )
+            }
+            Origin::Confirmed(id, remote) => {
                 ensure!(
                     id == &meta.id && previous.is_some(),
                     "待替换的漫画源已更改。"
                 );
-                (catalog, None)
+                (
+                    remote.map(|r| r.download_url.as_str()),
+                    remote.and_then(ConfirmationOrigin::index),
+                    None,
+                )
             }
-            Origin::Catalog(entry) => (Some(entry), None),
+            Origin::ApprovedUpdate(record, remote) => (
+                remote
+                    .map(|r| r.download_url.as_str())
+                    .or(record.source_url.as_deref()),
+                remote.and_then(ConfirmationOrigin::index),
+                Some(record),
+            ),
         };
         if let Some(record) = update {
             ensure!(record.id == meta.id, "脚本标识与已安装的漫画源不符。");
             ensure!(previous == Some(record), "已安装的漫画源已更改，请重试。");
         }
-        if let Some(entry) = catalog {
-            ensure!(entry.key == meta.id.0, "脚本标识与仓库记录不符。");
-            ensure!(
-                koma_core::AppConfig::catalog_url(&entry.catalog_url).is_some(),
-                "仓库地址无效。"
-            );
-        }
-        Ok((catalog, update))
+        Ok(ValidatedOrigin {
+            source_url,
+            catalog: catalog
+                .filter(|index| source_url.is_some_and(|url| matches_catalog_origin(index, url))),
+            update,
+        })
     }
 }
 
@@ -169,29 +206,26 @@ fn remove_script(path: &Path) {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let (temp, mut file) = loop {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_file_name(format!(".import-{}-{seq}.tmp", std::process::id()));
-        match File::create_new(&temp) {
-            Ok(file) => break (temp, file),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    };
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(e) = written.and_then(|()| fs::rename(&temp, path)) {
-        if let Err(cleanup) = fs::remove_file(&temp) {
-            eprintln!("Cleaning up source import: {cleanup}");
-        }
-        return Err(e);
-    }
+fn check_pending(id: &SourceId, pending: &HashSet<SourceId>) -> Result<()> {
+    ensure!(!pending.contains(id), "该漫画源正在启动，请稍后重试。");
     Ok(())
 }
 
 impl SourceManager {
+    fn download_entry(
+        &self,
+        mut entry: SourceCatalogEntry,
+        overwrite: bool,
+        now: i64,
+        pending: &HashSet<SourceId>,
+    ) -> Result<ImportOutcome> {
+        let (script, final_url) = self
+            .runtime
+            .block_on(self.http.fetch_script_with_origin(&entry.download_url))?;
+        entry.download_url = final_url;
+        self.install(script, Origin::Catalog(&entry), overwrite, now, pending)
+    }
+
     pub(super) fn managed_path(&self, record: &InstalledSourceRecord) -> Result<PathBuf> {
         // Existing installs may use a different basename. Validate both the
         // trusted source ID and the stored single component before joining.
@@ -285,10 +319,7 @@ impl SourceManager {
                 pending,
             ),
             Change::Install { entry, overwrite } => {
-                let script = self
-                    .runtime
-                    .block_on(fetch_source_script(&self.http, &entry.download_url))?;
-                self.install(script, Origin::Catalog(&entry), overwrite, now, pending)
+                self.download_entry(entry, overwrite, now, pending)
             }
             Change::ConfirmUpdate {
                 record,
@@ -309,69 +340,79 @@ impl SourceManager {
                     self.installed()?.contains(&record),
                     "已安装的漫画源已更改，请重试。"
                 );
-                let entry = catalog_urls.iter().find_map(|url| {
-                    self.catalog(url)
-                        .ok()?
-                        .into_iter()
-                        .find(|entry| entry.key == record.id.0)
-                });
-                let (url, origin) = if let Some(entry) = &entry {
-                    (entry.download_url.as_str(), Origin::Catalog(entry))
-                } else {
-                    let url = record
-                        .source_url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|url| !url.is_empty())
-                        .context("该漫画源没有更新地址。")?;
-                    (url, Origin::Installed(&record))
-                };
-                let script = self
+                let mut failure = None;
+                for url in catalog_urls {
+                    match self.catalog(&url) {
+                        Ok(entries) => {
+                            if let Some(entry) =
+                                entries.into_iter().find(|entry| entry.key == record.id.0)
+                            {
+                                return self.download_entry(entry, true, now, pending);
+                            }
+                        }
+                        Err(error) => failure = Some(error),
+                    }
+                }
+                let url = record
+                    .source_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .ok_or_else(|| {
+                        failure.unwrap_or_else(|| anyhow::anyhow!("该漫画源没有更新地址。"))
+                    })?;
+                let (script, final_url) = self
                     .runtime
-                    .block_on(fetch_source_script(&self.http, url))?;
-                self.install(script, origin, true, now, pending)
+                    .block_on(self.http.fetch_script_with_origin(url))?;
+                self.install(
+                    script,
+                    Origin::Installed(&record, &final_url),
+                    true,
+                    now,
+                    pending,
+                )
             }
             Change::Toggle(mut record) => {
-                record.enabled = !record.enabled;
+                check_pending(&record.id, pending)?;
                 if record.enabled {
-                    let source = self.read(&record)?;
-                    ensure!(
-                        self.db
-                            .set_installed_source_enabled(&record.id.0, record.enabled)?,
-                        "漫画源已移除。"
-                    );
-                    Ok(ImportOutcome::Loaded(
-                        record,
-                        Box::new(self.publish(source)),
-                    ))
-                } else {
-                    ensure!(
-                        self.db
-                            .set_installed_source_enabled(&record.id.0, record.enabled)?,
-                        "漫画源已移除。"
-                    );
-                    self.unload(&record.id);
+                    let mut starting = self.starting();
+                    self.check_record(&record)?;
+                    self.retire_on_commit(&mut starting, &record.id, || {
+                        ensure!(
+                            self.db.set_installed_source_enabled(&record.id.0, false)?,
+                            "漫画源已移除。"
+                        );
+                        Ok(())
+                    })?;
+                    record.enabled = false;
                     Ok(ImportOutcome::Disabled(record))
+                } else {
+                    let info = self.start_installed(&record)?;
+                    record.enabled = true;
+                    Ok(ImportOutcome::Loaded(record, Box::new(info)))
                 }
             }
             Change::Remove(record) => {
-                let path = self.managed_path(&record)?;
-                let old = path.try_exists()?.then(|| fs::read(&path)).transpose()?;
-                if old.is_some() {
-                    fs::remove_file(&path)?;
-                }
-                if let Err(e) = self.retire_on_commit(&record.id, || {
-                    self.db.remove_installed_source(&record.id.0)?;
-                    Ok(())
-                }) {
-                    if let Some(bytes) = old {
-                        atomic_write(&path, &bytes)?;
-                    }
-                    return Err(e);
-                }
-                Ok(ImportOutcome::Removed(record.id))
+                check_pending(&record.id, pending)?;
+                self.remove(record, |id| Ok(self.db.remove_installed_source(id)?))
             }
         }
+    }
+
+    pub(super) fn remove(
+        &self,
+        record: InstalledSourceRecord,
+        delete: impl FnOnce(&str) -> Result<bool>,
+    ) -> Result<ImportOutcome> {
+        let mut starting = self.starting();
+        self.check_record(&record)?;
+        let path = self.managed_path(&record)?;
+        self.retire_on_commit(&mut starting, &record.id, || {
+            ensure!(delete(&record.id.0)?, "漫画源已移除。");
+            Ok(())
+        })?;
+        remove_script(&path);
+        Ok(ImportOutcome::Removed(record.id))
     }
 
     pub(super) fn install(
@@ -388,9 +429,14 @@ impl SourceManager {
         let script_file = script_filename(&meta.id.0)?;
         let records = self.installed()?;
         let previous = records.iter().find(|r| r.id == meta.id);
-        let (catalog, update) = origin.validate(&meta, previous)?;
+        let attribution = self.db.source_catalog(&meta.id.0)?;
+        let ValidatedOrigin {
+            source_url,
+            catalog,
+            update,
+        } = origin.validate(&meta, previous, attribution.as_deref())?;
         let approved = matches!(origin, Origin::Confirmed(..) | Origin::ApprovedUpdate(..));
-        if catalog.is_some() || update.is_some() {
+        if source_url.is_some() || update.is_some() {
             ensure!(!meta.version.trim().is_empty(), "脚本缺少版本号。");
             if let Some(installed) = previous
                 && !newer_version(&meta.version, &installed.version)
@@ -402,16 +448,9 @@ impl SourceManager {
                 });
             }
         }
-        let attribution = self.db.source_catalog(&meta.id.0)?;
-        let verified = attribution.as_deref().filter(|index| {
-            update
-                .and_then(|r| r.source_url.as_deref())
-                .is_some_and(|url| koma_source_js::catalog::matches_catalog_origin(index, url))
-        });
-        let incoming_catalog = catalog.map(|entry| entry.catalog_url.as_str()).or(verified);
         if let Some(existing) = previous
             && !approved
-            && (incoming_catalog.is_none() || incoming_catalog != attribution.as_deref())
+            && (catalog.is_none() || catalog != attribution.as_deref())
         {
             return Ok(ImportOutcome::NeedsReplaceConfirmation {
                 existing_name: existing.name.clone(),
@@ -419,27 +458,28 @@ impl SourceManager {
                 incoming_version: meta.version,
                 source_id: meta.id,
                 script,
-                catalog: catalog.cloned().map(Box::new),
+                catalog: source_url
+                    .filter(|url| update.is_none_or(|r| r.source_url.as_deref() != Some(url)))
+                    .map(|url| {
+                        Box::new(ConfirmationOrigin {
+                            catalog_url: catalog.unwrap_or(url).to_owned(),
+                            download_url: url.to_owned(),
+                            from_catalog: catalog.is_some(),
+                        })
+                    }),
             });
         }
         ensure!(
             overwrite == previous.is_some(),
             "已安装的漫画源已更改，请重试。"
         );
-        ensure!(
-            !pending.contains(&meta.id),
-            "该漫画源正在启动，请稍后重试。"
-        );
-        // A confirmed mirror change replaces both URLs. Legacy updates keep their script URL.
-        let source_url = catalog
-            .map(|entry| entry.download_url.clone())
-            .or_else(|| update.and_then(|r| r.source_url.clone()));
+        check_pending(&meta.id, pending)?;
         let record = InstalledSourceRecord {
             script_file,
             id: meta.id,
             name: meta.name,
             version: meta.version,
-            source_url,
+            source_url: source_url.map(str::to_owned),
             enabled: previous.is_none_or(|r| r.enabled),
             added_at_unix: previous.map_or(now, |r| r.added_at_unix),
             sort_order: match previous {
@@ -455,9 +495,8 @@ impl SourceManager {
             record,
             &script,
             &records,
-            previous,
-            incoming_catalog,
-            update.map(|old| (old, attribution.as_deref())),
+            catalog,
+            previous.map(|old| (old, attribution.as_deref())),
         )
     }
 
@@ -466,10 +505,10 @@ impl SourceManager {
         mut record: InstalledSourceRecord,
         script: &str,
         records: &[InstalledSourceRecord],
-        previous: Option<&InstalledSourceRecord>,
         incoming_catalog: Option<&str>,
         expected: Option<(&InstalledSourceRecord, Option<&str>)>,
     ) -> Result<ImportOutcome> {
+        let previous = expected.map(|(old, _)| old);
         let previous_path = previous.map(|r| self.managed_path(r)).transpose()?;
         let store = Arc::new(SwitchableSourceStore::new());
         let candidate = self.runtime.block_on(VeneraSource::load_candidate(
@@ -484,7 +523,14 @@ impl SourceManager {
         );
 
         let path = self.write_candidate(&mut record, records, script.as_bytes())?;
-        if let Err(error) = self.retire_on_commit(&record.id, || {
+        let mut starting = self.starting();
+        if let Err(error) = self.retire_on_commit(&mut starting, &record.id, || {
+            if previous.is_none() {
+                ensure!(
+                    !self.installed()?.iter().any(|r| r.id == record.id),
+                    "已安装的漫画源已更改，请重试。"
+                );
+            }
             // Read the latest snapshot only after draining the old cookie writer.
             let live = self.store();
             let cookies = if previous.is_some() {
@@ -496,6 +542,7 @@ impl SourceManager {
                 store.commit_to_live(live, &record, incoming_catalog, expected)
             })
         }) {
+            Self::discard(&candidate, &store);
             remove_script(&path);
             return Err(error);
         }
@@ -505,10 +552,10 @@ impl SourceManager {
         if record.enabled {
             Ok(ImportOutcome::Loaded(
                 record,
-                Box::new(self.publish(candidate)),
+                Box::new(self.publish(candidate, store)),
             ))
         } else {
-            candidate.detach_cookies();
+            Self::discard(&candidate, &store);
             Ok(ImportOutcome::Disabled(record))
         }
     }

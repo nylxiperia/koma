@@ -17,15 +17,20 @@ use koma_core::{
 };
 use koma_source_js::{HttpClient, VeneraSource};
 use koma_storage::LibraryDb;
+pub(crate) use metadata::reusable_location;
 use serde_json::Value;
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
 };
-use store::SourceStore;
+use store::{SourceStore, SwitchableSourceStore};
 use tokio::runtime::Runtime;
+
+// Initialization uses a live store before the worker is ready. Serialize
+// registration, publication and retirement, but never hold the lock across JS.
+type Starting = HashMap<SourceId, Arc<SwitchableSourceStore>>;
 
 #[derive(Clone)]
 pub struct SourceManager {
@@ -35,12 +40,14 @@ pub struct SourceManager {
     sources_dir: PathBuf,
     source_epochs: Arc<papaya::HashMap<SourceId, i64>>,
     metadata: Arc<metadata::MetadataCache>,
+    starting: Arc<Mutex<Starting>>,
     registry: Arc<papaya::HashMap<SourceId, LoadedSource>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct LoadedSource {
     pub source: VeneraSource,
+    store: Arc<SwitchableSourceStore>,
     pub epoch: i64,
 }
 
@@ -74,6 +81,7 @@ impl SourceManager {
             source_epochs: db.source_epochs(),
             db: Arc::new(db),
             sources_dir: sources_dir.canonicalize()?,
+            starting: Arc::default(),
             registry: Arc::default(),
             metadata: Arc::default(),
         })
@@ -107,7 +115,13 @@ impl SourceManager {
             .with_context(|| format!("漫画源「{}」未安装、未启用或尚未加载。", id.0))
     }
 
-    fn publish(&self, source: VeneraSource) -> SourceInfo {
+    fn starting(&self) -> MutexGuard<'_, Starting> {
+        self.starting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn publish(&self, source: VeneraSource, store: Arc<SwitchableSourceStore>) -> SourceInfo {
         let descriptor = source.descriptor();
         let account = source.account_spec();
         let account_status =
@@ -121,18 +135,22 @@ impl SourceManager {
             account_status,
         };
         let epoch = self.cache_generation(&info.descriptor.id);
-        let previous = self
-            .registry
-            .pin()
-            .insert(info.descriptor.id.clone(), LoadedSource { source, epoch })
-            .cloned();
-        if let Some(previous) = previous {
-            previous.source.detach_cookies();
-        }
+        self.registry.pin().insert(
+            info.descriptor.id.clone(),
+            LoadedSource {
+                source,
+                store,
+                epoch,
+            },
+        );
         info
     }
 
-    fn account_status_from_db(&self, id: &SourceId, has_password_login: bool) -> AccountStatus {
+    pub(crate) fn account_status_from_db(
+        &self,
+        id: &SourceId,
+        has_password_login: bool,
+    ) -> AccountStatus {
         let store = self.store();
         let load = |key| {
             store.load_data(&id.0, key).unwrap_or_else(|error| {
@@ -163,50 +181,96 @@ impl SourceManager {
         }
     }
 
-    fn unload(&self, id: &SourceId) {
-        let previous = self.registry.pin().remove(id).cloned();
-        if let Some(previous) = previous {
-            previous.source.detach_cookies();
+    fn retire_on_commit(
+        &self,
+        starting: &mut Starting,
+        id: &SourceId,
+        commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let current = self.registry.pin().get(id).cloned();
+        let commit = || match starting.get(id) {
+            Some(store) => store.retire_on_commit(commit),
+            None => commit(),
+        };
+        if let Some(loaded) = current {
+            // Cookie persistence takes the writer before accessing its store.
+            loaded
+                .source
+                .retire_on_commit(|| loaded.store.retire_on_commit(commit))?;
+            self.registry.pin().remove(id);
+        } else {
+            commit()?;
         }
+        starting.remove(id);
         self.metadata
             .details
             .invalidate(|(comic, _)| &comic.source_id == id);
         self.metadata
             .pages
             .invalidate(|(comic, _, _)| &comic.source_id == id);
+        Ok(())
     }
 
-    fn retire_on_commit(&self, id: &SourceId, commit: impl FnOnce() -> Result<()>) -> Result<()> {
-        let current = self.registry.pin().get(id).cloned();
-        if let Some(loaded) = current {
-            loaded.source.retire_on_commit(commit)?;
-            let _ = self
-                .registry
-                .pin()
-                .remove_if(id, |_, entry| entry.source.same_worker(&loaded.source));
-            drop(loaded);
-            Ok(())
-        } else {
-            commit()
-        }
+    fn discard(source: &VeneraSource, store: &SwitchableSourceStore) {
+        store.retire();
+        source.detach_cookies();
     }
 
-    fn start(&self, id: &SourceId, script: String) -> Result<VeneraSource> {
-        Ok(self.runtime.block_on(VeneraSource::load_from_script(
+    fn check_record(&self, record: &InstalledSourceRecord) -> Result<()> {
+        // Reordering during startup is harmless, a new script or toggle is not.
+        ensure!(
+            self.installed()?.iter().any(|r| r.id == record.id
+                && r.script_file == record.script_file
+                && r.enabled == record.enabled),
+            "漫画源已移除或已更改，请重试。"
+        );
+        Ok(())
+    }
+
+    fn start_installed(&self, record: &InstalledSourceRecord) -> Result<SourceInfo> {
+        let id = &record.id;
+        let store = Arc::new(SwitchableSourceStore::live(self.store()));
+        let script = {
+            let mut starting = self.starting();
+            self.check_record(record)?;
+            ensure!(!starting.contains_key(id), "该漫画源正在启动，请稍后重试。");
+            let script = fs::read_to_string(self.managed_path(record)?)?;
+            starting.insert(id.clone(), store.clone());
+            script
+        };
+        let result = self.runtime.block_on(VeneraSource::load_from_script(
             id.clone(),
             script,
-            Arc::new(self.store()),
+            store.clone(),
             self.http.clone(),
-        ))?)
-    }
-
-    fn read(&self, record: &InstalledSourceRecord) -> Result<VeneraSource> {
-        let script = fs::read_to_string(self.managed_path(record)?)?;
-        self.start(&record.id, script)
+        ));
+        let mut starting = self.starting();
+        let current = starting.get(id).is_some_and(|s| Arc::ptr_eq(s, &store));
+        if current {
+            starting.remove(id);
+        }
+        let source = result.inspect_err(|_| store.retire())?;
+        let activate = || -> Result<()> {
+            ensure!(current, "漫画源已停用或已替换。");
+            self.check_record(record)?;
+            if !record.enabled {
+                ensure!(
+                    self.db.set_installed_source_enabled(&id.0, true)?,
+                    "漫画源已移除。"
+                );
+            }
+            Ok(())
+        };
+        if let Err(error) = self.retire_on_commit(&mut starting, id, activate) {
+            Self::discard(&source, &store);
+            return Err(error);
+        }
+        Ok(self.publish(source, store))
     }
 
     pub fn restore(&self, record: &InstalledSourceRecord) -> Result<SourceInfo> {
-        Ok(self.publish(self.read(record)?))
+        ensure!(record.enabled, "漫画源已停用。");
+        self.start_installed(record)
     }
 
     pub fn catalog(&self, url: &str) -> Result<Vec<SourceCatalogEntry>> {
@@ -227,19 +291,19 @@ impl SourceManager {
 
     // Source mutations are serialized by the shell. Publish an updated
     // namespace only for the runtime that handled this mutation.
-    fn refresh_epoch(&self, id: &SourceId, previous: i64) {
+    fn refresh_epoch(&self, id: &SourceId, worker: &LoadedSource) {
         let next = self.cache_generation(id);
         let _ = self.registry.pin().update(id.clone(), |loaded| {
-            if loaded.epoch == previous {
+            if loaded.source.same_worker(&worker.source) && next > loaded.epoch {
                 LoadedSource {
-                    source: loaded.source.clone(),
                     epoch: next,
+                    ..loaded.clone()
                 }
             } else {
                 loaded.clone()
             }
         });
-        if next != previous {
+        if next != worker.epoch {
             self.metadata
                 .details
                 .invalidate(|(comic, epoch)| &comic.source_id == id && *epoch != next);
@@ -268,7 +332,7 @@ impl SourceManager {
         let loaded = self.source_and_epoch(id)?;
         let apply = || {
             if let Some(value) = value {
-                self.store().save_setting(&id.0, key, value)?;
+                loaded.store.save_setting(&id.0, key, value)?;
             } else {
                 self.runtime
                     .block_on(loaded.source.run_setting_callback(key))?;
@@ -278,32 +342,40 @@ impl SourceManager {
         };
         let result = apply();
         // A callback may have saved settings before it threw.
-        self.refresh_epoch(id, loaded.epoch);
+        self.refresh_epoch(id, &loaded);
         result
     }
 
+    fn apply_login(
+        &self,
+        id: &SourceId,
+        login: impl FnOnce(&VeneraSource) -> Result<()>,
+    ) -> Result<AccountStatus> {
+        let loaded = self.source_and_epoch(id)?;
+        let result =
+            login(&loaded.source).and_then(|()| Ok(self.db.bump_cache_generation(&id.0)?));
+        self.refresh_epoch(id, &loaded);
+        result?;
+        Ok(self.account_status_from_db(id, loaded.source.account_spec().has_password_login))
+    }
+
     pub fn login(&self, id: &SourceId, account: &str, password: &str) -> Result<AccountStatus> {
-        let LoadedSource { source, epoch } = self.source_and_epoch(id)?;
-        let spec = source.account_spec();
-        self.runtime.block_on(source.login(account, password))?;
-        self.db.bump_cache_generation(&id.0)?;
-        self.refresh_epoch(id, epoch);
-        Ok(self.account_status_from_db(id, spec.has_password_login))
+        self.apply_login(id, |source| {
+            self.runtime.block_on(source.login(account, password))?;
+            Ok(())
+        })
     }
 
     pub fn login_with_cookies(&self, id: &SourceId, values: Vec<String>) -> Result<AccountStatus> {
-        let LoadedSource { source, epoch } = self.source_and_epoch(id)?;
-        let spec = source.account_spec();
-        self.runtime.block_on(source.login_with_cookies(values))?;
-        self.db.bump_cache_generation(&id.0)?;
-        self.refresh_epoch(id, epoch);
-        Ok(self.account_status_from_db(id, spec.has_password_login))
+        self.apply_login(id, |source| {
+            self.runtime.block_on(source.login_with_cookies(values))?;
+            Ok(())
+        })
     }
 
     pub fn logout(&self, id: &SourceId) -> Result<(AccountStatus, Option<String>)> {
         let loaded = self.source_and_epoch(id);
-        let epoch = loaded.as_ref().ok().map(|loaded| loaded.epoch);
-        let (remote_err, cookies) = match loaded {
+        let (remote_err, cookies) = match &loaded {
             Ok(LoadedSource { source, .. }) => {
                 let result = self.runtime.block_on(source.logout());
                 (
@@ -314,8 +386,8 @@ impl SourceManager {
             Err(error) => (Some(error.to_string()), Ok(())),
         };
         let auth = self.db.clear_source_auth(&id.0);
-        if let Some(epoch) = epoch {
-            self.refresh_epoch(id, epoch);
+        if let Ok(worker) = loaded {
+            self.refresh_epoch(id, &worker);
         }
         if let Err(error) = cookies {
             return match auth {
@@ -405,7 +477,7 @@ impl SourceManager {
     }
 
     pub fn detail_with_refresh(&self, id: &ComicId, force_refresh: bool) -> Result<ComicDetail> {
-        let LoadedSource { source, epoch } = self.source_and_epoch(&id.source_id)?;
+        let LoadedSource { source, epoch, .. } = self.source_and_epoch(&id.source_id)?;
         self.runtime.block_on(self.metadata.details.load(
             (id.clone(), epoch),
             force_refresh,
@@ -436,7 +508,7 @@ impl SourceManager {
         chapter: &ChapterId,
         force_refresh: bool,
     ) -> Result<Vec<PageRef>> {
-        let LoadedSource { source, epoch } = self.source_and_epoch(&id.source_id)?;
+        let LoadedSource { source, epoch, .. } = self.source_and_epoch(&id.source_id)?;
         self.metadata
             .pages
             .load(

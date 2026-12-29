@@ -25,6 +25,54 @@ enum FavoritesTab {
 
 type FolderKey = (SourceId, Option<String>);
 
+type RemotePage = SourcePageResult<ComicSummary>;
+
+#[derive(Default)]
+enum RemoteSyncState {
+    #[default]
+    Idle,
+    Loading {
+        _task: Task<()>,
+        previous: Option<RemotePage>,
+    },
+    Ready(RemotePage),
+    Failed {
+        message: String,
+        previous: Option<RemotePage>,
+    },
+}
+
+impl RemoteSyncState {
+    fn page(&self) -> Option<&RemotePage> {
+        match self {
+            Self::Idle => None,
+            Self::Ready(page) => Some(page),
+            Self::Loading { previous, .. } | Self::Failed { previous, .. } => previous.as_ref(),
+        }
+    }
+
+    fn take_page(&mut self) -> Option<RemotePage> {
+        match std::mem::take(self) {
+            Self::Idle => None,
+            Self::Ready(page) => Some(page),
+            Self::Loading { previous, .. } | Self::Failed { previous, .. } => previous,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        matches!(self, Self::Loading { .. })
+    }
+
+    #[cfg(test)]
+    fn take_task(&mut self) -> Option<Task<()>> {
+        if let Self::Loading { _task: task, .. } = self {
+            Some(std::mem::replace(task, Task::ready(())))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Gallery {
     tab: FavoritesTab,
@@ -33,13 +81,10 @@ pub(super) struct Gallery {
     pub(super) lightbox: Option<usize>,
     pub(super) remote_folders: Vec<FavoriteFolder>,
     active_folder: Option<String>,
-    remote_page: Option<SourcePageResult<ComicSummary>>,
+    remote: RemoteSyncState,
     /// Remote membership tracked per `(source_id, folder_id)` so multi-folder
     /// sources never conflate folders and refresh replaces stale snapshots.
     remote_folder_ids: HashMap<FolderKey, HashSet<ComicId>>,
-    remote_pending: Option<Task<()>>,
-    remote_started: bool,
-    remote_error: Option<String>,
     remote_gen: u64,
 }
 
@@ -69,13 +114,14 @@ impl Gallery {
     }
 
     pub(super) fn reset_remote(&mut self) {
-        self.remote_gen = self.remote_gen.wrapping_add(1);
-        self.remote_pending = None;
         self.remote_folders.clear();
         self.active_folder = None;
-        self.remote_page = None;
-        self.remote_started = false;
-        self.remote_error = None;
+        self.reset_sync();
+    }
+
+    fn reset_sync(&mut self) {
+        self.remote_gen = self.remote_gen.wrapping_add(1);
+        self.remote = RemoteSyncState::Idle;
         self.comics.scroll.set_offset(point(px(0.), px(0.)));
     }
 }
@@ -113,7 +159,7 @@ impl AppShell {
             palette,
             cx,
             |shell, tab, cx| {
-                shell.dropdown.open = None;
+                shell.close_popovers();
                 shell.gallery.tab = tab;
                 if tab == FavoritesTab::Comics {
                     shell.start_favorites(cx);

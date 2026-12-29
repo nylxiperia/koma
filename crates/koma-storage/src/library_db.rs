@@ -13,12 +13,12 @@ use koma_core::{
     ReadingProgress, SourceId,
 };
 use rusqlite::{
-    Connection, OptionalExtension, Row, ToSql, TransactionBehavior, params,
+    Connection, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior, params,
     types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
 
 pub(crate) use crate::fs_util::image_extension;
-use crate::fs_util::{IMAGE_EXTENSIONS, WriteMode, image_stem, write_atomic};
+use crate::fs_util::{IMAGE_EXTENSIONS, WriteMode, file_matches_hash, image_stem, write_atomic};
 use crate::{StorageError, StorageResult, content_hash_hex};
 
 /// Shared with source managers and every clone of this database handle.
@@ -54,7 +54,7 @@ macro_rules! image_columns {
 }
 
 fn migrate(connection: &mut Connection) -> StorageResult<()> {
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = LibraryDb::write_transaction(connection)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     match version {
         0 => tx.execute_batch(
@@ -191,6 +191,10 @@ impl LibraryDb {
         self.connection
             .lock()
             .map_err(|_| StorageError::DatabaseLockPoisoned)
+    }
+
+    fn write_transaction(db: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+        db.transaction_with_behavior(TransactionBehavior::Immediate)
     }
 
     pub fn add_favorite_comic(&self, comic: &FavoriteComic) -> StorageResult<()> {
@@ -354,7 +358,7 @@ impl LibraryDb {
         let id = FavoriteImageId(content_hash_hex(bytes));
         let mut connection = self.connection()?;
         // Reserve the writer before checking the digest, even across independent opens.
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = Self::write_transaction(&mut connection)?;
         let existing = tx
             .prepare_cached(concat!(
                 "SELECT ",
@@ -377,9 +381,7 @@ impl LibraryDb {
             }
             match fs::symlink_metadata(path) {
                 Ok(info) if info.is_file() => {
-                    let current_bytes =
-                        fs::read(path).map_err(|err| StorageError::io(path, err))?;
-                    if content_hash_hex(&current_bytes) != id.0 {
+                    if !file_matches_hash(path, &id.0).map_err(|err| StorageError::io(path, err))? {
                         write_image(path, bytes)?;
                     }
                 }
@@ -398,8 +400,19 @@ impl LibraryDb {
             &id.0,
         );
         let mut file_name = format!("{stem}.{ext}");
-        if stem != id.0 && dir.join(&file_name).symlink_metadata().is_ok() {
+        let mut reuse = false;
+        if stem == id.0 || dir.join(&file_name).symlink_metadata().is_ok() {
             file_name = format!("{}.{ext}", id.0);
+            let path = dir.join(&file_name);
+            match path.symlink_metadata() {
+                Ok(info) if info.is_file() && info.len() == bytes.len() as u64 => {
+                    reuse =
+                        file_matches_hash(&path, &id.0).map_err(|e| StorageError::io(&path, e))?;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StorageError::io(&path, e)),
+            }
         }
         let path = dir.join(&file_name);
         let (source_id, raw_id) = meta
@@ -430,9 +443,16 @@ impl LibraryDb {
         )?;
         // A failed write rolls back the insert. Only publish the row after the rename.
         // Never overwrite an unrelated file imported into the gallery directory.
-        write_atomic(&path, bytes, WriteMode::CreateSynced)
-            .map_err(|e| StorageError::io(&path, e))?;
-        tx.commit()?;
+        if !reuse {
+            write_atomic(&path, bytes, WriteMode::CreateSynced)
+                .map_err(|e| StorageError::io(&path, e))?;
+        }
+        if let Err(err) = tx.commit() {
+            if !reuse {
+                let _ = self.remove_unreferenced_image(&mut connection, &image);
+            }
+            return Err(err.into());
+        }
         Ok(image)
     }
 
@@ -475,11 +495,10 @@ impl LibraryDb {
                 .is_some_and(|ext| ext == "img" || IMAGE_EXTENSIONS.contains(&ext))
     }
 
-    /// Remove a favorite image and its managed file atomically. If the file cannot be
-    /// unlinked (e.g. locked on Windows), the transaction rolls back so removal stays retryable.
+    /// Commit removal first. An unlink error leaves an orphan, never a row missing its file.
     pub fn remove_favorite_image(&self, id: &FavoriteImageId) -> StorageResult<bool> {
         let mut connection = self.connection()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = Self::write_transaction(&mut connection)?;
         let stored = tx
             .query_row(
                 concat!(
@@ -490,21 +509,46 @@ impl LibraryDb {
                 |row| self.image_from_row(row),
             )
             .optional()?;
+        tx.commit()?;
         let Some(image) = stored else {
-            tx.commit()?;
             return Ok(false);
         };
-        let path = PathBuf::from(&image.local_file_path);
-        if self.is_gallery_path(&path, &image) {
-            match fs::canonicalize(&path) {
-                Ok(resolved) if resolved == path => remove_if_present(&path)?,
+        if let Err(err) = self.remove_unreferenced_image(&mut connection, &image) {
+            eprintln!(
+                "Removing unreferenced favorite image {}: {err}",
+                image.local_file_path
+            );
+        }
+        Ok(true)
+    }
+
+    fn remove_unreferenced_image(
+        &self,
+        connection: &mut Connection,
+        image: &FavoriteImage,
+    ) -> StorageResult<()> {
+        let path = Path::new(&image.local_file_path);
+        if !self.is_gallery_path(path, image) {
+            return Ok(());
+        }
+        // Another connection may have adopted this file since commit/rollback.
+        // Reserve the writer while checking and unlinking, without changing any rows.
+        let tx = Self::write_transaction(connection)?;
+        let referenced: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM favorite_images WHERE id = ?1)",
+            [&image.id.0],
+            |row| row.get(0),
+        )?;
+        if !referenced {
+            match fs::canonicalize(path) {
+                Ok(resolved) if resolved == path => remove_if_present(path)?,
                 Ok(_) => {} // A symbolic link or a redirected parent.
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(StorageError::io(&path, err)),
+                Err(err) => return Err(StorageError::io(path, err)),
             }
         }
         tx.commit()?;
-        Ok(true)
+        Ok(())
     }
 
     pub fn list_favorite_images(&self) -> StorageResult<Vec<FavoriteImage>> {
@@ -630,6 +674,86 @@ fn write_image(path: &Path, bytes: &[u8]) -> StorageResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_commit_cleans_only_new_files_and_preserves_removed_favorites()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let paths = crate::AppPaths::under_root(tmp.path());
+        let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
+        // The statement succeeds, but the deferred foreign key fails at COMMIT.
+        db.connection()?.execute_batch(
+            "CREATE TABLE missing_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE deferred_failure(id INTEGER REFERENCES missing_parent(id)
+                 DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER fail_save AFTER INSERT ON favorite_images
+                 BEGIN INSERT INTO deferred_failure VALUES(1); END;
+             CREATE TRIGGER fail_remove AFTER DELETE ON favorite_images
+                 BEGIN INSERT INTO deferred_failure VALUES(1); END;",
+        )?;
+        let bytes = b"favorite";
+        let path = db
+            .favorite_images_dir
+            .join(format!("{}.png", content_hash_hex(bytes)));
+        let save = || db.save_favorite_image(bytes, Some("png"), FavoriteImageMeta::default());
+        assert!(matches!(save(), Err(StorageError::Database(_))));
+        assert!(!path.try_exists()?);
+        fs::write(&path, bytes)?;
+        assert!(matches!(save(), Err(StorageError::Database(_))));
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(db.list_favorite_images()?, []);
+
+        db.connection()?.execute_batch("DROP TRIGGER fail_save")?;
+        let image = save()?;
+        assert_eq!(Path::new(&image.local_file_path), path);
+        assert!(matches!(
+            db.remove_favorite_image(&image.id),
+            Err(StorageError::Database(_))
+        ));
+        assert_eq!(db.list_favorite_images()?, std::slice::from_ref(&image));
+        assert_eq!(fs::read(&path)?, bytes);
+        db.connection()?.execute_batch("DROP TRIGGER fail_remove")?;
+        assert!(db.remove_favorite_image(&image.id)?);
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn hash_fallback_reuses_only_matching_orphans_and_protects_adopted_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let paths = crate::AppPaths::under_root(tmp.path());
+        let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
+        let bytes = b"correct";
+        let hash = content_hash_hex(bytes);
+        let path = db.favorite_images_dir.join(format!("{hash}.png"));
+        let title = db
+            .favorite_images_dir
+            .join(format!("Book-{}.png", &hash[..8]));
+        fs::write(&title, b"unrelated")?;
+        fs::write(&path, b"damaged")?;
+        let save = || {
+            db.save_favorite_image(
+                bytes,
+                Some("png"),
+                FavoriteImageMeta {
+                    source_comic_title: Some("Book".into()),
+                    ..FavoriteImageMeta::default()
+                },
+            )
+        };
+        assert!(save().is_err());
+        assert_eq!(db.list_favorite_images()?, []);
+        assert_eq!(fs::read(&path)?, b"damaged");
+        fs::write(&path, bytes)?;
+        let adopted = save()?;
+        assert_eq!(Path::new(&adopted.local_file_path), path);
+        let other = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
+        other.remove_unreferenced_image(&mut *other.connection()?, &adopted)?;
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(fs::read(title)?, b"unrelated");
+        Ok(())
+    }
 
     #[test]
     fn connection_settings() -> Result<(), Box<dyn std::error::Error>> {

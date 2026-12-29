@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use gpui::{div, prelude::*, px, relative, rems};
 use koma_core::{ComicDetail, ComicId, DownloadStatus as Status, DownloadTask};
 
-use super::{AppShell, detail::reveal_path, pages};
+use super::{AppShell, pages};
 use crate::{
     downloads::DownloadManager,
     router::Route,
@@ -23,13 +23,7 @@ impl ContextMenu {
                         return;
                     };
                     let task = entry.clone();
-                    cx.background_spawn(async move {
-                        match reader.checked_dir(&task) {
-                            Ok(dir) => reveal_path(&dir.to_string_lossy()),
-                            Err(e) => eprintln!("Opening download directory: {e}"),
-                        }
-                    })
-                    .detach();
+                    AppShell::open_in_explorer(move || reader.checked_dir(&task), true, cx);
                 });
                 (menu, "删除本地下载")
             }
@@ -47,7 +41,7 @@ impl ContextMenu {
                         m.resume(&comic, &chapter);
                     }
                 });
-                (menu, "删除任务")
+                (menu, "删除本地下载")
             }
         };
         if !queue && task.status != Status::Completed {

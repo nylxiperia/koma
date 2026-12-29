@@ -9,7 +9,7 @@ function __buffer(value) {
 
 class SourceStateError extends Error {}
 
-function sendMessage(m) {
+const sendMessage = ((__sync, __async, __convert, __buffer, SourceStateError) => function sendMessage(m) {
     switch (m.method) {
         case "load_data":
         case "save_data":
@@ -62,7 +62,7 @@ function sendMessage(m) {
         default:
             return __sync(m);
     }
-}
+})(__sync, __async, __convert, __buffer, SourceStateError);
 
 function setTimeout(callback, delay, ...args) {
     let timer = {
@@ -75,7 +75,9 @@ function setTimeout(callback, delay, ...args) {
         .then(() => {
             if (timer.active) return callback(...args);
         })
-        .catch((e) => console.error(e));
+        .catch((e) => {
+            if (e?.name !== "AbortError") console.error(e);
+        });
     return timer;
 }
 function setInterval(callback, delay, ...args) {
@@ -90,7 +92,7 @@ function setInterval(callback, delay, ...args) {
         callback(...args);
         if (timer.active) setTimeout(tick, delay);
     }
-    tick();
+    setTimeout(tick, delay);
     return timer;
 }
 function clearTimeout(timer) {
@@ -315,8 +317,7 @@ class ComicSource {
     init() {}
 }
 
-// Expose the constructor to native hooks through the global object.
-var Image = class {
+var Image = class Image {
     constructor(key) {
         this.key = key;
     }
@@ -346,6 +347,9 @@ var Image = class {
         this._call("fillImageRangeAt", { x, y, image: image.key, srcX, srcY, width, height });
     }
 };
+
+const __modify = __modify_native.bind(null, Image);
+delete globalThis.__modify_native;
 
 // A headless source cannot open dialogs, the system clipboard or a browser.
 const UI = {};

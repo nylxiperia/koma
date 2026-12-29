@@ -11,8 +11,8 @@ use koma_core::{
 use koma_storage::{AppPaths, ConfigStore};
 
 use super::{
-    detail::OpenTarget, explore::Explore, favorites::Gallery, input::Input, library::Library,
-    pages, persistence::Persistence, reader::ReaderView,
+    detail::OpenTarget, dropdown::DropdownKind, explore::Explore, favorites::Gallery, input::Input,
+    library::Library, mode_picker::ModeMenu, pages, persistence::Persistence, reader::ReaderView,
 };
 use crate::{
     downloads::DownloadManager,
@@ -22,6 +22,29 @@ use crate::{
     theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette},
     ui,
 };
+
+#[derive(Default)]
+pub(super) enum ActivePopover {
+    #[default]
+    Closed,
+    Dropdown(DropdownKind),
+    Mode(ModeMenu),
+    Font(Box<pages::FontPicker>),
+}
+
+impl ActivePopover {
+    pub(super) fn is_open(&self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+
+    pub(super) fn dismiss_mode(&mut self) -> bool {
+        if !matches!(self, Self::Mode(_)) {
+            return false;
+        }
+        *self = Self::Closed;
+        true
+    }
+}
 
 pub struct AppShell {
     pub(super) config: AppConfig,
@@ -39,12 +62,9 @@ pub struct AppShell {
     pub(super) downloads_scroll: ScrollHandle,
     pub(super) detail_scroll: ScrollHandle,
     pub(crate) toast: ui::Toast,
-    pub(super) focus_dialog: bool,
-    pub(super) dialog_gen: u64,
-    pub(super) dialog_epoch: Option<i64>,
-    pub(super) dialog_buttons: Vec<FocusHandle>,
-    pub(super) dialog: Option<super::dialogs::Dialog>,
-    pub(super) dropdown: super::dropdown::Dropdown,
+    pub(super) dialog: super::dialogs::DialogHost,
+    pub(super) popover: ActivePopover,
+    pub(super) dropdown_scroll: ScrollHandle,
     pub(super) images_dir: std::path::PathBuf,
     pub(super) chapter_group: usize,
     pub(super) chapter_scroll: UniformListScrollHandle,
@@ -56,14 +76,10 @@ pub struct AppShell {
     pub(super) detail: Option<ComicDetail>,
     pub(super) detail_cache: super::detail::DetailCache,
     pub(super) reader: Option<ReaderView>,
-    pub(super) mode_menu: super::mode_picker::ModeMenu,
     pub(super) mode_focus: FocusHandle,
     pub(super) mode_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
-    mode_listeners: Option<[gpui::Subscription; 2]>,
-    pub(super) opening: Option<Task<()>>,
-    pub(super) opening_comic: Option<ComicId>,
-    pub(super) opening_gen: u64,
-    pub(super) waiting_for_source: Option<(ComicId, OpenTarget)>,
+    focus_listeners: Option<[gpui::Subscription; 3]>,
+    pub(super) open: super::detail::OpenSession,
     pub(crate) media: MediaWindow,
     pub(super) installed_fonts: Vec<String>,
     ui_family_shared: Option<SharedString>,
@@ -94,12 +110,9 @@ impl AppShell {
             downloads_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             toast: ui::Toast::default(),
-            focus_dialog: false,
-            dialog_gen: 0,
-            dialog_epoch: None,
-            dialog_buttons: Vec::new(),
-            dialog: None,
-            dropdown: super::dropdown::Dropdown::default(),
+            dialog: super::dialogs::DialogHost::default(),
+            popover: ActivePopover::Closed,
+            dropdown_scroll: ScrollHandle::new(),
             images_dir: paths.favorite_images_dir(),
             chapter_group: 0,
             chapter_scroll: UniformListScrollHandle::new(),
@@ -114,14 +127,10 @@ impl AppShell {
             detail: None,
             detail_cache: super::detail::DetailCache::default(),
             reader: None,
-            mode_menu: super::mode_picker::ModeMenu::Closed,
             mode_focus: cx.focus_handle(),
             mode_bounds: std::rc::Rc::default(),
-            mode_listeners: None,
-            opening: None,
-            opening_comic: None,
-            opening_gen: 0,
-            waiting_for_source: None,
+            focus_listeners: None,
+            open: super::detail::OpenSession::default(),
             ui_family_shared: config.font.ui_family.clone().map(SharedString::from),
             history: NavigationHistory::starting_at(route_for_tab(config.last_tab)),
             config,
@@ -266,26 +275,89 @@ impl AppShell {
         self.activate(window, cx);
     }
 
-    fn close_menus(&mut self) {
+    pub(crate) fn close_popovers(&mut self) {
         self.context_menu.dismiss();
-        self.dropdown.open = None;
-        self.mode_menu.dismiss();
-    }
-
-    pub(super) fn close_popovers(&mut self) {
-        self.close_menus();
-        self.settings.close_picker();
+        self.popover = ActivePopover::Closed;
     }
 
     pub(crate) fn dismiss_lists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_menus();
-        if self.settings.picker_open() {
-            self.settings.dismiss_picker(window, cx);
-        } else {
-            window.focus(&self.focus_handle, cx);
-        }
+        let font = matches!(self.popover, ActivePopover::Font(_));
+        self.close_popovers();
+        window.focus(
+            if font {
+                &self.settings.font_trigger
+            } else {
+                &self.focus_handle
+            },
+            cx,
+        );
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn capture_overlay_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog.current().is_some() {
+            if event.keystroke.key == "escape" {
+                self.dismiss_dialog(window, cx);
+                cx.stop_propagation();
+            } else if event.keystroke.key == "tab" {
+                self.cycle_dialog_focus(event.keystroke.modifiers.shift, window, cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.context_menu.is_open() || self.popover.is_open() {
+            if !self.context_menu.is_open() && matches!(self.popover, ActivePopover::Font(_)) {
+                self.font_key(&event.keystroke, window, cx);
+            } else {
+                if event.keystroke.key == "escape" {
+                    self.dismiss_lists(window, cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn route_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.current().is_some() || self.context_menu.is_open() || self.popover.is_open()
+        {
+            return;
+        }
+        if event.keystroke.key == "tab" {
+            if event.keystroke.modifiers.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            if matches!(self.history.current(), Route::Settings) {
+                self.settings.scroll_to_focus(window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+        } else if matches!(self.history.current(), Route::Explore)
+            && event.keystroke.key == "escape"
+        {
+            self.escape_explore(window, cx);
+        } else if matches!(self.history.current(), Route::Settings)
+            && event.keystroke.key == "escape"
+        {
+            self.escape_sources(window, cx);
+        } else if event.keystroke.key == "escape" && self.library.managing {
+            self.library.managing = false;
+            cx.stop_propagation();
+            cx.notify();
+        } else if self.gallery.lightbox.is_some() {
+            self.gallery_key(event, cx);
+        } else if matches!(self.history.current(), Route::Reader { .. }) {
+            self.reader_key(event, window, cx);
+        }
     }
 
     // GPUI preserves insertion order within a deferred priority. Place the
@@ -310,8 +382,7 @@ impl AppShell {
         self.close_popovers();
         self.library.managing = false;
         self.settings.clear_tab_section();
-        self.dialog_gen += 1;
-        self.dialog = None;
+        self.dialog.clear();
         self.settings.sources.reset();
         self.gallery.lightbox = None;
         self.sidebar_drag = None;
@@ -338,7 +409,7 @@ impl AppShell {
     }
 
     pub(super) fn load_route(&mut self, cx: &mut Context<Self>) {
-        self.cancel_open();
+        self.open.cancel();
         self.flush_progress(cx);
         self.reader = None;
         if let Route::Reader {
@@ -392,22 +463,28 @@ impl AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.mode_listeners.get_or_insert_with(|| {
+        self.focus_listeners.get_or_insert_with(|| {
             [
+                // Async source changes can invalidate a focused dialog without a Window.
+                cx.on_focus_lost(window, |shell, window, cx| {
+                    if shell.dialog.current().is_none() {
+                        window.focus(&shell.focus_handle, cx);
+                    }
+                }),
                 cx.on_focus_out(&self.mode_focus, window, |shell, _, _, cx| {
-                    if shell.mode_menu.dismiss() {
+                    if shell.popover.dismiss_mode() {
                         cx.notify();
                     }
                 }),
                 cx.observe_window_activation(window, |shell, window, cx| {
-                    if !window.is_window_active() && shell.mode_menu.dismiss() {
+                    if !window.is_window_active() && shell.popover.dismiss_mode() {
                         cx.notify();
                     }
                 }),
             ]
         });
-        if std::mem::take(&mut self.focus_dialog) {
-            self.cycle_dialog_focus(false, window, cx);
+        if self.dialog.take_focus_request() {
+            self.focus_dialog_first(window, cx);
         }
         if let Some(message) = self.persistence.notice.take() {
             self.toast.show(message, cx);
@@ -489,68 +566,11 @@ impl Render for AppShell {
             .text_color(palette.ink)
             .text_size(rems(TEXT_BODY))
             .when_some(self.ui_family_shared.clone(), Styled::font_family)
-            .capture_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
-                if shell.dialog.is_some() {
-                    if event.keystroke.key == "escape" {
-                        shell.dismiss_dialog(window, cx);
-                        cx.stop_propagation();
-                    } else if event.keystroke.key == "tab" {
-                        shell.cycle_dialog_focus(event.keystroke.modifiers.shift, window, cx);
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }
-                    return;
-                }
-                if event.keystroke.key == "escape"
-                    && (shell.context_menu.is_open()
-                        || shell.dropdown.open.is_some()
-                        || shell.mode_menu != super::mode_picker::ModeMenu::Closed)
-                {
-                    shell.dismiss_lists(window, cx);
-                    return;
-                }
-                if shell.page_input.read(cx).is_focused(window) {
-                    return;
-                }
-                if shell.context_menu.is_open()
-                    || shell.settings.picker_open()
-                    || shell.mode_menu != super::mode_picker::ModeMenu::Closed
-                {
-                    return;
-                }
-                if matches!(shell.history.current(), Route::Explore)
-                    && event.keystroke.key == "escape"
-                {
-                    shell.escape_explore(window, cx);
-                } else if matches!(shell.history.current(), Route::Settings)
-                    && event.keystroke.key == "escape"
-                {
-                    shell.escape_sources(window, cx);
-                } else if event.keystroke.key == "escape" && shell.library.managing {
-                    shell.library.managing = false;
-                    cx.stop_propagation();
-                    cx.notify();
-                } else if shell.gallery.lightbox.is_some() {
-                    shell.gallery_key(event, cx);
-                } else if matches!(shell.history.current(), Route::Reader { .. }) {
-                    shell.reader_key(event, window, cx);
-                }
-            }))
-            .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
-                if shell.dialog.is_some() {
-                    return;
-                }
-                if let Some(chosen) = shell.settings.handle_key(&event.keystroke, window, cx) {
-                    let family = chosen.into_option();
-                    shell.change_config(cx, |config| config.font.ui_family = family);
-                }
-            }))
-            .when(
-                self.dropdown.open.is_some()
-                    || self.mode_menu != super::mode_picker::ModeMenu::Closed
-                    || self.settings.picker_open(),
-                |el| el.child(Self::list_backdrop(1, cx)),
-            )
+            .capture_key_down(cx.listener(Self::capture_overlay_key))
+            .on_key_down(cx.listener(Self::route_key))
+            .when(self.popover.is_open(), |el| {
+                el.child(Self::list_backdrop(1, cx))
+            })
             .child(ui::topbar(
                 &self.history,
                 self.refresh_generation(),

@@ -1,6 +1,6 @@
 use koma_core::{
-    ChapterId, ComicId, CoreError, CoreResult, DownloadStatus, DownloadTask, InstalledSourceRecord,
-    ReadingDirection, ReadingMode, SourceId, SourceStateStore,
+    COOKIE_STORE_KEY, ChapterId, ComicId, CoreError, CoreResult, DownloadStatus, DownloadTask,
+    InstalledSourceRecord, ReadingDirection, ReadingMode, SourceId, SourceStateStore,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -193,7 +193,7 @@ impl LibraryDb {
         expected: Option<(&InstalledSourceRecord, Option<&str>)>,
     ) -> StorageResult<()> {
         let mut db = self.connection()?;
-        let tx = db.transaction()?;
+        let tx = Self::write_transaction(&mut db)?;
         if let Some((old, attribution)) = expected
             && (old.id != record.id || !tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM installed_sources LEFT JOIN source_epochs USING(source_key)
                  WHERE source_key=? AND source_url IS ? AND catalog_url IS ?
@@ -258,7 +258,7 @@ impl LibraryDb {
 
     pub fn remove_installed_source(&self, source_key: &str) -> StorageResult<bool> {
         let mut db = self.connection()?;
-        let tx = db.transaction()?;
+        let tx = Self::write_transaction(&mut db)?;
         let removed = tx.execute(
             "DELETE FROM installed_sources WHERE source_key=?",
             [source_key],
@@ -322,13 +322,15 @@ impl LibraryDb {
     pub fn clear_source_auth(&self, source: &str) -> StorageResult<()> {
         // Keep non-authentication state, including offline favorites and preferences.
         const AUTH: &str = "source_key=? AND lower(replace(data_key, '_', '')) IN
-            ('account','token','refreshtoken','accesstoken','session','sessionid','cookies','cookie','komacookies')";
+            ('account','token','refreshtoken','accesstoken','session','sessionid','cookies','cookie',
+             lower(replace(?, '_', '')))";
+        let keys = [source, COOKIE_STORE_KEY];
         let mut db = self.connection()?;
-        let tx = db.transaction()?;
-        tx.execute(&format!("DELETE FROM source_kv WHERE {AUTH}"), [source])?;
+        let tx = Self::write_transaction(&mut db)?;
+        tx.execute(&format!("DELETE FROM source_kv WHERE {AUTH}"), keys)?;
         let remaining: bool = tx.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM source_kv WHERE {AUTH})"),
-            [source],
+            keys,
             |row| row.get(0),
         )?;
         if remaining {
@@ -342,7 +344,7 @@ impl LibraryDb {
 
     pub fn reorder_installed_sources(&self, order: &[SourceId]) -> StorageResult<()> {
         let mut db = self.connection()?;
-        let tx = db.transaction()?;
+        let tx = Self::write_transaction(&mut db)?;
         let count: i64 = tx
             .prepare_cached("SELECT COUNT(*) FROM installed_sources")?
             .query_row([], |r| r.get(0))?;
@@ -384,13 +386,6 @@ impl LibraryDb {
     }
 
     pub fn upsert_download_task(&self, task: &DownloadTask) -> StorageResult<()> {
-        let status = match task.status {
-            DownloadStatus::Queued => "queued",
-            DownloadStatus::Downloading => "downloading",
-            DownloadStatus::Paused => "paused",
-            DownloadStatus::Completed => "completed",
-            DownloadStatus::Failed => "failed",
-        };
         self.connection()?.execute(
             "INSERT INTO download_tasks
                 (source_id,comic_raw_id,chapter_id,comic_title,chapter_title,total_pages,
@@ -409,7 +404,7 @@ impl LibraryDb {
                 task.chapter_title,
                 PageIndex(task.total_pages),
                 PageIndex(task.completed_pages),
-                status,
+                task.status.as_str(),
                 task.local_dir,
                 task.error,
                 task.updated_at_unix
@@ -426,21 +421,14 @@ impl LibraryDb {
             ORDER BY updated_at_unix DESC,source_id,comic_raw_id,chapter_id",
         )?
         .query_and_then([], |row| {
-            let status = match row.get::<_, String>(7)?.as_str() {
-                "queued" => DownloadStatus::Queued,
-                "downloading" => DownloadStatus::Downloading,
-                "paused" => DownloadStatus::Paused,
-                "completed" => DownloadStatus::Completed,
-                "failed" => DownloadStatus::Failed,
-                _ => {
-                    return Err(rusqlite::Error::FromSqlConversionFailure(
-                        7,
-                        rusqlite::types::Type::Text,
-                        "unknown download status".into(),
-                    )
-                    .into());
-                }
-            };
+            let code: String = row.get(7)?;
+            let status = DownloadStatus::decode(&code).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    7,
+                    rusqlite::types::Type::Text,
+                    format!("unknown download status: {code}").into(),
+                )
+            })?;
             Ok(DownloadTask {
                 comic_id: comic_id_from_row(row)?,
                 chapter_id: ChapterId(row.get(2)?),
@@ -546,7 +534,7 @@ impl SourceStateStore for LibraryDb {
     fn save_setting(&self, source: &str, key: &str, value: &Value) -> CoreResult<()> {
         self.connection()
             .and_then(|mut db| {
-                let tx = db.transaction()?;
+                let tx = Self::write_transaction(&mut db)?;
                 write_setting(&tx, source, key, value)?;
                 let epoch = bump_generation(&tx, source)?;
                 tx.commit()?;
@@ -560,6 +548,24 @@ impl SourceStateStore for LibraryDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reorder_reserves_the_writer_before_reading_source_count()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let paths = crate::AppPaths::under_root(tmp.path());
+        let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
+        db.connection()?.busy_timeout(std::time::Duration::ZERO)?;
+        let other = Connection::open(paths.library_db())?;
+        other.execute_batch("BEGIN IMMEDIATE")?;
+        // A deferred transaction could validate this empty order without writing.
+        assert!(matches!(db.reorder_installed_sources(&[]),
+            Err(StorageError::Database(rusqlite::Error::SqliteFailure(err, _)))
+                if err.code == rusqlite::ErrorCode::DatabaseBusy));
+        other.execute_batch("ROLLBACK")?;
+        db.reorder_installed_sources(&[])?;
+        Ok(())
+    }
 
     #[test]
     fn all_settings_are_scoped_and_preserve_json() -> Result<(), Box<dyn std::error::Error>> {
@@ -593,9 +599,13 @@ mod tests {
         assert_eq!(epochs.pin().get(&id).copied(), Some(1));
         db.bump_cache_generation("demo")?;
         assert_eq!(epochs.pin().get(&id).copied(), Some(2));
-        db.save_data("demo", "__koma_cookies", &true.into())?;
+        db.save_data("demo", COOKIE_STORE_KEY, &true.into())?;
+        db.save_data("demo", "KoMa_Cookies", &true.into())?;
+        db.save_data("demo", "prefs", &true.into())?;
         db.clear_source_auth("demo")?;
-        assert_eq!(db.load_data("demo", "__koma_cookies")?, None);
+        assert_eq!(db.load_data("demo", COOKIE_STORE_KEY)?, None);
+        assert_eq!(db.load_data("demo", "KoMa_Cookies")?, None);
+        assert_eq!(db.load_data("demo", "prefs")?, Some(true.into()));
         assert_eq!(epochs.pin().get(&id).copied(), Some(3));
         db.remove_installed_source("demo")?;
         assert_eq!(epochs.pin().get(&id).copied(), Some(4));

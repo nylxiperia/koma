@@ -38,6 +38,107 @@ fn task(store: &DownloadStore) -> DownloadTask {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn root_uses_the_existing_directory_casing() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let actual = temp.path().join("DownLoads");
+    fs::create_dir(&actual)?;
+    let store = DownloadStore::open(&temp.path().join("downloads"))?;
+    assert_eq!(store.root, actual.canonicalize()?);
+    let mut row = task(&store);
+    store.prepare(&mut row, &pages())?;
+    store.checked_dir(&row)?;
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn root_cannot_be_a_link_even_to_a_sibling() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let target = temp.path().join("real");
+    let alias = temp.path().join("alias");
+    fs::create_dir(&target)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &alias)?;
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_dir(&target, &alias) {
+        if error.raw_os_error() == Some(1314) {
+            // Creating symlinks requires Developer Mode or elevated privileges.
+            return Ok(());
+        }
+        return Err(error);
+    }
+    assert!(DownloadStore::open(&alias).is_err());
+    Ok(())
+}
+
+#[test]
+fn epoch_change_discards_only_partial_or_damaged_chapters() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = DownloadStore::open(&temp.path().join("downloads"))?;
+    let mut row = task(&store);
+    let mut files = store.prepare(&mut row, &pages())?;
+    store.save_page(&row, &mut files, 0, b"legacy")?;
+    let dir = store.checked_dir(&row)?;
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(dir.join(MANIFEST))?)?;
+    old.as_object_mut()
+        .ok_or_else(invalid)?
+        .remove("source_epoch");
+    fs::write(dir.join(MANIFEST), serde_json::to_vec(&old)?)?;
+    assert!(store.prepare(&mut row, &pages())?.has_page(0));
+    let mut files = store.prepare_for_epoch(&mut row, &pages(), Some(1))?;
+    assert!(!files.has_page(0));
+    store.save_page(&row, &mut files, 0, b"generation one")?;
+    assert!(
+        store
+            .prepare_for_epoch(&mut row, &pages(), Some(1))?
+            .has_page(0)
+    );
+    let mut files = store.prepare_for_epoch(&mut row, &pages(), Some(2))?;
+    assert_eq!(row.completed_pages, 0);
+    assert_eq!(files.source_epoch, Some(2));
+    assert!(!files.has_page(0));
+    for i in 0..2 {
+        store.save_page(&row, &mut files, i, b"generation two")?;
+    }
+    let files = store.prepare_for_epoch(&mut row, &pages(), Some(3))?;
+    assert!(files.completed);
+    assert_eq!(row.completed_pages, 2);
+    fs::remove_file(dir.join(&files.pages[1]))?;
+    let files = store.prepare_for_epoch(&mut row, &pages(), Some(3))?;
+    assert_eq!(row.completed_pages, 0);
+    assert!(!files.has_page(0));
+    Ok(())
+}
+
+#[test]
+fn failed_manifest_publication_keeps_task_and_files_retryable() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = DownloadStore::open(&temp.path().join("downloads"))?;
+    let mut row = task(&store);
+    let mut files = store.prepare(&mut row, &pages())?;
+    store.save_page(&row, &mut files, 0, b"first")?;
+    let dir = store.checked_dir(&row)?;
+    let before = fs::read(dir.join(MANIFEST))?;
+    // A directory at the legacy staging name blocks only the manifest write.
+    let blocker = dir.join("manifest.json.part");
+    fs::create_dir(&blocker)?;
+    let original = row.clone();
+    assert!(store.prepare(&mut row, &pages()[..1]).is_err());
+    assert_eq!(row, original);
+    let bytes = b"\xff\xd8\xffsecond";
+    assert!(store.save_page(&row, &mut files, 1, bytes).is_err());
+    assert_eq!(fs::read(dir.join("0002.jpg"))?, bytes);
+    assert_eq!(serde_json::to_vec(&files)?, before);
+    assert_eq!(fs::read(dir.join(MANIFEST))?, before);
+    fs::remove_dir(blocker)?;
+    store.save_page(&row, &mut files, 1, bytes)?;
+    assert!(store.prepare(&mut row, &pages())?.completed);
+    assert_eq!(row.completed_pages, 2);
+    Ok(())
+}
+
 #[test]
 fn derived_paths_are_bounded_and_cannot_target_root_siblings_or_outside() -> io::Result<()> {
     let temp = tempfile::tempdir()?;

@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use crate::{CoreResult, model::SourceId};
 use serde_json::Value;
 
+/// Reserved `source_kv` key storing serialized HTTP cookies for a source.
+pub const COOKIE_STORE_KEY: &str = "__koma_cookies";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {

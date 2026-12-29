@@ -4,8 +4,7 @@ use gpui::{Div, ImageSource, ObjectFit, Pixels, RenderImage, img, prelude::*};
 use image::{Frame, RgbaImage};
 use koma_core::{ChapterId, ComicId, FavoriteImageId, PageLocation};
 use koma_imaging::{
-    DecodedImage, ImageCache, ImagingError, ThumbnailSpec, decode_bgra8, decode_thumbnail_bgra8,
-    resize_bgra8,
+    DecodedImage, ImageCache, ThumbnailSpec, decode_bgra8, decode_thumbnail_bgra8, resize_bgra8,
 };
 use koma_storage::{DiskCache, LocalPageReader, content_hash_hex, read_page_bytes};
 use smallvec::smallvec;
@@ -431,31 +430,36 @@ impl Pipeline {
                 pixels
             }
             Kind::Page(_) => {
-                // A local page's content ID is stored with its pixels. Preserve
-                // Moka's synchronous same-key coalescing on this path.
-                let decoded = self.pages.get_or_try_insert_with_id(key, || {
-                    let cancelled = || ImagingError::DecodeFailed("cancelled".into());
+                let (image, hash) = if let Some(entry) = self.pages.get_with_id(&key) {
+                    entry
+                } else {
                     let bytes = {
-                        let _permit = gpui::block_on(acquire(&self.limits.io, token))
-                            .ok_or_else(cancelled)?;
-                        self.reader
-                            .read_page_bytes_any(location, None)
-                            .map_err(ImagingError::DecodeFailed)?
+                        let _permit = acquire(&self.limits.io, token).await?;
+                        match self.reader.read_page_bytes_any(location, None) {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                return (job.should_render() && !token.is_cancelled())
+                                    .then_some(Err(error));
+                            }
+                        }
                     };
-                    let _permit =
-                        gpui::block_on(acquire(&self.limits.cpu, token)).ok_or_else(cancelled)?;
-                    let image = decode_bgra8(&bytes)?;
+                    let image = {
+                        let _permit = acquire(&self.limits.cpu, token).await?;
+                        match decode_bgra8(&bytes) {
+                            Ok(image) => Arc::new(image),
+                            Err(error) => {
+                                return (job.should_render() && !token.is_cancelled())
+                                    .then(|| Err(error.to_string()));
+                            }
+                        }
+                    };
                     if token.is_cancelled() {
-                        return Err(cancelled());
+                        return None;
                     }
-                    Ok((image, Some(content_hash_hex(&bytes))))
-                });
-                let (image, hash) = match decoded {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        return (job.should_render() && !token.is_cancelled())
-                            .then(|| Err(error.to_string()));
-                    }
+                    let hash = content_hash_hex(&bytes);
+                    self.pages
+                        .insert_with_id(key, Arc::clone(&image), Some(hash.clone()));
+                    (image, Some(hash))
                 };
                 content_id = hash.map(FavoriteImageId);
                 image

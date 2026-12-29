@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use moka::sync::Cache;
 
-use crate::{DecodedImage, ImagingResult};
+use crate::DecodedImage;
 
 type ImageWithSourceId = (Arc<DecodedImage>, Arc<[u8]>, Option<Arc<str>>);
 
@@ -13,7 +13,7 @@ struct CachedImage {
     content_id: Option<Arc<str>>,
 }
 
-/// Clones share one byte budget and coalesce concurrent loads of the same key.
+/// Clones share one byte budget.
 #[derive(Clone)]
 pub struct ImageCache {
     images: Cache<String, CachedImage>,
@@ -44,15 +44,31 @@ impl ImageCache {
     }
 
     pub fn insert(&self, key: String, image: Arc<DecodedImage>) {
+        self.insert_with_id(key, image, None);
+    }
+
+    /// Store decoded pixels alongside their optional content ID.
+    pub fn insert_with_id(
+        &self,
+        key: String,
+        pixels: Arc<DecodedImage>,
+        content_id: Option<String>,
+    ) {
         self.images.insert(
             key,
             CachedImage {
-                pixels: image,
+                pixels,
                 source: None,
-                content_id: None,
+                content_id: content_id.map(Arc::from),
             },
         );
         self.images.run_pending_tasks();
+    }
+
+    /// Share the decoded pixels and their optional content ID.
+    pub fn get_with_id(&self, key: &str) -> Option<(Arc<DecodedImage>, Option<String>)> {
+        let entry = self.images.get(key)?;
+        Some((entry.pixels, entry.content_id.as_deref().map(str::to_owned)))
     }
 
     /// Keep speculative pixels and their exact input together under one eviction budget.
@@ -79,66 +95,10 @@ impl ImageCache {
         self.images.run_pending_tasks();
     }
 
-    /// Share the decoded pixels and their original bytes without evicting either.
-    pub fn get_with_source(&self, key: &str) -> Option<(Arc<DecodedImage>, Arc<[u8]>)> {
-        let entry = self.images.get(key)?;
-        Some((entry.pixels, entry.source?))
-    }
-
     /// All three values come from the same cache entry.
     pub fn get_with_source_id(&self, key: &str) -> Option<ImageWithSourceId> {
         let entry = self.images.get(key)?;
         Some((entry.pixels, entry.source?, entry.content_id))
-    }
-
-    /// Remove a pair and transfer ownership to the caller.
-    pub fn take_with_source(&self, key: &str) -> Option<(Arc<DecodedImage>, Arc<[u8]>)> {
-        let entry = self.images.remove(key)?;
-        self.images.run_pending_tasks();
-        Some((entry.pixels, entry.source?))
-    }
-
-    pub fn get_or_try_insert_with(
-        &self,
-        key: String,
-        load: impl FnOnce() -> ImagingResult<DecodedImage>,
-    ) -> ImagingResult<Arc<DecodedImage>> {
-        self.get_or_load(key, || load().map(|image| (image, None)))
-            .map(|entry| entry.pixels)
-    }
-
-    /// The content ID shares the pixels' lifetime, including coalesced prefetches.
-    pub fn get_or_try_insert_with_id(
-        &self,
-        key: String,
-        load: impl FnOnce() -> ImagingResult<(DecodedImage, Option<String>)>,
-    ) -> ImagingResult<(Arc<DecodedImage>, Option<String>)> {
-        let entry = self.get_or_load(key, load)?;
-        Ok((entry.pixels, entry.content_id.as_deref().map(str::to_owned)))
-    }
-
-    fn get_or_load(
-        &self,
-        key: String,
-        load: impl FnOnce() -> ImagingResult<(DecodedImage, Option<String>)>,
-    ) -> ImagingResult<CachedImage> {
-        let mut inserted = false;
-        let entry = self
-            .images
-            .try_get_with(key, || {
-                let (image, content_id) = load()?;
-                inserted = true;
-                Ok::<_, crate::ImagingError>(CachedImage {
-                    pixels: Arc::new(image),
-                    source: None,
-                    content_id: content_id.map(Arc::from),
-                })
-            })
-            .map_err(Arc::unwrap_or_clone)?;
-        if inserted {
-            self.images.run_pending_tasks();
-        }
-        Ok(entry)
     }
 
     pub fn invalidate(&self, key: &str) {
@@ -147,6 +107,7 @@ impl ImageCache {
 
     pub fn clear(&self) {
         self.images.invalidate_all();
+        self.images.run_pending_tasks();
     }
 
     pub fn invalidate_where(&self, matches: impl Fn(&str) -> bool) {
@@ -179,7 +140,6 @@ impl ImageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ImagingError;
 
     fn image() -> DecodedImage {
         DecodedImage {
@@ -209,30 +169,67 @@ mod tests {
     }
 
     #[test]
-    fn content_ids_are_evicted_with_their_pixels() -> ImagingResult<()> {
+    fn content_ids_are_evicted_with_their_pixels() -> Result<(), &'static str> {
         let cache = ImageCache::with_budget_bytes(64);
-        for index in 0..1000 {
+        cache.insert_with_id("0".into(), Arc::new(image()), Some("0".into()));
+        let (_, first) = cache.get_with_id("0").ok_or("missing initial entry")?;
+        assert_eq!(first.as_deref(), Some("0"));
+        for index in 1..1000 {
             let id = index.to_string();
-            let (_, stored) =
-                cache.get_or_try_insert_with_id(id.clone(), || Ok((image(), Some(id.clone()))))?;
-            assert_eq!(stored, Some(id));
+            cache.insert_with_id(id.clone(), Arc::new(image()), Some(id.clone()));
+            if let Some((_, stored)) = cache.get_with_id(&id) {
+                assert_eq!(stored, Some(id));
+            }
         }
         assert!(cache.entry_count() <= 1);
+        assert!(cache.weighted_size() <= 64);
         cache.clear();
-        let (_, stored) = cache.get_or_try_insert_with_id("999".into(), || Ok((image(), None)))?;
+        cache.insert_with_id("999".into(), Arc::new(image()), None);
+        let (_, stored) = cache
+            .get_with_id("999")
+            .ok_or("missing entry after clear")?;
         assert_eq!(stored, None);
         Ok(())
     }
 
     #[test]
-    fn clones_share_successful_loads_only() -> ImagingResult<()> {
+    fn clones_share_inserted_entries_and_content_ids() -> Result<(), &'static str> {
         let cache = ImageCache::with_budget_bytes(256);
-        let fail = || Err(ImagingError::DecodeFailed("corrupt".into()));
-        assert!(cache.get_or_try_insert_with("a".into(), fail).is_err());
-        assert!(cache.get("a").is_none());
-        let a = cache.get_or_try_insert_with("a".into(), || Ok(image()))?;
-        let b = cache.clone().get_or_try_insert_with("a".into(), fail)?;
-        assert!(Arc::ptr_eq(&a, &b));
+        assert!(cache.get_with_id("a").is_none());
+        let pixels = Arc::new(image());
+        cache.insert_with_id("a".into(), pixels.clone(), Some("cid".into()));
+        let (b, id_b) = cache
+            .clone()
+            .get_with_id("a")
+            .ok_or("missing cloned entry")?;
+        assert!(Arc::ptr_eq(&pixels, &b));
+        assert_eq!(id_b.as_deref(), Some("cid"));
+        Ok(())
+    }
+
+    #[test]
+    fn insert_and_get_with_id_roundtrip_and_clear_releases_weight() -> Result<(), &'static str> {
+        let cache = ImageCache::with_budget_bytes(256);
+        let pixels = Arc::new(image());
+        cache.insert_with_id("a".into(), pixels.clone(), Some("hash-a".into()));
+        cache.insert_with_id("b".into(), pixels.clone(), None);
+
+        let (p_a, id_a) = cache.get_with_id("a").ok_or("missing a")?;
+        assert!(Arc::ptr_eq(&pixels, &p_a));
+        assert_eq!(id_a.as_deref(), Some("hash-a"));
+
+        let (p_b, id_b) = cache.get_with_id("b").ok_or("missing b")?;
+        assert!(Arc::ptr_eq(&pixels, &p_b));
+        assert_eq!(id_b, None);
+        assert!(cache.get_with_id("missing").is_none());
+        assert_eq!(cache.entry_count(), 2);
+        assert_eq!(cache.weighted_size(), 128);
+
+        // clear() must flush pending evictions immediately so weight and count drop to zero.
+        cache.clear();
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(cache.weighted_size(), 0);
+        assert!(cache.get_with_id("a").is_none());
         Ok(())
     }
 
@@ -251,30 +248,5 @@ mod tests {
         assert!(cache.get_with_source_id("a").is_none());
         assert_eq!(cache.get_with_source_id("b"), Some((pixels, source, None)));
         Ok(())
-    }
-
-    #[test]
-    fn concurrent_loads_are_coalesced() {
-        use std::sync::{
-            Barrier,
-            atomic::{AtomicUsize, Ordering},
-        };
-        let cache = ImageCache::with_budget_bytes(256);
-        let calls = AtomicUsize::new(0);
-        let start = Barrier::new(8);
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    start.wait();
-                    let result = cache.get_or_try_insert_with_id("same".into(), || {
-                        calls.fetch_add(1, Ordering::Relaxed);
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        Ok((image(), Some("shared".into())))
-                    });
-                    assert!(matches!(result, Ok((_, Some(id))) if id == "shared"));
-                });
-            }
-        });
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }

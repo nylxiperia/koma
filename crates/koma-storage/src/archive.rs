@@ -8,13 +8,15 @@ use std::{
 };
 
 use koma_core::PageLocation;
-use sevenz_rust2::{Archive, BlockDecoder, Password};
+use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Password};
 use zip::ZipArchive;
 
 use crate::{StorageError, StorageResult, is_supported_image};
 
 /// Maximum encoded bytes allowed for a single comic page read from disk or an archive (128 MiB).
 pub(crate) const MAX_ENCODED_PAGE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_7Z_MEMORY_KB: usize = 256 * 1024;
+const MAX_7Z_SKIPPED_BYTES: u64 = 512 * 1024 * 1024;
 
 fn read_bounded_with_hint(reader: impl Read, hint: Option<u64>, limit: u64) -> io::Result<Vec<u8>> {
     if hint.is_some_and(|size| size > limit) {
@@ -73,11 +75,37 @@ fn open_zip(path: &Path) -> StorageResult<Zip> {
     open_zip_checked(path).map(|(zip, _)| zip)
 }
 
+fn open_7z_archive(file: &mut File) -> Result<Archive, sevenz_rust2::Error> {
+    Archive::read_with_memory_limit(file, &Password::empty(), MAX_7Z_MEMORY_KB)
+}
+
+fn is_readable_7z_image(archive: &Archive, index: usize, entry: &ArchiveEntry) -> bool {
+    entry.has_stream
+        && !entry.is_directory
+        && !entry.is_anti_item
+        && (1..=MAX_ENCODED_PAGE_BYTES).contains(&entry.size)
+        && !archive.is_file_encrypted(index)
+        && is_supported_image(&entry.name)
+}
+
+// Continuing the callback drains the entire entry, even if we never read it.
+fn account_7z_skip(skipped: &mut u64, size: u64) -> io::Result<()> {
+    if size > MAX_ENCODED_PAGE_BYTES || size > MAX_7Z_SKIPPED_BYTES - *skipped {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "7z skip limit exceeded",
+        ));
+    }
+    *skipped += size;
+    Ok(())
+}
+
 pub(crate) fn image_names(path: &Path) -> StorageResult<Vec<String>> {
     let mut names = Vec::new();
     match Format::of(path) {
         Some(Format::Zip) => {
             let zip = open_zip(path)?;
+            let mut seen = HashSet::new();
             for index in 0..zip.len() {
                 // Central-directory metadata only. by_index would open the entry.
                 let entry = zip.by_index_data(index).map_err(|err| error(path, err))?;
@@ -88,25 +116,18 @@ pub(crate) fn image_names(path: &Path) -> StorageResult<Vec<String>> {
                     && zip::SUPPORTED_COMPRESSION_METHODS.contains(&entry.compression())
                 {
                     let name = entry.name().map_err(|err| error(path, err))?;
-                    if is_supported_image(&name) {
+                    if is_supported_image(&name) && seen.insert(name.to_string()) {
                         names.push(name.into_owned());
                     }
                 }
             }
         }
         Some(Format::SevenZ) => {
-            let archive = Archive::open(path).map_err(|err| error(path, err))?;
+            let mut file = File::open(path).map_err(|err| StorageError::io(path, err))?;
+            let archive = open_7z_archive(&mut file).map_err(|err| error(path, err))?;
             let mut seen = HashSet::new();
             for (index, entry) in archive.files.iter().enumerate() {
-                if entry.has_stream
-                    && !entry.is_directory
-                    && !entry.is_anti_item
-                    && entry.size > 0
-                    && entry.size <= MAX_ENCODED_PAGE_BYTES
-                    && !archive.is_file_encrypted(index)
-                    && is_supported_image(&entry.name)
-                    && seen.insert(entry.name.clone())
-                {
+                if is_readable_7z_image(&archive, index, entry) && seen.insert(&entry.name) {
                     names.push(entry.name.clone());
                 }
             }
@@ -285,17 +306,16 @@ impl LocalPageReader {
         let index = archive
             .files
             .iter()
-            .position(|entry| entry.name == name)
+            .enumerate()
+            .position(|(i, entry)| entry.name == name && is_readable_7z_image(archive, i, entry))
             .ok_or_else(|| error(path, name))?;
-        if archive.files[index].size > MAX_ENCODED_PAGE_BYTES {
-            return Err(error(path, "encoded page exceeds maximum size limit"));
-        }
         let block = archive.stream_map.file_block_index[index]
             .ok_or_else(|| error(path, "entry has no data stream"))?;
         let mut cursor = archive.stream_map.block_first_file_index[block];
         let password = Password::empty();
         let decoder = BlockDecoder::new(1, block, archive, &password, file);
         let mut output = None;
+        let mut skipped = 0;
         decoder
             .for_each_entries(&mut |entry, reader| {
                 if cursor == index {
@@ -306,6 +326,7 @@ impl LocalPageReader {
                     )?);
                     return Ok(false);
                 }
+                account_7z_skip(&mut skipped, entry.size)?;
                 cursor += 1;
                 Ok(true)
             })
@@ -326,8 +347,7 @@ impl LocalPageReader {
             if let Some(archive) = header.as_ref() {
                 archive.clone()
             } else {
-                let archive =
-                    Archive::read(&mut file, &Password::empty()).map_err(|err| error(path, err))?;
+                let archive = open_7z_archive(&mut file).map_err(|err| error(path, err))?;
                 header.insert(Arc::new(archive)).clone()
             }
         };
@@ -341,12 +361,14 @@ impl LocalPageReader {
         if let Some(solid) = active.as_mut()
             && Arc::ptr_eq(&solid.archive, &archive)
         {
-            return solid.read(name, self.budget);
+            return solid.read(name, self.budget, file);
         }
         // Keep the first matching index for each entry name so lookup agrees with discovery deduplication.
         let mut indices = HashMap::new();
         for (i, entry) in archive.files.iter().enumerate() {
-            indices.entry(entry.name.clone()).or_insert(i);
+            if is_readable_7z_image(&archive, i, entry) {
+                indices.entry(entry.name.clone()).or_insert(i);
+            }
         }
         active
             .insert(SolidArchive {
@@ -357,7 +379,7 @@ impl LocalPageReader {
                 history: VecDeque::new(),
                 bytes: 0,
             })
-            .read(name, self.budget)
+            .read(name, self.budget, file)
     }
 }
 
@@ -371,7 +393,7 @@ struct SolidArchive {
 }
 
 impl SolidArchive {
-    fn read(&mut self, name: &str, budget: usize) -> StorageResult<Vec<u8>> {
+    fn read(&mut self, name: &str, budget: usize, file: File) -> StorageResult<Vec<u8>> {
         let index = *self
             .indices
             .get(name)
@@ -384,7 +406,7 @@ impl SolidArchive {
         // Taking the stream also ensures a failed request discards its decoder.
         let mut stream = match self.stream.take() {
             Some(stream) if stream.block == block && stream.next <= index => stream,
-            _ => BlockStream::start(&self.path, self.archive.clone(), block)?,
+            _ => BlockStream::start(&self.path, self.archive.clone(), block, file)?,
         };
         let bytes = stream.read(index).map_err(|err| error(&self.path, err))?;
         self.stream = Some(stream);
@@ -412,8 +434,12 @@ struct BlockStream {
 }
 
 impl BlockStream {
-    fn start(path: &Path, archive: Arc<Archive>, block: usize) -> StorageResult<Self> {
-        let mut file = File::open(path).map_err(|err| StorageError::io(path, err))?;
+    fn start(
+        path: &Path,
+        archive: Arc<Archive>,
+        block: usize,
+        mut file: File,
+    ) -> StorageResult<Self> {
         let (requests, targets) = mpsc::sync_channel(0);
         let (results, replies) = mpsc::sync_channel(0);
         std::thread::Builder::new()
@@ -425,6 +451,7 @@ impl BlockStream {
                 };
                 let password = Password::empty();
                 let decoder = BlockDecoder::new(1, block, &archive, &password, &mut file);
+                let mut skipped = 0;
                 let result = decoder.for_each_entries(&mut |entry, reader| {
                     if target == index {
                         let bytes = read_bounded_with_hint(
@@ -439,6 +466,9 @@ impl BlockStream {
                             return Ok(false);
                         };
                         target = next;
+                        skipped = 0;
+                    } else {
+                        account_7z_skip(&mut skipped, entry.size)?;
                     }
                     index += 1;
                     Ok(true)
@@ -471,6 +501,7 @@ impl BlockStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sevenz_rust2::{ArchiveWriter, SourceReader};
     use std::io::Write;
     use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -491,6 +522,94 @@ mod tests {
             archive_path: path.to_string_lossy().into_owned(),
             entry_name: name.to_owned(),
         }
+    }
+
+    fn solid_book(path: &Path) -> TestResult {
+        let mut writer = ArchiveWriter::create(path)?;
+        writer.push_archive_entry(ArchiveEntry::new_directory("1.png"), None::<&[u8]>)?;
+        writer.push_archive_entries(
+            vec![
+                ArchiveEntry::new_file("notes.txt"),
+                ArchiveEntry::new_file("1.png"),
+            ],
+            vec![
+                SourceReader::new(b"notes".as_slice()),
+                SourceReader::new(b"page".as_slice()),
+            ],
+        )?;
+        writer.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_duplicate_does_not_shadow_a_readable_7z_page() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.7z");
+        solid_book(&path)?;
+        assert_eq!(image_names(&path)?, ["1.png"]);
+        for budget in [0, 1024] {
+            let reader = LocalPageReader::with_budget_bytes(budget);
+            assert_eq!(reader.read_page_bytes(&entry(&path, "1.png"))?, b"page");
+            assert!(reader.read_page_bytes(&entry(&path, "notes.txt")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_decoders_reject_oversized_skips_before_draining() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.7z");
+        solid_book(&path)?;
+        let mut file = File::open(&path)?;
+        let mut archive = open_7z_archive(&mut file)?;
+        assert!(archive.is_solid);
+        assert_eq!(archive.files[1].name, "notes.txt");
+        archive.files[1].size = MAX_ENCODED_PAGE_BYTES + 1;
+        let err = LocalPageReader::read_7z_oneshot(&path, &archive, &mut file, "1.png")
+            .err()
+            .ok_or("one-shot decoder accepted oversized skip")?;
+        assert!(err.to_string().contains("7z skip limit"), "{err}");
+        let mut stream = BlockStream::start(&path, Arc::new(archive), 0, file)?;
+        let err = stream
+            .read(2)
+            .err()
+            .ok_or("stream accepted oversized skip")?;
+        assert!(err.to_string().contains("7z skip limit"), "{err}");
+        let mut skipped = 0;
+        for _ in 0..4 {
+            account_7z_skip(&mut skipped, MAX_ENCODED_PAGE_BYTES)?;
+        }
+        assert!(account_7z_skip(&mut skipped, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn solid_worker_uses_the_handle_that_supplied_the_header() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.7z");
+        solid_book(&path)?;
+        let mut file = File::open(&path)?;
+        let archive = open_7z_archive(&mut file)?;
+        fs::rename(&path, dir.path().join("original.7z"))?;
+        fs::write(&path, b"replacement")?;
+        let mut stream = BlockStream::start(&path, Arc::new(archive), 0, file)?;
+        assert_eq!(stream.read(2)?, b"page");
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_zip_names_are_listed_once() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("book.cbz");
+        cbz(&path, b"first")?;
+        // ZipWriter disallows duplicates. Rename in both local and central headers.
+        let mut bytes = fs::read(&path)?;
+        while let Some(i) = bytes.windows(5).position(|s| s == b"2.png") {
+            bytes[i] = b'1';
+        }
+        fs::write(&path, bytes)?;
+        assert_eq!(image_names(&path)?, ["1.png"]);
+        Ok(())
     }
 
     #[test]

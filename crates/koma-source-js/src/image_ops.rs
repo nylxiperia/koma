@@ -58,20 +58,36 @@ fn blit(
 }
 
 impl Images {
-    fn insert(&mut self, image: RgbaImage) -> SourceJsResult<usize> {
-        let bytes = image.as_raw().len() as u64;
-        if bytes == 0 || bytes > MAX_BYTES - self.used || self.images.len() >= 65536 {
+    pub fn nested(&self) -> Self {
+        Self {
+            used: self.used,
+            ..Self::default()
+        }
+    }
+
+    fn check_size(&self, w: u32, h: u32) -> SourceJsResult<()> {
+        let pixels = u64::from(w) * u64::from(h);
+        if pixels == 0 || pixels > (MAX_BYTES - self.used) / 4 || self.images.len() >= 65536 {
             return Err(invalid());
         }
-        self.used += bytes;
+        Ok(())
+    }
+
+    fn insert(&mut self, image: RgbaImage) -> SourceJsResult<usize> {
+        self.check_size(image.width(), image.height())?;
+        self.used += image.as_raw().len() as u64;
         self.images.push(image);
         Ok(self.images.len() - 1)
     }
 
     pub fn decode(&mut self, bytes: &[u8]) -> SourceJsResult<usize> {
-        let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+        let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+        let format = reader.format().ok_or_else(invalid)?;
+        let (w, h) = reader.into_dimensions()?;
+        self.check_size(w, h)?;
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
         let mut limits = image::Limits::default();
-        limits.max_alloc = Some(MAX_BYTES);
+        limits.max_alloc = Some(MAX_BYTES - self.used);
         reader.limits(limits);
         self.insert(reader.decode()?.into_rgba8())
     }
@@ -93,9 +109,7 @@ impl Images {
             || -> SourceJsResult<_> { Ok((number(message, "width")?, number(message, "height")?)) };
         if op == "emptyImage" {
             let (w, h) = size()?;
-            if w == 0 || h == 0 || u64::from(w) * u64::from(h) > (MAX_BYTES - self.used) / 4 {
-                return Err(invalid());
-            }
+            self.check_size(w, h)?;
             return Ok(json!(self.insert(RgbaImage::new(w, h))?));
         }
         let key = number(message, "key")? as usize;
@@ -105,11 +119,15 @@ impl Images {
         Ok(match op {
             "getWidth" => json!(image.width()),
             "getHeight" => json!(image.height()),
-            "copyAndRotate90" => json!(self.insert(imageops::rotate90(image))?),
+            "copyAndRotate90" => {
+                self.check_size(image.height(), image.width())?;
+                json!(self.insert(imageops::rotate90(image))?)
+            }
             "copyRange" => {
                 let (w, h) = size()?;
                 let (x, y) = position()?;
                 check_region(image, x, y, w, h)?;
+                self.check_size(w, h)?;
                 json!(self.insert(imageops::crop_imm(image, x, y, w, h).to_image())?)
             }
             "fillImageAt" | "fillImageRangeAt" => {
@@ -149,6 +167,40 @@ impl Images {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reject_oversized_one_bit_png_before_decoding_pixels() {
+        // 8193 x 8192, 1-bit grayscale. An empty IDAT would fail during decode.
+        let png = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 32, 1, 0, 0, 32, 0,
+            1, 0, 0, 0, 0, 181, 19, 156, 202, 0, 0, 0, 0, 73, 68, 65, 84, 53, 175, 6, 30, 0, 0, 0,
+            0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        assert!(matches!(
+            Images::default().decode(&png),
+            Err(SourceJsError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn copy_and_rotate_respect_remaining_rgba_budget() -> SourceJsResult<()> {
+        let mut images = Images::default();
+        let key = images.insert(RgbaImage::new(2, 2))?;
+        images.used = MAX_BYTES - 4;
+        assert!(
+            images
+                .call(&json!({"function":"copyAndRotate90","key":key}))
+                .is_err()
+        );
+        assert!(
+            images
+                .call(&json!({"function":"copyRange","key":key,"x":0,"y":0,"width":1,"height":2}))
+                .is_err()
+        );
+        images.call(&json!({"function":"copyRange","key":key,"x":0,"y":0,"width":1,"height":1}))?;
+        assert_eq!(images.used, MAX_BYTES);
+        Ok(())
+    }
+
     #[test]
     fn overlapping_self_blit_reads_original_pixels() -> SourceJsResult<()> {
         let mut images = Images::default();

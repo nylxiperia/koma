@@ -1702,3 +1702,103 @@ fn media_bounded_bfs_interleaving_invariants_hold() {
         }
     }
 }
+
+#[test]
+fn local_page_and_thumb_loads_never_deadlock_on_single_threaded_executor() -> anyhow::Result<()> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    let dir = tempfile::tempdir()?;
+    let page_path = dir.path().join("page.png");
+    let thumb_path = dir.path().join("thumb.png");
+    RgbaImage::new(8, 6).save(&page_path)?;
+    RgbaImage::new(10, 8).save(&thumb_path)?;
+    let expected_hash = content_hash_hex(&std::fs::read(&page_path)?);
+    let page_loc = PageLocation::LocalFile {
+        path: page_path.to_string_lossy().into_owned(),
+    };
+    let thumb_loc = PageLocation::LocalFile {
+        path: thumb_path.to_string_lossy().into_owned(),
+    };
+
+    let limits = Limits {
+        io: Arc::new(Semaphore::new(1)),
+        cpu: Arc::new(Semaphore::new(1)),
+        bg_writes: Arc::new(Semaphore::new(1)),
+    };
+    let media = MediaWindow::with_limits(16, None, None, limits);
+    let pipeline = media.pipeline.clone();
+
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let result: anyhow::Result<()> = (|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(async move {
+                let io_permit = pipeline.limits.io.clone().acquire_owned().await?;
+                let cpu_permit = pipeline.limits.cpu.clone().acquire_owned().await?;
+
+                let p1 = pipeline.clone();
+                let loc1 = page_loc.clone();
+                let primary_page = tokio::spawn(async move {
+                    let job = ActiveJob::new(true);
+                    p1.load_job(&Kind::Page(None), &loc1, &job).await
+                });
+
+                let p2 = pipeline.clone();
+                let loc2 = thumb_loc.clone();
+                let thumb_job = tokio::spawn(async move {
+                    let job = ActiveJob::new(true);
+                    p2.load_job(&Kind::PageThumb(None), &loc2, &job).await
+                });
+
+                let p3 = pipeline.clone();
+                let loc3 = thumb_loc.clone();
+                let secondary_page = tokio::spawn(async move {
+                    let job = ActiveJob::new(true);
+                    p3.load_job(&Kind::Page(None), &loc3, &job).await
+                });
+
+                // Poll spawned tasks while io/cpu are saturated; blocking the
+                // single-threaded executor would starve this releaser forever.
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                drop(io_permit);
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                drop(cpu_permit);
+
+                let Some(Ok(page)) = primary_page.await? else {
+                    anyhow::bail!("local Kind::Page load did not succeed");
+                };
+                assert_eq!(page.original_size, (8, 6));
+                assert_eq!(page.content_id, Some(FavoriteImageId(expected_hash)));
+
+                let Some(Ok(thumb)) = thumb_job.await? else {
+                    anyhow::bail!("local Kind::PageThumb load did not succeed");
+                };
+                assert!(thumb.width > 0 && thumb.height > 0);
+
+                let Some(Ok(second)) = secondary_page.await? else {
+                    anyhow::bail!("second local Kind::Page load did not succeed");
+                };
+                assert_eq!(second.original_size, (10, 8));
+                assert!(second.content_id.is_some());
+                Ok(())
+            })
+        })();
+        let _ = tx.send(result);
+    });
+
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| anyhow::anyhow!("single-threaded executor deadlocked on local page load"))?;
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("test worker panicked"))?;
+    outcome
+}

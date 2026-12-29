@@ -141,7 +141,6 @@ fn direct_pages_precede_child_chapters() -> TestResult {
         assert_eq!(chapter.title, name);
         assert_eq!(chapter.order, i);
         assert_eq!(chapter.page_count, Some(count));
-        assert!(chapter.is_downloaded);
         let pages = load_chapter_pages(&detail.summary.id, &chapter.id)?;
         assert_eq!(pages.len(), count);
         assert_eq!(&read_page_bytes(&pages[0].location)?, first);
@@ -220,7 +219,6 @@ fn archives_are_single_chapters_with_exact_page_bytes() -> TestResult {
         assert_eq!(chapter.id.0, "default");
         assert_eq!(chapter.title, comic.title);
         assert_eq!(chapter.page_count, Some(2));
-        assert!(chapter.is_downloaded);
         let pages = load_chapter_pages(&comic.id, &chapter.id)?;
         assert_eq!(pages.len(), 2);
         assert_eq!(comic.cover.as_ref(), Some(&pages[0].location));

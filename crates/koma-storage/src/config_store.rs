@@ -44,8 +44,7 @@ impl ConfigStore {
         Ok(parsed.sanitized())
     }
 
-    /// Persists config using a temp file + rename in the same directory so crashes
-    /// never leave a half-written JSON file.
+    /// Sync the complete JSON to a temporary file before replacing the old config.
     pub fn save(&self, config: &AppConfig) -> StorageResult<()> {
         let sanitized = config.clone().sanitized();
         if let Some(parent) = self.path.parent() {
@@ -61,7 +60,7 @@ impl ConfigStore {
                 source,
             })?;
 
-        write_atomic(&self.path, payload.as_bytes(), WriteMode::Replace)
+        write_atomic(&self.path, payload.as_bytes(), WriteMode::ReplaceSynced)
             .map_err(|e| StorageError::io(&self.path, e))
     }
 }
@@ -72,6 +71,36 @@ mod tests {
 
     use super::*;
     use crate::paths::AppPaths;
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_replacement_keeps_the_previous_config_and_allows_retry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir()?;
+        let paths = AppPaths::under_root(tmp.path());
+        let store = ConfigStore::new(paths.config_file());
+        let first = AppConfig {
+            theme: ThemeMode::Dark,
+            ..AppConfig::default()
+        };
+        let next = AppConfig {
+            theme: ThemeMode::Light,
+            ..AppConfig::default()
+        };
+        store.save(&first)?;
+        let lock = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(store.path())?;
+        assert!(store.save(&next).is_err());
+        drop(lock);
+        assert_eq!(store.load()?, first);
+        assert_eq!(std::fs::read_dir(&paths.config_dir)?.count(), 1);
+        store.save(&next)?;
+        assert_eq!(store.load()?, next);
+        Ok(())
+    }
 
     #[test]
     fn missing_file_returns_default_config() -> Result<(), Box<dyn std::error::Error>> {

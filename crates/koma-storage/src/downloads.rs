@@ -1,6 +1,6 @@
 //! The database and manifest are untrusted inputs. Only derived paths may be used.
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
 };
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     content_hash_hex,
-    fs_util::{IMAGE_EXTENSIONS, WriteMode, image_extension, write_atomic},
+    fs_util::{IMAGE_EXTENSIONS, WriteMode, file_matches_hash, image_extension, write_atomic},
 };
 
 const MANIFEST: &str = "manifest.json";
@@ -23,7 +23,7 @@ pub struct DownloadStore {
     root: PathBuf,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ChapterFiles {
     comic_id: ComicId,
     chapter_id: ChapterId,
@@ -33,6 +33,8 @@ pub struct ChapterFiles {
     chapter_order: Option<usize>,
     #[serde(default)]
     chapter_group: Option<String>,
+    #[serde(default)]
+    source_epoch: Option<i64>,
     // Fingerprint URLs so signed query parameters aren't stored in plaintext.
     #[serde(default)]
     page_sources: Vec<String>,
@@ -44,6 +46,14 @@ pub struct ChapterFiles {
 }
 
 impl ChapterFiles {
+    pub fn chapter_id(&self) -> &ChapterId {
+        &self.chapter_id
+    }
+
+    pub fn is_completed(&self) -> bool {
+        self.completed
+    }
+
     pub fn chapter(&self) -> Chapter {
         Chapter {
             id: self.chapter_id.clone(),
@@ -51,7 +61,6 @@ impl ChapterFiles {
             order: self.chapter_order.unwrap_or(usize::MAX),
             group: self.chapter_group.clone(),
             page_count: Some(self.pages.len()),
-            is_downloaded: self.completed,
         }
     }
 
@@ -84,9 +93,7 @@ fn matches_hash(path: &Path, hash: &str) -> io::Result<bool> {
     if hash.is_empty() || !regular_non_empty(path)? {
         return Ok(false);
     }
-    let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(File::open(path)?)?;
-    Ok(hasher.finalize().to_hex().as_str() == hash)
+    file_matches_hash(path, hash)
 }
 
 fn write_download(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -114,11 +121,15 @@ impl DownloadStore {
     pub fn open(root: &Path) -> io::Result<Self> {
         fs::create_dir_all(root)?;
         let parent = root.parent().ok_or_else(invalid)?.canonicalize()?;
-        let expected = parent.join(root.file_name().ok_or_else(invalid)?);
-        if !root.symlink_metadata()?.is_dir() || root.canonicalize()? != expected {
+        if root.file_name().is_none() || !root.symlink_metadata()?.is_dir() {
             return Err(invalid());
         }
-        Ok(Self { root: expected })
+        // NTFS may return a different spelling of the final component.
+        let root = root.canonicalize()?;
+        if root.parent() != Some(parent.as_path()) {
+            return Err(invalid());
+        }
+        Ok(Self { root })
     }
 
     pub fn chapter_dir(&self, comic: &ComicId, chapter: &ChapterId) -> PathBuf {
@@ -244,6 +255,7 @@ impl DownloadStore {
                 chapter_title: task.chapter_title.clone(),
                 chapter_order: None,
                 chapter_group: None,
+                source_epoch: None,
                 pages: vec![],
                 page_sources: vec![],
                 hashes: vec![],
@@ -266,19 +278,31 @@ impl DownloadStore {
     }
 
     pub fn prepare(&self, task: &mut DownloadTask, pages: &[PageRef]) -> io::Result<ChapterFiles> {
+        self.prepare_for_epoch(task, pages, None)
+    }
+
+    /// Partial downloads may only resume across matching source generations.
+    pub fn prepare_for_epoch(
+        &self,
+        task: &mut DownloadTask,
+        pages: &[PageRef],
+        source_epoch: Option<i64>,
+    ) -> io::Result<ChapterFiles> {
         if pages.is_empty() {
             return Err(invalid());
         }
         let dir = self.directory(task, true)?.ok_or_else(invalid)?;
         let mut files = Self::manifest(&dir, task)?;
+        let epoch_changed = source_epoch.is_some() && files.source_epoch != source_epoch;
         if files.pages.len() != pages.len() {
             files.pages = (0..pages.len()).map(|i| page_name(i, "img")).collect();
+            files.hashes.clear();
+        } else if epoch_changed && !files.completed {
             files.hashes.clear();
         }
         files.hashes.resize(pages.len(), String::new());
         files.page_sources.resize(pages.len(), String::new());
-        task.total_pages = pages.len();
-        task.completed_pages = 0;
+        let mut completed = 0;
         for (i, page) in pages.iter().enumerate() {
             let PageLocation::RemoteUrl { source_id, url } = &page.location else {
                 return Err(invalid());
@@ -289,13 +313,23 @@ impl DownloadStore {
             let source = content_hash_hex(url.as_bytes());
             let hash = &mut files.hashes[i];
             if files.page_sources[i] == source && matches_hash(&dir.join(&files.pages[i]), hash)? {
-                task.completed_pages += 1;
+                completed += 1;
             } else {
                 hash.clear();
             }
             files.page_sources[i] = source;
         }
+        // A previously complete manifest can become partial during verification.
+        if completed != pages.len() {
+            if epoch_changed {
+                files.hashes.fill(String::new());
+                completed = 0;
+            }
+            files.source_epoch = source_epoch;
+        }
         files.commit(&dir)?;
+        task.total_pages = pages.len();
+        task.completed_pages = completed;
         Ok(files)
     }
 
@@ -318,9 +352,12 @@ impl DownloadStore {
         let dir = self.checked_dir(task)?;
         let name = page_name(index, image_extension(bytes, None));
         write_download(&dir, &name, bytes)?;
-        files.pages[index] = name;
-        files.hashes[index] = content_hash_hex(bytes);
-        files.commit(&dir)
+        let mut next = files.clone();
+        next.pages[index] = name;
+        next.hashes[index] = content_hash_hex(bytes);
+        next.commit(&dir)?;
+        *files = next;
+        Ok(())
     }
 
     pub fn remove(&self, task: &DownloadTask) -> io::Result<()> {

@@ -5,6 +5,8 @@ use std::collections::{HashMap, VecDeque};
 type Result<T> = std::result::Result<T, &'static str>;
 const MAX_SELECTORS: usize = 256;
 const MAX_DOCUMENTS: usize = 64;
+const MAX_HTML_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 struct Documents<NodeId> {
     documents: VecDeque<(u64, ParsedDocument<NodeId>)>,
@@ -12,6 +14,7 @@ struct Documents<NodeId> {
 }
 
 struct ParsedDocument<NodeId> {
+    input_bytes: usize,
     html: Html,
     ids: Vec<NodeId>,
     keys: HashMap<NodeId, usize>,
@@ -35,6 +38,10 @@ fn cached_selector<'a>(
 // scraper doesn't re-export its NodeId. Infer it once for the whole runtime
 // and let the native callback own the concrete collection without type erasure.
 pub fn documents() -> impl Fn(&Value) -> Result<Value> {
+    documents_with_limits(MAX_HTML_BYTES, MAX_TOTAL_BYTES)
+}
+
+fn documents_with_limits(single: usize, total_limit: usize) -> impl Fn(&Value) -> Result<Value> {
     let state = std::cell::RefCell::new(Documents {
         documents: VecDeque::new(),
         selectors: HashMap::new(),
@@ -52,9 +59,16 @@ pub fn documents() -> impl Fn(&Value) -> Result<Value> {
         match m["function"].as_str() {
             Some("parse") => {
                 let input = m["data"].as_str().ok_or("missing HTML")?;
+                if input.len() > single.min(total_limit) {
+                    return Err("HTML exceeds document size limit");
+                }
                 documents.retain(|(id, _)| *id != doc);
-                if documents.len() >= MAX_DOCUMENTS {
-                    documents.pop_front();
+                let mut total =
+                    input.len() + documents.iter().map(|(_, d)| d.input_bytes).sum::<usize>();
+                while documents.len() >= MAX_DOCUMENTS || total > total_limit {
+                    if let Some((_, oldest)) = documents.pop_front() {
+                        total -= oldest.input_bytes;
+                    }
                 }
                 let html = Html::parse_document(input);
                 let ids: Vec<_> = html.tree.nodes().map(|node| node.id()).collect();
@@ -64,7 +78,15 @@ pub fn documents() -> impl Fn(&Value) -> Result<Value> {
                     .enumerate()
                     .map(|(i, id)| (id, i))
                     .collect();
-                documents.push_back((doc, ParsedDocument { html, ids, keys }));
+                documents.push_back((
+                    doc,
+                    ParsedDocument {
+                        input_bytes: input.len(),
+                        html,
+                        ids,
+                        keys,
+                    },
+                ));
                 return Ok(Value::Null);
             }
             Some("dispose") => {
@@ -73,7 +95,12 @@ pub fn documents() -> impl Fn(&Value) -> Result<Value> {
             }
             _ => {}
         }
-        let (_, ParsedDocument { html, ids, keys }) = documents
+        let (
+            _,
+            ParsedDocument {
+                html, ids, keys, ..
+            },
+        ) = documents
             .iter()
             .find(|(id, _)| *id == doc)
             .ok_or("document disposed")?;
@@ -176,6 +203,23 @@ mod tests {
         }
         assert_eq!(cache.len(), 1);
         assert!(cached_selector(&mut cache, &json!({"query":"["})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn byte_limits_evict_fifo_and_reject_oversized_replacements() -> Result<()> {
+        let docs = documents_with_limits(8, 12);
+        let parse = |key, data: &str| docs(&json!({"function":"parse","key":key,"data":data}));
+        let exists = |key| docs(&json!({"function":"querySelector","key":key,"query":"p"})).is_ok();
+        parse(1, "<p>")?;
+        parse(2, "<p>字")?;
+        assert!(parse(1, "<p>字字").is_err());
+        assert!(exists(1));
+        parse(3, "<p>ok")?;
+        assert!(!exists(1) && exists(2) && exists(3));
+        parse(2, "<p>")?;
+        parse(4, "<p>")?;
+        assert!(exists(2) && exists(3) && exists(4));
         Ok(())
     }
 

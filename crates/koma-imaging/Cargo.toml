@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 avif-decode.workspace = true
+avif-parse.workspace = true
 fast_image_resize.workspace = true
 image.workspace = true
 jxl.workspace = true

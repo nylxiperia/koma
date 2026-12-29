@@ -24,4 +24,6 @@ pub use model::{
     SourceCatalogEntry, SourceId, SourcePageResult, SourceSettingKind, SourceSettingSpec,
 };
 pub use reader::{ReaderSnapshot, ReaderState};
-pub use source::{SourceCapabilities, SourceDescriptor, SourceKind, SourceStateStore};
+pub use source::{
+    COOKIE_STORE_KEY, SourceCapabilities, SourceDescriptor, SourceKind, SourceStateStore,
+};

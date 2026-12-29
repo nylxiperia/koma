@@ -14,12 +14,13 @@ fn catalog_applies_valid_urls_and_restores_default() -> anyhow::Result<()> {
         let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
         // Run before startup installs the source manager so no requests leave the test.
         shell.update(cx, |s, cx| {
-            s.mode_menu = crate::views::mode_picker::ModeMenu::Main;
+            s.popover =
+                crate::views::shell::ActivePopover::Mode(crate::views::mode_picker::ModeMenu::Main);
             s.show_catalog(cx);
-            assert!(!s.mode_menu.dismiss());
+            assert!(!s.popover.is_open());
             s.import_dialog(cx);
-            assert_eq!(s.dialog_buttons.len(), 2);
-            let Some(Dialog::Import { name, url }) = &s.dialog else {
+            assert!(s.dialog.take_focus_request());
+            let Some(Dialog::Import { name, url }) = s.dialog.current() else {
                 panic!("missing import dialog")
             };
             let input = url.clone();
@@ -28,14 +29,14 @@ fn catalog_applies_valid_urls_and_restores_default() -> anyhow::Result<()> {
             s.submit_dialog(cx);
             assert_eq!(s.config.custom_catalogs, []);
             assert!(s.toast.message.is_some());
-            assert!(s.dialog.is_some());
+            assert!(s.dialog.current().is_some());
             let url = "https://example.org/repo/index.json";
             input.update(cx, |field, cx| field.set_text(format!(" {url} "), cx));
             s.submit_dialog(cx);
-            assert!(s.dialog.is_none());
+            assert!(s.dialog.current().is_none());
             assert_eq!(s.config.custom_catalogs[0].url, url);
             s.import_dialog(cx);
-            let Some(Dialog::Import { name, url }) = &s.dialog else {
+            let Some(Dialog::Import { name, url }) = s.dialog.current() else {
                 panic!("missing dialog")
             };
             name.update(cx, |field, cx| field.set_text("重复".into(), cx));
@@ -43,7 +44,7 @@ fn catalog_applies_valid_urls_and_restores_default() -> anyhow::Result<()> {
                 field.set_text("https://EXAMPLE.org:443/repo/index.json#same".into(), cx);
             });
             s.submit_dialog(cx);
-            assert!(s.dialog.is_some());
+            assert!(s.dialog.current().is_some());
             assert_eq!(s.config.custom_catalogs.len(), 1);
             let id = s.config.custom_catalogs[0].id.clone();
             assert_eq!(s.config.active_catalog.as_ref(), Some(&id));
@@ -60,7 +61,7 @@ fn catalog_applies_valid_urls_and_restores_default() -> anyhow::Result<()> {
             assert_eq!(s.config.custom_catalogs, []);
             s.import_dialog(cx);
             s.dismiss_overlays();
-            assert!(s.dialog.is_none());
+            assert!(s.dialog.current().is_none());
             s.toast.dismiss();
             assert!(s.toast.message.is_none());
         });
@@ -123,28 +124,13 @@ fn drag_targets_follow_scrolled_rows_of_different_heights() {
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn manual_picker_works_while_preferred_source_restores(cx: &mut gpui::TestAppContext) {
-    use crate::{router::Route, sources::SourceInfo};
-    use koma_core::{SourceDescriptor, SourceKind};
+    use crate::{router::Route, views::test_source as info};
     let Ok(root) = tempfile::tempdir() else {
         panic!("temp dir")
     };
     let paths = AppPaths::under_root(root.path());
     let a = SourceId("alpha".into());
     let b = SourceId("beta".into());
-    let info = |id: &SourceId| SourceInfo {
-        descriptor: SourceDescriptor {
-            id: id.clone(),
-            name: id.0.clone(),
-            version: "1".into(),
-            kind: SourceKind::VeneraJs,
-            capabilities: koma_core::SourceCapabilities::default(),
-        },
-        settings: vec![],
-        pages: vec![],
-        search: vec![],
-        account: koma_core::SourceAccountSpec::default(),
-        account_status: crate::sources::AccountStatus::default(),
-    };
     let (shell, cx) = cx.add_window_view(|window, cx| {
         let config = AppConfig {
             active_source: Some(a.0.clone()),
@@ -427,10 +413,10 @@ fn replacement_confirmation_expires_on_navigation_or_source_change() -> anyhow::
                 }
                 shell.update(cx, |s, cx| {
                     if step == 2 {
-                        assert!(matches!(s.dialog, Some(Dialog::Replace { .. })));
+                        assert!(matches!(s.dialog.current(), Some(Dialog::Replace { .. })));
                         s.on_source_auth_changed(&SourceId("demo".into()), cx);
                     }
-                    assert!(s.dialog.is_none());
+                    assert!(s.dialog.current().is_none());
                 });
             }
             shell.update(cx, AppShell::close_services).await;
@@ -472,17 +458,21 @@ fn older_setting_save_preserves_new_edits_and_queued_saves() -> anyhow::Result<(
             let id = SourceId("demo".into());
             let opening = shell.update(cx, |s, cx| {
                 assert!(s.explore.loaded.contains_key(&id), "{:?}", s.toast.message);
-                s.dropdown.open = Some(crate::views::dropdown::DropdownKind::Source);
+                s.popover = crate::views::shell::ActivePopover::Dropdown(
+                    crate::views::dropdown::DropdownKind::Source,
+                );
                 let _ = s.running_head(
                     &s.explore.loaded[&id],
                     ThemePalette::from(s.config.theme),
                     cx,
                 );
                 s.activate_source(None, cx);
-                assert!(s.dropdown.open.is_none());
-                s.mode_menu = crate::views::mode_picker::ModeMenu::Continuous;
+                assert!(!s.popover.is_open());
+                s.popover = crate::views::shell::ActivePopover::Mode(
+                    crate::views::mode_picker::ModeMenu::Continuous,
+                );
                 s.open_source_settings(id.clone(), cx);
-                assert!(!s.mode_menu.dismiss());
+                assert!(!s.popover.is_open());
                 s.settings.sources.panel_job.take()
             });
             if let Some(opening) = opening {
@@ -531,4 +521,122 @@ fn older_setting_save_preserves_new_edits_and_queued_saves() -> anyhow::Result<(
     });
     std::fs::remove_dir_all(root)?;
     Ok(())
+}
+
+#[gpui::test]
+fn escape_preserves_catalog_account_and_setting_edits_and_busy_enter_is_ignored(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::router::Route;
+    use koma_core::{CatalogSource, SourceSettingKind, SourceSettingSpec};
+    let Ok(root) = tempfile::tempdir() else {
+        panic!("temp directory")
+    };
+    let paths = AppPaths::under_root(root.path());
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        let mut s = AppShell::new(
+            AppConfig::default(),
+            ConfigStore::new(paths.config_file()),
+            &paths,
+            cx,
+        );
+        s.persistence.pending = None;
+        window.focus(&s.focus_handle(), cx);
+        s.history.navigate(Route::Settings);
+        s.config.custom_catalogs.push(CatalogSource {
+            id: "demo".into(),
+            name: "Demo".into(),
+            url: "https://demo.invalid/index.json".into(),
+        });
+        s.config.active_catalog = Some("demo".into());
+        s.show_catalog(cx);
+        s.settings.sources.panel_job = None;
+        s
+    });
+    let filter = shell.read_with(cx, |s, _| {
+        let Some(Panel::Catalog { filter, .. }) = &s.settings.sources.panel else {
+            panic!("catalog")
+        };
+        filter.clone()
+    });
+    let check_escape = |field: &Entity<Input>, cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            field.update(cx, |input, cx| {
+                input.focus_and_select_all(window, cx);
+                input.replace(None, "未保存", true, None, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            let input = field.read(cx);
+            assert!(input.is_focused(window) && !input.composing());
+            assert_eq!(input.text, "未保存");
+            assert!(shell.read(cx).settings.sources.has_panel());
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            assert!(!field.read(cx).is_focused(window));
+            assert_eq!(field.read(cx).text, "未保存");
+            assert!(shell.read(cx).settings.sources.has_panel());
+        });
+    };
+    check_escape(&filter, cx);
+    cx.simulate_keystrokes("escape");
+    let (account, password, setting) = shell.update(cx, |s, cx| {
+        assert!(!s.settings.sources.has_panel());
+        let id = SourceId("demo".into());
+        let mut info = crate::views::test_source(&id);
+        info.account.has_password_login = true;
+        info.settings.push(SourceSettingSpec {
+            key: "base".into(),
+            title: "地址".into(),
+            kind: SourceSettingKind::Input { validator: None },
+            default_value: Value::Null,
+        });
+        s.explore.loaded.insert(id.clone(), info);
+        let user = Input::new(String::new(), cx);
+        let pass = Input::password(String::new(), cx);
+        let field = Input::new(String::new(), cx);
+        s.settings.sources.panel = Some(Panel::Settings {
+            id,
+            values: HashMap::from([("base".into(), Value::Null)]),
+            fields: HashMap::from([("base".into(), field.clone())]),
+            account_user: Some(user.clone()),
+            account_pass: Some(pass.clone()),
+            cookie_inputs: vec![],
+        });
+        cx.notify();
+        (user, pass, field)
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update(|window, cx| account.update(cx, |input, cx| input.focus(window, cx)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, cx| {
+        assert!(password.read(cx).is_focused(window));
+        assert!(password.read(cx).blinking());
+        assert!(!account.read(cx).blinking());
+    });
+    for field in [&account, &password, &setting] {
+        check_escape(field, cx);
+    }
+    cx.update(|window, cx| {
+        setting.update(cx, |input, cx| input.focus(window, cx));
+        shell.update(cx, |s, cx| {
+            s.explore.mutation = Some(gpui::Task::ready(()));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter enter");
+    shell.update(cx, |s, _| {
+        assert_eq!(s.explore.mutation_gen, 0);
+        s.explore.mutation = None;
+    });
+    cx.simulate_keystrokes("enter");
+    assert_eq!(shell.read_with(cx, |s, _| s.explore.mutation_gen), 1);
 }

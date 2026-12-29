@@ -1,14 +1,13 @@
 use super::HttpClient;
 use crate::{SourceJsError, SourceJsResult, bridge::InstalledState};
 use cookie_store::{CookieDomain, CookieExpiration, CookieStore as Jar, RawCookie};
+use koma_core::COOKIE_STORE_KEY;
 use reqwest::{cookie::CookieStore, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Mutex, MutexGuard};
 use time::OffsetDateTime;
 use url::Url;
-
-pub const COOKIE_STORE_KEY: &str = "__koma_cookies";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Cookie {
@@ -196,15 +195,13 @@ impl Cookies {
         .map_err(|e| SourceJsError::Invalid(e.to_string()))
     }
 
-    fn reload(&self, state: &InstalledState) {
+    fn reload(&self, state: &InstalledState) -> SourceJsResult<()> {
         let saved = state
             .store
             .load_data(&state.id.0, COOKIE_STORE_KEY)
-            .unwrap_or_else(|_| {
-                eprintln!("无法读取漫画源 Cookie，将使用空会话。");
-                None
-            });
+            .map_err(|e| SourceJsError::Invalid(e.to_string()))?;
         *self.jar() = Self::restore(saved);
+        Ok(())
     }
 
     fn restore(saved: Option<Value>) -> Jar {
@@ -270,13 +267,18 @@ impl CookieStore for Cookies {
 }
 
 impl HttpClient {
-    pub(crate) fn restore_cookies(&self, state: &InstalledState, candidate: bool) {
+    pub(crate) fn restore_cookies(
+        &self,
+        state: &InstalledState,
+        candidate: bool,
+    ) -> SourceJsResult<()> {
         let active = self.active();
         let mut writer = active.cookies.writer();
-        active.cookies.reload(state);
+        active.cookies.reload(state)?;
         writer.state = Some(state.clone());
         writer.deletions = candidate.then(Vec::new);
         writer.last_persisted = Some(PersistedCookie::snapshot_jar(&active.cookies.jar()));
+        Ok(())
     }
 
     pub(crate) fn commit_candidate<E: From<SourceJsError>>(

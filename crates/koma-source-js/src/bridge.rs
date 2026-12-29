@@ -15,7 +15,10 @@ use rquickjs::{
 };
 use serde_json::{Value, json};
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
-use tokio::{sync::watch, time::Instant};
+use tokio::{
+    sync::{Semaphore, watch},
+    time::Instant,
+};
 
 #[derive(Clone)]
 pub struct InstalledState {
@@ -27,7 +30,8 @@ pub struct Host {
     // None only during metadata inspection. No store is reachable in that mode.
     state: Option<InstalledState>,
     http: Arc<HttpClient>,
-    images: RefCell<Images>,
+    images: RefCell<Option<Images>>,
+    compute_slots: Arc<Semaphore>,
     depth: usize,
 }
 
@@ -37,7 +41,18 @@ impl Host {
             state,
             http,
             images: RefCell::default(),
+            compute_slots: Arc::new(Semaphore::new(4)),
             depth: 0,
+        }
+    }
+
+    fn child(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            http: self.http.clone(),
+            images: RefCell::default(),
+            compute_slots: self.compute_slots.clone(),
+            depth: self.depth + 1,
         }
     }
 
@@ -128,8 +143,7 @@ impl Host {
                     let jobs = queue
                         .upgrade()
                         .ok_or_else(|| throw_host_error(&ctx, error("source closed")))?;
-                    schedule(&jobs, h.clone(), m, data.0)
-                        .map_err(|err| throw_host_error(&ctx, err))
+                    schedule(&jobs, h.clone(), m, data.0).map_err(|err| throw_host_error(&ctx, err))
                 },
             )?
             .with_length(2)?,
@@ -145,9 +159,9 @@ impl Host {
             let output = convert::convert(
                 &kind,
                 encode,
-                bytes(&data).map_err(|err| throw_host_error(&ctx, err))?,
-                &bytes(&key).map_err(|err| throw_host_error(&ctx, err))?,
-                &bytes(&iv).map_err(|err| throw_host_error(&ctx, err))?,
+                required_bytes(&data).map_err(|err| throw_host_error(&ctx, err))?,
+                &optional_bytes(&key).map_err(|err| throw_host_error(&ctx, err))?,
+                &optional_bytes(&iv).map_err(|err| throw_host_error(&ctx, err))?,
                 hash.as_deref().unwrap_or_default(),
                 string,
             )
@@ -161,12 +175,12 @@ impl Host {
         let h = host.clone();
         let budget = jobs.budget.clone();
         globals.set(
-            "__modify",
+            "__modify_native",
             Function::new(
                 ctx.clone(),
-                move |data: JsValue<'js>, hook: JsValue<'js>| {
+                move |image: Constructor<'js>, data: JsValue<'js>, hook: JsValue<'js>| {
                     let ctx = data.ctx().clone();
-                    modify_image(&h, &budget, &data, &hook)
+                    modify_image(&h, &budget, &image, &data, &hook)
                         .map_err(|err| throw_host_error(&ctx, err))
                 },
             )?,
@@ -211,34 +225,52 @@ fn buffer<'js>(ctx: &Ctx<'js>, bytes: Vec<u8>) -> JsResult<JsValue<'js>> {
     Ok(ArrayBuffer::new(ctx.clone(), bytes)?.into_value())
 }
 
-#[allow(unsafe_code)]
-fn copy_array_buffer(buf: &ArrayBuffer<'_>) -> JsResult<Vec<u8>> {
-    // SAFETY: `as_bytes()` is copied immediately into an owned `Vec<u8>` without
-    // executing any JavaScript or mutating the QuickJS context, so the backing
-    // store cannot be written to, detached, or reallocated while the slice lives.
-    let slice = unsafe { buf.as_bytes() }.ok_or_else(|| error("detached ArrayBuffer"))?;
-    Ok(slice.to_vec())
-}
-
-pub fn bytes(value: &JsValue<'_>) -> JsResult<Vec<u8>> {
-    if let Some(s) = value.as_string() {
-        return Ok(s.to_string()?.into_bytes());
-    }
+fn optional_bytes(value: &JsValue<'_>) -> JsResult<Vec<u8>> {
     if value.is_null() || value.is_undefined() {
         return Ok(Vec::new());
     }
-    // Venera normally passes ArrayBuffers. Direct bridge calls may pass
-    // views instead, so apply the same byteOffset/byteLength normalization.
-    let buf = if let Some(buf) = ArrayBuffer::from_value(value.clone()) {
-        buf
-    } else {
-        let ctx = value.ctx();
-        // QuickJS's buffer type check leaves a pending TypeError for views.
-        let _ = ctx.catch();
-        let normalize: Function = ctx.globals().get("__buffer")?;
-        normalize.call((value.clone(),))?
-    };
-    copy_array_buffer(&buf)
+    required_bytes(value)
+}
+
+#[allow(unsafe_code)]
+fn copy_raw_bytes(region: Option<std::ptr::NonNull<[u8]>>) -> JsResult<Vec<u8>> {
+    let raw = region.ok_or_else(|| error("detached ArrayBuffer"))?;
+    // SAFETY: `raw` points to a live QuickJS ArrayBuffer/TypedArray slice and is
+    // copied immediately into an owned `Vec<u8>` without executing JS or mutating
+    // the context, so the backing store cannot be detached, aliased, or freed.
+    Ok(unsafe { raw.as_ref() }.to_vec())
+}
+
+pub fn required_bytes(value: &JsValue<'_>) -> JsResult<Vec<u8>> {
+    if let Some(s) = value.as_string() {
+        return Ok(s.to_string()?.into_bytes());
+    }
+    let object = value
+        .as_object()
+        .ok_or_else(|| error("expected binary data"))?;
+    macro_rules! typed_views {
+        ($($ty:ty),*) => {$(
+            if let Some(view) = object.as_typed_array::<$ty>() {
+                return copy_raw_bytes(view.as_raw());
+            }
+        )*};
+    }
+    typed_views!(
+        u8,
+        i8,
+        rquickjs::U8Clamped,
+        i16,
+        u16,
+        i32,
+        u32,
+        i64,
+        u64,
+        f32,
+        f64
+    );
+    let buffer = ArrayBuffer::from_object(object.clone())
+        .ok_or_else(|| error("expected ArrayBuffer or TypedArray"))?;
+    copy_raw_bytes(buffer.as_raw())
 }
 
 fn field<'a>(m: &'a Value, name: &str) -> JsResult<&'a str> {
@@ -357,7 +389,16 @@ fn sync<'js>(
     let m = sync_message(message)?;
     let value = match field(&m, "method")? {
         "html" => return host_value(ctx, documents(&m).map_err(error)?),
-        "image" => return host_value(ctx, h.images.borrow_mut().call(&m).map_err(error)?),
+        "image" => {
+            let result = h
+                .images
+                .borrow_mut()
+                .as_mut()
+                .ok_or_else(|| error("image operation outside modifyImage"))?
+                .call(&m)
+                .map_err(error)?;
+            return host_value(ctx, result);
+        }
         "uuid" => json!(uuid::Uuid::now_v7().to_string()),
         "random" => random(&m)?,
         method @ ("load_data" | "save_data" | "delete_data" | "load_setting" | "save_setting"
@@ -403,21 +444,11 @@ fn schedule<'js>(
     message: JsValue<'js>,
     data: Option<JsValue<'js>>,
 ) -> JsResult<Promise<'js>> {
-    let (promise, resolve, reject) = message.ctx().promise()?;
-    let deadline = jobs.budget.deadline();
-    jobs.enqueue(async move {
-        let ctx = message.ctx();
-        match asynchronous(&host, &message, data.as_ref(), deadline).await {
-            Ok(value) => resolve.call((value,)),
-            Err(JsError::Exception) => reject.call((ctx.catch(),)),
-            Err(err) => {
-                let message = unwrap_host_error(&err)
-                    .map_or_else(|| err.to_string(), str::to_owned);
-                reject.call((Exception::from_message(ctx.clone(), &message)?,))
-            }
-        }
-    });
-    Ok(promise)
+    let ctx = message.ctx().clone();
+    let deadline = jobs.current_deadline();
+    jobs.enqueue(&ctx, async move {
+        asynchronous(&host, &message, data.as_ref(), deadline).await
+    })
 }
 
 async fn asynchronous<'js>(
@@ -450,7 +481,7 @@ async fn asynchronous<'js>(
             };
             let body = data
                 .filter(|v| !v.is_null() && !v.is_undefined())
-                .map(bytes)
+                .map(required_bytes)
                 .transpose()?;
             let response = http
                 .send_request(
@@ -476,13 +507,21 @@ async fn asynchronous<'js>(
             Ok(result.into_value())
         }
         "compute" => {
-            let state = host.state.clone();
-            let http = http.clone();
+            if host.depth != 0 {
+                return Err(error("nested compute is not allowed"));
+            }
+            let permit = host
+                .compute_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| error("compute concurrency limit reached"))?;
+            let child = host.child();
             // Dropping the native future wakes sleeping compute and also
             // interrupts synchronous JS in its separate blocking thread.
             let (_cancel, closed) = watch::channel(());
             let value = tokio::task::spawn_blocking(move || {
-                compute(Host::new(state, http), &m, deadline, closed)
+                let _permit = permit;
+                compute(child, &m, deadline, closed)
             })
             .await
             .map_err(error)?
@@ -500,7 +539,7 @@ fn compute(
     mut closed: watch::Receiver<()>,
 ) -> SourceJsResult<Value> {
     let budget = Budget::new(deadline, closed.clone());
-    let context = budget.context()?;
+    let context = budget.context(64 * 1024 * 1024)?;
     context.with(|ctx| {
         let jobs = Jobs::new(budget, deadline.saturating_duration_since(Instant::now()));
         jobs.begin(deadline);
@@ -529,45 +568,57 @@ fn compute(
 fn modify_image<'js>(
     host: &Host,
     budget: &Budget,
+    image: &Constructor<'js>,
     data: &JsValue<'js>,
     hook: &JsValue<'js>,
 ) -> JsResult<JsValue<'js>> {
-    let data = bytes(data)?;
+    let data = required_bytes(data)?;
     let result = if let Some(script) = hook.as_string() {
         // A new runtime resets QuickJS's stack guard. Bound nested string
         // hooks independently so they can't exhaust the worker's Rust stack.
         if host.depth >= 2 {
             return Err(error("too many nested image hooks"));
         }
-        let mut isolated = Host::new(host.state.clone(), host.http.clone());
-        isolated.depth = host.depth + 1;
+        let isolated = host.child();
         let code = format!("(()=>{{{}\n;return modifyImage;}})()", script.to_string()?);
-        budget.context()?.with(|ctx| {
+        budget.context(64 * 1024 * 1024)?.with(|ctx| {
             let jobs = Jobs::new(budget.clone(), Duration::ZERO);
             let isolated = isolated.install(&ctx, &jobs).catch(&ctx).map_err(error)?;
+            let image = ctx.eval("Image").catch(&ctx).map_err(error)?;
             let func = ctx.eval(code).catch(&ctx).map_err(error)?;
-            transform(&isolated, &data, &func)
+            transform(&isolated, &image, &data, &func)
                 .catch(&ctx)
                 .map_err(error)
         })?
     } else {
-        transform(host, &data, hook)?
+        transform(host, image, &data, hook)?
     };
     buffer(hook.ctx(), result)
 }
 
-fn transform(host: &Host, bytes: &[u8], hook: &JsValue<'_>) -> JsResult<Vec<u8>> {
+fn transform<'js>(
+    host: &Host,
+    image: &Constructor<'js>,
+    bytes: &[u8],
+    hook: &JsValue<'js>,
+) -> JsResult<Vec<u8>> {
+    let func = hook
+        .as_function()
+        .ok_or_else(|| error("invalid modifyImage callback"))?;
+    let mut frame = host.images.borrow().as_ref().map_or_default(Images::nested);
+    let key = frame.decode(bytes).map_err(error)?;
+    let outer = host.images.replace(Some(frame));
     let result = (|| {
-        let func = hook
-            .as_function()
-            .ok_or_else(|| error("invalid modifyImage callback"))?;
-        let key = host.images.borrow_mut().decode(bytes).map_err(error)?;
-        let image = hook.ctx().globals().get::<_, Constructor>("Image")?;
         let input: Object = image.construct((key,))?;
         let output: Object = func.call((input,))?;
         let id: u32 = output.get("key")?;
-        host.images.borrow().png(id as usize).map_err(error)
+        host.images
+            .borrow()
+            .as_ref()
+            .ok_or_else(|| error("missing image frame"))?
+            .png(id as usize)
+            .map_err(error)
     })();
-    host.images.replace(Images::default());
+    host.images.replace(outer);
     result
 }

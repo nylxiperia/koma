@@ -4,27 +4,25 @@ use gpui::{
 };
 use koma_core::ReadingMode;
 
-use super::AppShell;
+use super::{AppShell, shell::ActivePopover};
 use crate::{
     theme::{TEXT_CONTROL, ThemePalette},
     ui::{CONTROL_HEIGHT, button, icon, popover},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ModeMenu {
-    #[default]
-    Closed,
     Main,
     Continuous,
 }
 
+#[cfg(test)]
 impl ModeMenu {
-    #[cfg(test)]
-    pub(super) const STATES: [Self; 3] = [Self::Closed, Self::Main, Self::Continuous];
-
-    pub(super) fn dismiss(&mut self) -> bool {
-        std::mem::take(self) != Self::Closed
-    }
+    pub(super) const STATES: [ActivePopover; 3] = [
+        ActivePopover::Closed,
+        ActivePopover::Mode(Self::Main),
+        ActivePopover::Mode(Self::Continuous),
+    ];
 }
 
 #[derive(Clone, Copy)]
@@ -42,8 +40,8 @@ fn submenu_target(panel: Bounds<Pixels>) -> Bounds<Pixels> {
 
 impl AppShell {
     fn open_continuous_menu(&mut self, cx: &mut Context<Self>) {
-        if self.mode_menu == ModeMenu::Main {
-            self.mode_menu = ModeMenu::Continuous;
+        if matches!(self.popover, ActivePopover::Mode(ModeMenu::Main)) {
+            self.popover = ActivePopover::Mode(ModeMenu::Continuous);
             cx.notify();
         }
     }
@@ -60,19 +58,19 @@ impl AppShell {
             ReadingMode::HorizontalContinuous => "连续 · 横向",
             ReadingMode::VerticalContinuous => "连续 · 纵向",
         };
-        let open = self.mode_menu != ModeMenu::Closed;
+        let open = matches!(self.popover, ActivePopover::Mode(_));
         let trigger = button(
             "reading-mode",
             format!("阅读模式，{label}"),
             palette,
             true,
             cx.listener(|shell, _, window, cx| {
-                if shell.mode_menu.dismiss() {
+                if shell.popover.dismiss_mode() {
                     window.focus(&shell.focus_handle(), cx);
                 } else {
                     shell.close_popovers();
                     shell.mode_bounds.set(Bounds::default());
-                    shell.mode_menu = ModeMenu::Main;
+                    shell.popover = ActivePopover::Mode(ModeMenu::Main);
                     window.focus(&shell.mode_focus, cx);
                 }
                 cx.notify();
@@ -103,7 +101,7 @@ impl AppShell {
         if !open {
             return root;
         }
-        let submenu = self.mode_menu == ModeMenu::Continuous;
+        let submenu = matches!(self.popover, ActivePopover::Mode(ModeMenu::Continuous));
         let choice = |value: ReadingMode, selected: bool| {
             button(
                 value.as_str(),
@@ -111,7 +109,7 @@ impl AppShell {
                 palette,
                 true,
                 cx.listener(move |shell, _, window, cx| {
-                    shell.mode_menu.dismiss();
+                    shell.popover.dismiss_mode();
                     window.focus(&shell.focus_handle(), cx);
                     match target {
                         Target::Settings => {
@@ -159,8 +157,10 @@ impl AppShell {
             .child(
                 choice(ReadingMode::HorizontalPaged, !mode.is_continuous()).on_hover(cx.listener(
                     |shell, over: &bool, _, cx| {
-                        if *over && shell.mode_menu == ModeMenu::Continuous {
-                            shell.mode_menu = ModeMenu::Main;
+                        if *over
+                            && matches!(shell.popover, ActivePopover::Mode(ModeMenu::Continuous))
+                        {
+                            shell.popover = ActivePopover::Mode(ModeMenu::Main);
                             cx.notify();
                         }
                     },
