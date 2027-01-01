@@ -363,6 +363,7 @@ async fn async_init_errors_and_shutdown() -> Result {
         VeneraSource::load_from_script(SourceId("init".into()), script.into(), store.clone(), http),
     )
     .await??;
+    assert!(source.descriptor().capabilities.favorites_unconfirmed);
     assert_eq!(store.load_data("init", "ready")?, Some(json!(6)));
     let clone = source.clone();
     drop(source);

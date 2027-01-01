@@ -245,19 +245,26 @@ impl LibraryDb {
         )?;
         statement
             .query_and_then([], |row| {
-                let cover: Option<String> = row.get(4)?;
                 Ok(FavoriteComic {
-                    summary: ComicSummary {
-                        id: comic_id_from_row(row)?,
-                        title: row.get(2)?,
-                        subtitle: row.get(3)?,
-                        cover: cover.as_deref().map(serde_json::from_str).transpose()?,
-                        tags: serde_json::from_str(&row.get::<_, String>(5)?)?,
-                    },
+                    summary: favorite_summary_from_row(row)?,
                     group_name: row.get(6)?,
                     added_at_unix: row.get(7)?,
                 })
             })?
+            .collect()
+    }
+
+    pub fn list_source_favorite_comics(
+        &self,
+        source: &SourceId,
+    ) -> StorageResult<Vec<ComicSummary>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare_cached(
+            "SELECT source_id, raw_id, title, subtitle, cover_json, tags_json
+             FROM favorite_comics WHERE source_id = ?1 ORDER BY added_at_unix DESC, rowid DESC",
+        )?;
+        statement
+            .query_and_then([&source.0], favorite_summary_from_row)?
             .collect()
     }
 
@@ -609,6 +616,17 @@ impl FromSql for PageIndex {
             .map(Self)
             .map_err(|_| FromSqlError::OutOfRange(index))
     }
+}
+
+fn favorite_summary_from_row(row: &Row<'_>) -> StorageResult<ComicSummary> {
+    let cover: Option<String> = row.get(4)?;
+    Ok(ComicSummary {
+        id: comic_id_from_row(row)?,
+        title: row.get(2)?,
+        subtitle: row.get(3)?,
+        cover: cover.as_deref().map(serde_json::from_str).transpose()?,
+        tags: serde_json::from_str(&row.get::<_, String>(5)?)?,
+    })
 }
 
 fn comic_id_from_row(row: &Row<'_>) -> rusqlite::Result<ComicId> {

@@ -129,6 +129,10 @@ fn comic_upserts_preserve_source_identity_metadata_and_sort_order() -> TestResul
     first.added_at_unix = 30;
     db.add_favorite_comic(&first)?;
     assert!(db.is_favorite_comic(&first.summary.id)?);
+    assert_eq!(
+        db.list_source_favorite_comics(&second.summary.id.source_id)?,
+        std::slice::from_ref(&second.summary)
+    );
     let expected = [first, third, second];
     assert_eq!(db.list_favorite_comics()?, expected);
     let ids: HashSet<_> = db.list_favorite_comic_ids()?.into_iter().collect();

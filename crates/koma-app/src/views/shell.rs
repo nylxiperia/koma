@@ -6,7 +6,7 @@ use gpui::{
 };
 use koma_core::{
     AppConfig, ChapterId, ComicDetail, ComicId, FavoriteImage, ReadingDirection, ReadingMode,
-    ReadingProgress,
+    ReadingProgress, WindowState,
 };
 use koma_storage::{AppPaths, ConfigStore};
 
@@ -92,6 +92,7 @@ pub struct AppShell {
     pub(super) gallery: Gallery,
     pub(super) persistence: Persistence,
     pending_save: Option<Task<()>>,
+    pending_window: Option<WindowState>,
 }
 
 impl AppShell {
@@ -148,6 +149,7 @@ impl AppShell {
             gallery: Gallery::default(),
             persistence: Persistence::default(),
             pending_save: None,
+            pending_window: None,
         };
         shell.start_database(paths, cx);
         if !shell.config.library_roots.is_empty() {
@@ -160,7 +162,34 @@ impl AppShell {
         self.focus_handle.clone()
     }
 
+    // GPUI reports the restore rectangle even when maximized.
+    // Only keep the latest sample during a resize drag. Save once on clean exit.
+    pub fn remember_window(&mut self, window: &Window) {
+        // WM_MOVE also fires on minimize, before GPUI updates visibility.
+        #[cfg(windows)]
+        match ui::is_minimized(window) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("Could not read window state: {error}");
+                return;
+            }
+        }
+        let bounds = window.window_bounds();
+        let size = bounds.get_bounds().size;
+        self.pending_window = Some(WindowState {
+            width: size.width.into(),
+            height: size.height.into(),
+            maximized: matches!(bounds, gpui::WindowBounds::Maximized(_)),
+        });
+    }
+
     pub fn take_pending_saves(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        if let Some(state) = self.pending_window.take()
+            && self.config.window != Some(state)
+        {
+            self.change_config(cx, |cfg| cfg.window = Some(state));
+        }
         if let Some(manager) = &self.downloads {
             manager.pause_all();
         }

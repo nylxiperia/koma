@@ -12,7 +12,7 @@ pub mod source;
 
 pub use config::{
     AppConfig, CatalogSource, FontConfig, ReadingAxis, ReadingDirection, ReadingMode, SidebarTab,
-    ThemeMode, ThemeStyle,
+    ThemeMode, ThemeStyle, WindowState,
 };
 pub use error::{CoreError, CoreResult};
 pub use model::{

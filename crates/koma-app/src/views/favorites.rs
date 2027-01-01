@@ -135,6 +135,63 @@ pub(super) fn source_page(image: &FavoriteImage) -> Option<PageId> {
 }
 
 impl AppShell {
+    /// None means that the source cannot currently be edited. A login or
+    /// network failure must never change which store owns the comic.
+    pub(super) fn favorite_state(&self, id: &ComicId) -> Option<bool> {
+        let info = self.explore.loaded.get(&id.source_id)?;
+        if let Some(local) = &info.local_favorites {
+            return Some(local.as_ref().ok()?.iter().any(|book| &book.id == id));
+        }
+        self.can_modify_remote_favorites(&id.source_id)
+            .then(|| self.gallery.has_remote_favorite(id))
+    }
+
+    pub(super) fn toggle_favorite(&mut self, summary: &ComicSummary, cx: &mut Context<Self>) {
+        if self.explore.mutation.is_some() {
+            self.toast.show("漫画源正在保存，请稍后再试。".into(), cx);
+            return;
+        }
+        let source = &summary.id.source_id;
+        let Some(info) = self.explore.loaded.get(source) else {
+            return;
+        };
+        let Some(local) = &info.local_favorites else {
+            self.toggle_remote_favorite(summary, cx);
+            return;
+        };
+        let Ok(books) = local else { return };
+        let add = !books.iter().any(|book| book.id == summary.id);
+        let book = summary.clone();
+        self.mutate_source(
+            cx,
+            move |manager| {
+                manager.set_local_favorite(book.clone(), add, super::persistence::timestamp())?;
+                Ok(book)
+            },
+            move |shell, result, cx| match result {
+                Ok(book) => {
+                    let Some(Ok(books)) = shell
+                        .explore
+                        .loaded
+                        .get_mut(&book.id.source_id)
+                        .and_then(|info| info.local_favorites.as_mut())
+                    else {
+                        return;
+                    };
+                    if add {
+                        books.insert(0, book);
+                    } else {
+                        books.retain(|item| item.id != book.id);
+                    }
+                    shell
+                        .toast
+                        .show(if add { "已收藏" } else { "已取消收藏" }.into(), cx);
+                }
+                Err(error) => shell.toast.show(format!("更新本地收藏失败。{error}"), cx),
+            },
+        );
+    }
+
     pub(super) fn favorites_view(
         &mut self,
         palette: ThemePalette,
@@ -213,6 +270,24 @@ impl AppShell {
                     };
                 }
                 top_block = top_block.child(header_row.child(self.sync_button(palette, cx)));
+            } else if let Some(local) = &info.local_favorites {
+                top_block = top_block.child(
+                    header_row.child(
+                        div()
+                            .id("local-favorites")
+                            .debug_selector(|| "local-favorites".into())
+                            .flex()
+                            .items_center()
+                            .h(CONTROL_HEIGHT)
+                            .px(px(11.))
+                            .text_size(rems(TEXT_CONTROL))
+                            .text_color(palette.muted)
+                            .child("本地收藏"),
+                    ),
+                );
+                if let Err(error) = local {
+                    top_block = top_block.child(format!("读取本地收藏失败。{error}"));
+                }
             } else if caps.favorites {
                 let source = id.clone();
                 top_block = top_block.child(header_row).child(
@@ -246,7 +321,11 @@ impl AppShell {
             } else {
                 top_block = top_block
                     .child(header_row)
-                    .child("此漫画源不支持云端收藏。");
+                    .child(if caps.favorites_unconfirmed {
+                        "漫画源初始化未完成，暂时无法确认收藏功能。"
+                    } else {
+                        "此漫画源不支持云端收藏。"
+                    });
             }
         } else if !self.explore.loaded.is_empty() {
             top_block = top_block.child(header_row.child(self.source_picker(palette, cx)));

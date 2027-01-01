@@ -231,6 +231,14 @@ pub enum SidebarTab {
     Settings,
 }
 
+/// Normal client size in logical pixels, independent of screen position.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
 /// Persistent application settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -244,6 +252,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub active_source: Option<String>,
     pub last_tab: SidebarTab,
+    pub window: Option<WindowState>,
     pub sidebar_collapsed: bool,
     /// User-resizable expanded sidebar width in logical pixels (clamped to 136..=320).
     pub sidebar_width_px: f32,
@@ -268,6 +277,7 @@ impl Default for AppConfig {
             font: FontConfig::default(),
             default_reading_mode: ReadingMode::HorizontalPaged,
             last_tab: SidebarTab::default(),
+            window: None,
             default_reading_direction: ReadingDirection::default(),
             active_source: None,
             sidebar_collapsed: false,
@@ -294,6 +304,9 @@ impl AppConfig {
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         self.font = self.font.sanitized();
+        self.window = self.window.filter(|w| {
+            w.width.is_finite() && w.height.is_finite() && w.width > 0. && w.height > 0.
+        });
         self.active_source = self
             .active_source
             .map(|s| s.trim().to_owned())

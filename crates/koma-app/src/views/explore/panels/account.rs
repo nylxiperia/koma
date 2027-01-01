@@ -220,11 +220,13 @@ impl AppShell {
             let p_btn = p.clone();
             let id_btn = id.clone();
             box_el = box_el
-                .child(
-                    div()
-                        .text_color(palette.muted)
-                        .child("登录账号以同步云端收藏"),
-                )
+                .child(div().text_color(palette.muted).child(
+                    if info.descriptor.capabilities.favorites {
+                        "登录账号以同步云端收藏"
+                    } else {
+                        "登录账号"
+                    },
+                ))
                 .child(
                     div()
                         .flex()
@@ -269,11 +271,13 @@ impl AppShell {
                         ),
                 );
         } else if !cookie_inputs.is_empty() {
-            box_el = box_el.child(
-                div()
-                    .text_color(palette.muted)
-                    .child("使用 Cookie 登录以同步云端收藏"),
-            );
+            box_el = box_el.child(div().text_color(palette.muted).child(
+                if info.descriptor.capabilities.favorites {
+                    "使用 Cookie 登录以同步云端收藏"
+                } else {
+                    "使用 Cookie 登录"
+                },
+            ));
             for (name, field_entity) in cookie_inputs {
                 box_el = box_el.child(
                     div()
@@ -318,11 +322,13 @@ impl AppShell {
                 ),
             );
         } else {
-            box_el = box_el.child(
-                div()
-                    .text_color(palette.muted)
-                    .child("此漫画源仅支持网页端登录，暂不支持自动同步云端收藏。"),
-            );
+            box_el = box_el.child(div().text_color(palette.muted).child(
+                if info.descriptor.capabilities.favorites {
+                    "此漫画源仅支持网页端登录，暂不支持自动同步云端收藏。"
+                } else {
+                    "此漫画源仅支持网页端登录。"
+                },
+            ));
         }
         Some(box_el)
     }

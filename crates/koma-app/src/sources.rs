@@ -64,6 +64,20 @@ pub struct SourceInfo {
     pub search: Vec<SearchOptionGroup>,
     pub account: SourceAccountSpec,
     pub account_status: AccountStatus,
+    /// Absent for sources with native favorites, even when logged out or offline.
+    pub local_favorites: Option<Result<Vec<ComicSummary>, String>>,
+}
+
+fn uses_local_favorites(descriptor: &SourceDescriptor) -> bool {
+    let caps = descriptor.capabilities;
+    descriptor.kind == koma_core::SourceKind::VeneraJs
+        && descriptor.id.0 != SourceId::LOCAL
+        && !(caps.favorites_unconfirmed
+            || caps.favorites
+            || caps.favorites_modifiable
+            || caps.favorites_multi_folder
+            || caps.favorites_can_add_folder
+            || caps.favorites_can_delete_folder)
 }
 
 impl SourceManager {
@@ -126,7 +140,13 @@ impl SourceManager {
         let account = source.account_spec();
         let account_status =
             self.account_status_from_db(&descriptor.id, account.has_password_login);
+        let local_favorites = uses_local_favorites(&descriptor).then(|| {
+            self.db
+                .list_source_favorite_comics(&descriptor.id)
+                .map_err(|error| error.to_string())
+        });
         let info = SourceInfo {
+            local_favorites,
             descriptor,
             settings: source.settings_schema(),
             pages: source.explore_pages(),
@@ -401,6 +421,26 @@ impl SourceManager {
         }
         auth.context("无法清除本地登录态。")?;
         Ok((AccountStatus::default(), remote_err))
+    }
+
+    pub fn set_local_favorite(&self, mut summary: ComicSummary, add: bool, now: i64) -> Result<()> {
+        let id = &summary.id.source_id;
+        ensure!(
+            uses_local_favorites(&self.source(id)?.descriptor()),
+            "此漫画源不使用本地收藏。"
+        );
+        if add {
+            ensure!(Self::valid_summary(&summary, id), "收藏漫画来源无效。");
+            summary.cover = summary.cover.filter(reusable_location);
+            self.db.add_favorite_comic(&koma_core::FavoriteComic {
+                summary,
+                added_at_unix: now,
+                group_name: None,
+            })?;
+        } else {
+            self.db.remove_favorite_comic(&summary.id)?;
+        }
+        Ok(())
     }
 
     pub fn add_favorite_folder(&self, id: &SourceId, name: &str) -> Result<()> {

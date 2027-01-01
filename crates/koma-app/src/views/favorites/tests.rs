@@ -82,7 +82,7 @@ fn shared_source_switch_and_cloud_folder_workflow() -> anyhow::Result<()> {
                 s.history.navigate(Route::Explore);
                 s.select_source(Some(alpha.clone()), cx);
                 assert!(!s.gallery.remote.busy());
-                s.toggle_remote_favorite(&book, cx);
+                s.toggle_favorite(&book, cx);
             });
             if let Some(job) = shell.update(cx, |s, _| s.explore.mutation.take()) {
                 job.await;
@@ -296,4 +296,131 @@ fn first_sync_failure_renders_retry_and_reload_invalidates_error(cx: &mut gpui::
         assert!(s.gallery.remote_gen > generation);
         assert!(matches!(s.gallery.remote, RemoteSyncState::Idle));
     });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn local_favorites_follow_the_source_and_survive_reload(cx: &mut gpui::TestAppContext) {
+    use crate::sources::{Change, ImportOutcome, SourceManager};
+    use koma_storage::{AppPaths, ConfigStore, LibraryDb};
+
+    let Ok(dir) = tempfile::tempdir() else {
+        panic!("temp directory")
+    };
+    let paths = AppPaths::under_root(dir.path());
+    let Ok(db) = LibraryDb::open(paths.library_db(), paths.favorite_images_dir()) else {
+        panic!("library")
+    };
+    let Ok(manager) = SourceManager::new(db.clone(), &paths.sources_dir()) else {
+        panic!("sources")
+    };
+    let (shell, cx) = cx.add_window_view(|_, cx| {
+        let mut s = AppShell::new(
+            koma_core::AppConfig::default(),
+            ConfigStore::new(paths.config_file()),
+            &paths,
+            cx,
+        );
+        s.persistence.pending = None;
+        s.sources = Some(manager.clone());
+        s.history.navigate(Route::Favorites);
+        s
+    });
+    let book = |key: &str| ComicSummary {
+        id: ComicId {
+            source_id: SourceId(key.into()),
+            raw_id: "same".into(),
+        },
+        title: key.into(),
+        cover: None,
+        subtitle: None,
+        tags: vec![],
+    };
+    let mut records = vec![];
+    for (key, body) in [
+        ("alpha", ""),
+        ("beta", "account={login:()=>true}"),
+        ("readonly", "favorites={loadComics:()=>{throw 'offline'}}"),
+        (
+            "login",
+            "account={login:()=>true}; favorites={loadComics:()=>[],addOrDelFavorite:()=>{}}",
+        ),
+        ("partial", "favorites={addOrDelFavorite:()=>{}}"),
+        (
+            "dynamic",
+            "async init(){await Promise.resolve();this.favorites={loadComics:()=>[],addOrDelFavorite:()=>{}}}",
+        ),
+        (
+            "hidden",
+            "favorites={loadComics:()=>[]}; init(){this.favorites=null}",
+        ),
+    ] {
+        let path = dir.path().join(format!("{key}.js"));
+        let script = format!(
+            r#"class Demo extends ComicSource {{key="{key}";name="{key}";version="1";{body}}}"#
+        );
+        assert!(std::fs::write(&path, script).is_ok());
+        let Ok(ImportOutcome::Loaded(record, info)) =
+            manager.change(Change::Import(path), 1, &HashSet::new())
+        else {
+            panic!("import {key}")
+        };
+        let local = matches!(key, "alpha" | "beta");
+        assert_eq!(info.local_favorites.is_some(), local);
+        shell.update(cx, |s, cx| {
+            s.explore.installed.push(record.clone());
+            s.explore.loaded.insert(record.id.clone(), *info);
+            s.select_source(Some(record.id.clone()), cx);
+            let comic = book(key);
+            assert_eq!(
+                s.favorite_state(&comic.id),
+                (local || key == "dynamic").then_some(false)
+            );
+            s.toggle_favorite(&comic, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("local-favorites").is_some(), local);
+        assert_eq!(cx.debug_bounds("favorite-comic-0").is_some(), local);
+        assert_eq!(db.is_favorite_comic(&book(key).id).ok(), Some(local));
+        if local {
+            shell.read_with(cx, |s, _| {
+                assert!(!s.can_refresh_favorites());
+                assert!(matches!(s.gallery.remote, RemoteSyncState::Idle));
+                assert_eq!(s.favorite_state(&book(key).id), Some(true));
+            });
+            records.push(record);
+        } else {
+            assert!(manager.set_local_favorite(book(key), true, 1).is_err());
+        }
+    }
+    let Ok(reopened) = SourceManager::new(db.clone(), &paths.sources_dir()) else {
+        panic!("reopen")
+    };
+    for record in records {
+        let Ok(info) = reopened.restore(&record) else {
+            panic!("restore")
+        };
+        assert_eq!(info.local_favorites, Some(Ok(vec![book(&record.id.0)])));
+    }
+    shell.update(cx, |s, cx| {
+        assert_eq!(s.favorite_state(&book("local").id), None);
+        assert_eq!(s.favorite_state(&book("missing").id), None);
+        s.select_source(Some(SourceId("alpha".into())), cx);
+        s.toggle_favorite(&book("alpha"), cx);
+        s.select_source(Some(SourceId("beta".into())), cx);
+        s.toggle_favorite(&book("beta"), cx);
+        assert!(
+            s.toast
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("稍后再试"))
+        );
+    });
+    cx.run_until_parked();
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.favorite_state(&book("alpha").id), Some(false));
+        assert_eq!(s.favorite_state(&book("beta").id), Some(true));
+    });
+    assert_eq!(db.is_favorite_comic(&book("alpha").id).ok(), Some(false));
+    assert_eq!(db.is_favorite_comic(&book("beta").id).ok(), Some(true));
 }

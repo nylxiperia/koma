@@ -17,6 +17,7 @@ use gpui::{
     App, Bounds, Entity, QuitMode, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
     prelude::*, px, size,
 };
+use koma_core::WindowState;
 use koma_storage::{AppPaths, ConfigStore, StorageError};
 use views::AppShell;
 
@@ -27,6 +28,27 @@ fn main() -> ExitCode {
             eprintln!("{error:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn initial_bounds(saved: Option<WindowState>, cx: &App) -> WindowBounds {
+    let preferred = if let Some(state) = saved {
+        size(px(state.width.max(680.)), px(state.height.max(480.)))
+    } else {
+        let default = size(px(1360.), px(860.));
+        cx.primary_display().map_or(default, |display| {
+            let available = display
+                .visible_bounds()
+                .size
+                .map(|d| (d - px(32.)).max(px(1.)));
+            default.min(&available)
+        })
+    };
+    let bounds = Bounds::centered(None, preferred, cx);
+    if saved.is_some_and(|state| state.maximized) {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
     }
 }
 
@@ -61,18 +83,10 @@ fn run() -> Result<()> {
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
-            let preferred = size(px(1360.), px(860.));
-            let initial = cx.primary_display().map_or(preferred, |display| {
-                let available = display
-                    .visible_bounds()
-                    .size
-                    .map(|d| (d - px(32.)).max(px(1.)));
-                preferred.min(&available)
-            });
-            let bounds = Bounds::centered(None, initial, cx);
+            let bounds = initial_bounds(config.window, cx);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(680.), px(480.)).min(&bounds.size)),
+                window_bounds: Some(bounds),
+                window_min_size: Some(size(px(680.), px(480.)).min(&bounds.get_bounds().size)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Koma".into()),
                     appears_transparent: true,
@@ -88,6 +102,11 @@ fn run() -> Result<()> {
                     if smoke {
                         // A concurrent source restore may save config during a smoke run.
                         shell.preview_route(router::Route::Library, cx);
+                    } else {
+                        cx.observe_window_bounds(window, |shell, window, _| {
+                            shell.remember_window(window);
+                        })
+                        .detach();
                     }
                     window.focus(&shell.focus_handle(), cx);
                     shell
@@ -192,4 +211,34 @@ fn quit_on_last_window(root: Entity<AppShell>, cx: &App) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn restored_bounds_are_centered_and_fit_the_display(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        let Some(display) = cx.primary_display() else {
+            panic!("test display")
+        };
+        let area = display.visible_bounds();
+        for maximized in [false, true] {
+            let saved = WindowState {
+                width: 700.,
+                height: 500.,
+                maximized,
+            };
+            let bounds = initial_bounds(Some(saved), cx);
+            assert_eq!(matches!(bounds, WindowBounds::Maximized(_)), maximized);
+            assert_eq!(
+                bounds.get_bounds(),
+                Bounds::centered(None, size(px(700.), px(500.)), cx)
+            );
+            let oversized = WindowState {
+                width: 99999.,
+                height: 99999.,
+                maximized,
+            };
+            assert_eq!(initial_bounds(Some(oversized), cx).get_bounds(), area);
+        }
+    });
 }

@@ -20,7 +20,7 @@ Koma focuses on quiet editorial typography, GPU-accelerated rendering, and respo
   - Custom UI font selector (with live system font previews & search) and scalable typography.
 - **Smooth Reading Experience**
   - Paged and Continuous (Horizontal & Vertical) reading modes with global & per-comic **LTR / RTL** reading direction switching, topbar chapter navigation (`上一章` / `下一章`), and 3-zone paged tap navigation.
-  - Dedicated **History** tab (`历史`) preserving reading progress, titles, and covers across restarts, alongside persisted last active tab and manga source.
+  - Dedicated **History** tab (`历史`) preserving reading progress, titles, and covers across restarts, alongside persisted last active tab, manga source, window size and maximized state.
   - Independent, opaque page thumbnail sidebar with direct page jumping and decoupled scrolling.
   - Custom draggable overlay scrollbars and unified non-click-through list popovers.
   - Decodes JPEG, PNG, WebP, GIF, BMP, AVIF, and JPEG XL (`.jxl`) natively, plus local folders, `.zip`/`.cbz`, and `.7z`/`.cb7` archives.
@@ -28,6 +28,7 @@ Koma focuses on quiet editorial typography, GPU-accelerated rendering, and respo
   - Embedded QuickJS (`rquickjs`) runtime with OXC AST transforms for Venera-compatible comic source scripts.
   - Multi-repository catalog browser (user-added remote catalogs and local `.js` imports) with drag-and-drop source ordering and provenance verification.
   - Account login/logout with **Windows DPAPI** credential encryption at rest, cloud favorites synchronization (including multi-folder creation, selection, and deletion), and offline chapter downloads.
+  - Per-source local favorites for scripts without native favorites. Sources with cloud favorites keep using their own accounts and folders.
   - Standalone favorite-page gallery saved directly as readable local image files.
 - **Fast Two-Layer Caching, Resilient Networking & Priority Scheduling**
   - L1 `moka` decoded RAM cache + L2 lock-free `papaya`-indexed SQLite/BLAKE3 disk cache (default 1 GiB LRU, batched write-behind actor), plus TTL metadata caching with single-flight coalescing.

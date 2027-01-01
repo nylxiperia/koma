@@ -68,16 +68,16 @@ impl DetailCache {
 
 impl ContextMenu {
     pub(super) fn favorite_comic(self, shell: &AppShell, summary: ComicSummary) -> Self {
-        if !shell.can_modify_remote_favorites(&summary.id.source_id) {
+        let Some(favorite) = shell.favorite_state(&summary.id) else {
             return self;
-        }
-        let label = if shell.gallery.has_remote_favorite(&summary.id) {
+        };
+        let label = if favorite {
             "取消收藏"
         } else {
             "收藏漫画"
         };
         self.item(label, move |shell, _, cx| {
-            shell.toggle_remote_favorite(&summary, cx);
+            shell.toggle_favorite(&summary, cx);
         })
     }
 
@@ -295,7 +295,7 @@ impl AppShell {
         };
         let last = self.last_chapter();
         let progress = last.filter(|chapter| chapter.group.as_deref() == selected);
-        let favorite = self.gallery.has_remote_favorite(id);
+        let favorite = self.favorite_state(id);
         let label = if progress.is_some() {
             "继续阅读"
         } else {
@@ -313,7 +313,7 @@ impl AppShell {
             })
         });
         let toggle = detail.summary.clone();
-        let favorite_label = if favorite { "已收藏" } else { "收藏" };
+
         let actions = pages::header_row()
             .max_w_full()
             .text_size(rems(TEXT_CONTROL))
@@ -334,26 +334,24 @@ impl AppShell {
                 .px(px(12.))
                 .child(label),
             )
-            .when(
-                online && self.can_modify_remote_favorites(&id.source_id),
-                |el| {
-                    el.child(
-                        button(
-                            "favorite",
-                            favorite_label,
-                            palette,
-                            true,
-                            cx.listener(move |shell, _, _, cx| {
-                                shell.toggle_remote_favorite(&toggle, cx);
-                            }),
-                        )
-                        .h(CONTROL_HEIGHT)
-                        .px(px(12.))
-                        .aria_selected(favorite)
-                        .child(favorite_label),
+            .when_some(favorite, |el, favorite| {
+                let favorite_label = if favorite { "已收藏" } else { "收藏" };
+                el.child(
+                    button(
+                        "favorite",
+                        favorite_label,
+                        palette,
+                        true,
+                        cx.listener(move |shell, _, _, cx| {
+                            shell.toggle_favorite(&toggle, cx);
+                        }),
                     )
-                },
-            )
+                    .h(CONTROL_HEIGHT)
+                    .px(px(12.))
+                    .aria_selected(favorite)
+                    .child(favorite_label),
+                )
+            })
             .when(online, |el| {
                 el.child(
                     button(

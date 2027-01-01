@@ -30,6 +30,9 @@ pub struct SourceCapabilities {
     pub account_webview: bool,
     #[serde(default)]
     pub favorites: bool,
+    /// An interrupted init may have prevented registration of native favorites.
+    #[serde(default)]
+    pub favorites_unconfirmed: bool,
     #[serde(default)]
     pub favorites_multi_folder: bool,
     #[serde(default)]

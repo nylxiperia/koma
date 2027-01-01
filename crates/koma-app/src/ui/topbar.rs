@@ -210,20 +210,31 @@ fn toggle_zoom(window: &mut Window) {
 }
 
 #[cfg(windows)]
-#[allow(unsafe_code)]
-fn restore_window(window: &Window) -> anyhow::Result<()> {
+fn window_handle(window: &Window) -> anyhow::Result<windows::Win32::Foundation::HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync},
-    };
-
     let handle =
         HasWindowHandle::window_handle(window).map_err(|error| anyhow::anyhow!("{error}"))?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         anyhow::bail!("Expected a Win32 window");
     };
+    Ok(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn is_minimized(window: &Window) -> anyhow::Result<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    let hwnd = window_handle(window)?;
     // SAFETY: The borrowed GPUI window owns this live HWND for the call.
-    unsafe { ShowWindowAsync(HWND(handle.hwnd.get() as *mut _), SW_RESTORE).ok()? };
+    Ok(unsafe { IsIconic(hwnd) }.as_bool())
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn restore_window(window: &Window) -> anyhow::Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindowAsync};
+    let hwnd = window_handle(window)?;
+    // SAFETY: The borrowed GPUI window owns this live HWND for the call.
+    unsafe { ShowWindowAsync(hwnd, SW_RESTORE).ok()? };
     Ok(())
 }

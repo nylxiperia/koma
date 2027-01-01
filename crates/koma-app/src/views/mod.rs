@@ -28,6 +28,7 @@ fn test_source(id: &koma_core::SourceId) -> crate::sources::SourceInfo {
             kind: SourceKind::VeneraJs,
             capabilities: koma_core::SourceCapabilities::default(),
         },
+        local_favorites: None,
         settings: vec![],
         pages: vec![],
         search: vec![],

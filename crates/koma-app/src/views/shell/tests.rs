@@ -164,7 +164,7 @@ fn list_backdrops_absorb_outside_clicks(cx: &mut gpui::TestAppContext) {
 }
 
 #[test]
-fn restart_restores_only_last_sidebar_tab() -> anyhow::Result<()> {
+fn restart_restores_window_and_only_top_level_navigation() -> anyhow::Result<()> {
     use koma_core::SidebarTab;
     let root = tempfile::tempdir()?;
     let paths = AppPaths::under_root(root.path());
@@ -198,6 +198,11 @@ fn restart_restores_only_last_sidebar_tab() -> anyhow::Result<()> {
                 source_id: SourceId("demo".into()),
                 raw_id: "book".into(),
             };
+            let state = WindowState {
+                width: 930.,
+                height: 610.,
+                maximized: true,
+            };
             let save = shell.update(cx, |s, cx| {
                 s.history.navigate(Route::Downloads);
                 s.remember_sidebar_tab(cx);
@@ -209,16 +214,16 @@ fn restart_restores_only_last_sidebar_tab() -> anyhow::Result<()> {
                     chapter_id: ChapterId("1".into()),
                 });
                 s.remember_sidebar_tab(cx);
-                s.pending_save.take()
+                s.pending_window = Some(state);
+                s.take_pending_saves(cx)
             });
-            if let Some(save) = save {
-                save.await;
-            }
+            save.await;
             shell.update(cx, AppShell::close_services).await;
             drop(shell);
             let Ok(saved) = store.load() else {
                 panic!("missing config")
             };
+            assert_eq!(saved.window, Some(state));
             assert_eq!(saved.last_tab, SidebarTab::Favorites);
             let restored = cx.update(|cx| cx.new(|cx| AppShell::new(saved, store, &paths, cx)));
             if let Some(start) = restored.update(cx, |s, _| s.persistence.pending.take()) {

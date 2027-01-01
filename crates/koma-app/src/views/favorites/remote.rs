@@ -560,12 +560,19 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let is_remote = self.can_refresh_favorites();
-        let items = self
-            .gallery
-            .remote
-            .page()
-            .filter(|_| is_remote)
-            .map_or(&[][..], |p| p.items.as_slice());
+        let local = self
+            .explore
+            .info()
+            .and_then(|info| info.local_favorites.as_ref())
+            .and_then(|result| result.as_deref().ok());
+        let items = if is_remote {
+            self.gallery
+                .remote
+                .page()
+                .map_or(&[][..], |p| p.items.as_slice())
+        } else {
+            local.unwrap_or_default()
+        };
 
         let (line, card_height) = card_metrics(self.config.font.base_size_px);
         let layout = &self.gallery.comics;
@@ -591,6 +598,7 @@ impl AppShell {
                     shell.open_comic(id.clone(), OpenTarget::Detail, window, cx);
                 }),
             )
+            .debug_selector(move || format!("favorite-comic-{i}"))
             .context_menu(cx, move |shell, position| {
                 let id = &target.id;
                 let browse = id.clone();
@@ -656,10 +664,9 @@ impl AppShell {
                     .child("正在同步收藏…"),
             );
         }
-        if is_remote
-            && !self.gallery.remote.busy()
-            && items.is_empty()
-            && matches!(self.gallery.remote, RemoteSyncState::Ready(_))
+        if items.is_empty()
+            && (local.is_some()
+                || (is_remote && matches!(self.gallery.remote, RemoteSyncState::Ready(_))))
         {
             column = column.child(
                 div()

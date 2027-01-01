@@ -1,5 +1,5 @@
 ((SourceStateError, sendMessage, __buffer, __modify, race) => (joinLogin) => {
-let __koma_source;
+let __koma_source, __declaredCapabilities;
 
 // Normalize ordered Maps and objects before crossing the JSON boundary.
 function __entries(value) {
@@ -42,6 +42,16 @@ function __setting([key, spec]) {
     };
 }
 
+function __favoriteCapabilities(fav) {
+    return {
+        favorites: typeof fav?.loadComics === "function" || typeof fav?.loadNext === "function",
+        favorites_multi_folder: !!fav?.multiFolder,
+        favorites_can_add_folder: typeof fav?.addFolder === "function",
+        favorites_can_delete_folder: typeof fav?.deleteFolder === "function",
+        favorites_modifiable: typeof fav?.addOrDelFavorite === "function",
+    };
+}
+
 function __metadata(s) {
     __koma_source = s;
     ComicSource.sources[s.key] = s;
@@ -53,29 +63,24 @@ function __metadata(s) {
         !hasPasswordLogin &&
         cookieFields.length > 0 &&
         typeof s.account?.loginWithCookies?.validate === "function";
+    __declaredCapabilities = {
+        explore: !!s.explore?.length,
+        latest: typeof s.latest?.load === "function" || typeof s.latest?.loadNext === "function",
+        categories: !!s.category,
+        search: !!s.search,
+        downloadable: !!s.comic?.loadEp,
+        account_login: hasPasswordLogin,
+        account_cookies: hasCookieLogin,
+        account_webview: !!s.account?.loginWithWebview,
+        ...__favoriteCapabilities(s.favorites),
+    };
     return {
         descriptor: {
             id: s.key,
             name: s.name,
             version: String(s.version),
             kind: "venera_js",
-            capabilities: {
-                explore: !!s.explore?.length,
-                latest: typeof s.latest?.load === "function" || typeof s.latest?.loadNext === "function",
-                categories: !!s.category,
-                search: !!s.search,
-                downloadable: !!s.comic?.loadEp,
-                account_login: hasPasswordLogin,
-                account_cookies: hasCookieLogin,
-                account_webview: !!s.account?.loginWithWebview,
-                favorites:
-                    typeof s.favorites?.loadComics === "function" ||
-                    typeof s.favorites?.loadNext === "function",
-                favorites_multi_folder: !!s.favorites?.multiFolder,
-                favorites_can_add_folder: typeof s.favorites?.addFolder === "function",
-                favorites_can_delete_folder: typeof s.favorites?.deleteFolder === "function",
-                favorites_modifiable: typeof s.favorites?.addOrDelFavorite === "function",
-            },
+            capabilities: __declaredCapabilities,
         },
         settings: __entries(s.settings).map(__setting),
         explore: (s.explore ?? []).map(({ title, type }, index) => ({ index, title, kind: type })),
@@ -98,8 +103,10 @@ function __metadata(s) {
 
 async function __initialize(s, strict) {
     const key = s.key;
+    let initialized = false;
     try {
         await s.init?.();
+        initialized = true;
         if (
             typeof s.account?.login !== "function" &&
             typeof s.account?.loginWithCookies?.validate === "function"
@@ -117,6 +124,14 @@ async function __initialize(s, strict) {
         console.warn("init", e);
     }
     if (s.key !== key) throw new Error("source key changed during init");
+    // Some scripts install favorites during init. Never turn a previously
+    // declared cloud feature into local storage when login or setup fails.
+    const capabilities = { ...__declaredCapabilities, favorites_unconfirmed: !initialized };
+    const current = __favoriteCapabilities(s.favorites);
+    for (const name of Object.keys(current)) {
+        capabilities[name] ||= current[name];
+    }
+    return capabilities;
 }
 
 function __clear_all_cookies() {
@@ -391,8 +406,7 @@ async function __koma_call(op, args, cancelled) {
     const s = __koma_source;
     switch (op) {
         case "initialize":
-            await __initialize(s, args[0]);
-            return null;
+            return __initialize(s, args[0]);
         case "explore":
             return __explore(...args);
         case "catalog":

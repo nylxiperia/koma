@@ -259,12 +259,19 @@ impl VeneraSource {
             })?;
         // Setup and init share a single budget. Until both finish, dropping tx
         // closes the worker without blocking the caller on a slow script.
-        let metadata = timeout_at(deadline, loaded)
+        let mut metadata = timeout_at(deadline, loaded)
             .await
             .map_err(|_| SourceJsError::Timeout("load_from_script"))?
             .map_err(|_| SourceJsError::Stopped)??;
         if let Some(strict) = strict_init {
-            send_request(&tx, "initialize", json!([strict]), deadline).await?;
+            let Reply::Json(capabilities) =
+                send_request(&tx, "initialize", json!([strict]), deadline).await?
+            else {
+                return Err(SourceJsError::Invalid(
+                    "expected source capabilities".into(),
+                ));
+            };
+            metadata.descriptor.capabilities = serde_json::from_value(capabilities)?;
         }
         let worker = Arc::new(Worker {
             operation_timeout,

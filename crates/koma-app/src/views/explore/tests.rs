@@ -93,6 +93,7 @@ fn startup_isolates_broken_sources_and_resumes_a_remote_favorite() -> anyhow::Re
                 assert_eq!(s.config.active_source.as_deref(), Some("demo"));
                 assert_eq!(s.refresh_generation(), Some(0));
                 assert!(!s.gallery.has_remote_favorite(&id));
+                assert_eq!(s.favorite_state(&id), Some(true));
                 s.fetch_feed(true, cx);
                 s.explore.browser.pending.take()
             });

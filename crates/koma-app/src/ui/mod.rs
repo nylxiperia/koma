@@ -19,6 +19,8 @@ use crate::theme::{TEXT_CONTROL, ThemePalette};
 pub use context_menu::{ContextMenu, ContextMenuExt};
 pub use scrollbar::{scrollbar, scrollbar_on_axis, uniform_scrollbar};
 pub use sidebar::{SidebarDrag, divider, sidebar};
+#[cfg(windows)]
+pub(crate) use topbar::is_minimized;
 #[cfg(test)]
 pub(crate) use topbar::refresh_button;
 pub use topbar::topbar;
