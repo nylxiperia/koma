@@ -95,4 +95,4 @@ Koma is a reader client and does not bundle, host, or distribute any copyrighted
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [GNU General Public License v3.0 or later](LICENSE) (`GPL-3.0-or-later`). Releases up to `v0.3.4` remain available under the MIT License.
