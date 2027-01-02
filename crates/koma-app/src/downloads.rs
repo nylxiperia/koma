@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Result, ensure};
 use koma_core::{
     Chapter, ChapterId, ComicDetail, ComicId, ComicSummary, DownloadStatus as Status, DownloadTask,
-    PageLocation, PageRef, SourceId,
+    PageLocation, PageRef,
 };
 use koma_storage::{
     LibraryDb,
@@ -385,9 +385,6 @@ impl DownloadManager {
         comic: &ComicSummary,
         chapters: impl IntoIterator<Item = &'a Chapter>,
     ) {
-        if comic.id.source_id.0 == SourceId::LOCAL {
-            return;
-        }
         self.send(Command::Enqueue(
             comic.id.clone(),
             comic.title.clone(),

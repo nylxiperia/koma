@@ -61,18 +61,12 @@ impl AppShell {
             .iter()
             .filter_map(|id| self.reading_progress.get(id))
             .map(|row| {
-                let local = self.library.find(&row.comic_id);
                 let title = row
                     .comic_title
                     .as_deref()
                     .filter(|t| !t.trim().is_empty())
-                    .or_else(|| local.map(|c| c.title.as_str()))
                     .unwrap_or(&row.comic_id.raw_id);
-                let cover = row
-                    .cover
-                    .as_ref()
-                    .or_else(|| local.and_then(|c| c.cover.as_ref()));
-                (row, title, cover)
+                (row, title, row.cover.as_ref())
             })
             .collect();
         let locations = cards
@@ -82,7 +76,7 @@ impl AppShell {
                 PageLocation::RemoteUrl { source_id, .. } => {
                     !self.explore.restoring.contains(source_id)
                 }
-                _ => true,
+                PageLocation::LocalFile { .. } => true,
             })
             .collect::<Vec<_>>();
         self.media.thumbnails(&locations, window, cx);

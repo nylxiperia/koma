@@ -30,6 +30,7 @@ use crate::{
 };
 
 const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(45);
+const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 fn validate_id(id: &SourceId) -> SourceJsResult<()> {
     let key = &id.0;
@@ -222,10 +223,13 @@ impl VeneraSource {
         let (shutdown, closed) = watch::channel(());
         let thread = thread::Builder::new()
             .name("koma-venera".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(WORKER_STACK_SIZE)
             .spawn(move || {
                 let setup = || -> SourceJsResult<_> {
-                    let rt = Builder::new_current_thread().enable_all().build()?;
+                    let rt = Builder::new_current_thread()
+                        .thread_stack_size(WORKER_STACK_SIZE)
+                        .enable_all()
+                        .build()?;
                     let budget = Budget::new(deadline, closed);
                     let context = budget.context(256 * 1024 * 1024)?;
                     if let Some(installed) = &state {

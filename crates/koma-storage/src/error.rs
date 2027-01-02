@@ -31,15 +31,6 @@ pub enum StorageError {
     #[error("invalid favorite image: {0}")]
     InvalidFavoriteImage(String),
 
-    #[error("failed to read archive {path}: {message}")]
-    Archive { path: PathBuf, message: String },
-
-    #[error("invalid or empty local comic: {0}")]
-    InvalidComic(String),
-
-    #[error("invalid or empty local chapter: {0}")]
-    InvalidChapter(String),
-
     #[error("the local page reader cannot load remote URLs")]
     UnsupportedLocation,
 

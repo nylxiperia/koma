@@ -170,6 +170,10 @@ impl ReaderView {
         self.state.mode()
     }
 
+    pub(super) fn cancel_drag(&mut self) -> bool {
+        std::mem::take(&mut self.scrubber_dragging)
+    }
+
     pub(super) fn set_mode(&mut self, mode: ReadingMode) {
         if mode != self.state.mode() {
             self.state.set_mode(mode);
@@ -226,6 +230,7 @@ impl ReaderView {
 
     fn command(&mut self, command: Command) {
         let before = self.state.current_page();
+        let before_zoom = self.state.zoom();
         match command {
             Command::Next => {
                 self.state.next_page();
@@ -240,7 +245,11 @@ impl ReaderView {
             Command::Reset => self.state.reset_zoom(),
             Command::SetZoom(zoom) => self.state.set_zoom(zoom),
         }
-        if before != self.state.current_page() || matches!(command, Command::First | Command::Last)
+        let paged_zoom_changed = !self.state.mode().is_continuous()
+            && (self.state.zoom() - before_zoom).abs() > f32::EPSILON;
+        if before != self.state.current_page()
+            || matches!(command, Command::First | Command::Last)
+            || paged_zoom_changed
         {
             self.anchor_current();
         }

@@ -11,7 +11,7 @@ use crate::{
     },
 };
 use gpui::{Div, ScrollStrategy, Window, div, prelude::*, px, rems, uniform_list};
-use koma_core::{Chapter, ChapterId, ComicDetail, ComicId, ComicSummary, SourceId};
+use koma_core::{Chapter, ChapterId, ComicDetail, ComicId, ComicSummary};
 #[cfg(test)]
 pub(super) use loader::OpenState;
 use loader::chapter_route;
@@ -79,13 +79,6 @@ impl ContextMenu {
         self.item(label, move |shell, _, cx| {
             shell.toggle_favorite(&summary, cx);
         })
-    }
-
-    pub(super) fn reveal_comic(self, comic: ComicId) -> Self {
-        if comic.source_id != koma_core::SourceId::local() {
-            return self;
-        }
-        self.reveal_file(comic.raw_id)
     }
 
     pub(super) fn reveal_file(self, raw: String) -> Self {
@@ -305,13 +298,6 @@ impl AppShell {
             .map(|chapter| &chapter.id)
             .or_else(|| indices.first().map(|&i| &detail.chapters[i].id))
             .map(|chapter| chapter_route(id, chapter));
-        let online = id.source_id.0 != SourceId::LOCAL;
-        let viewport = viewport.when(!online, |el| {
-            let comic = id.clone();
-            el.context_menu(cx, move |_, position| {
-                ContextMenu::new(position).reveal_comic(comic.clone())
-            })
-        });
         let toggle = detail.summary.clone();
 
         let actions = pages::header_row()
@@ -352,33 +338,30 @@ impl AppShell {
                     .child(favorite_label),
                 )
             })
-            .when(online, |el| {
-                el.child(
-                    button(
-                        "download-all",
-                        "下载全部",
-                        palette,
-                        self.downloads.is_some() && !indices.is_empty(),
-                        cx.listener(|shell, _, _, _| {
-                            if let (Some(manager), Some(detail)) = (&shell.downloads, &shell.detail)
-                            {
-                                let groups = chapter_groups(&detail.chapters);
-                                let selected = groups.get(shell.chapter_group).copied().flatten();
-                                manager.enqueue_chapters(
-                                    &detail.summary,
-                                    detail
-                                        .chapters
-                                        .iter()
-                                        .filter(|c| c.group.as_deref() == selected),
-                                );
-                            }
-                        }),
-                    )
-                    .h(CONTROL_HEIGHT)
-                    .px(px(12.))
-                    .child("下载全部"),
+            .child(
+                button(
+                    "download-all",
+                    "下载全部",
+                    palette,
+                    self.downloads.is_some() && !indices.is_empty(),
+                    cx.listener(|shell, _, _, _| {
+                        if let (Some(manager), Some(detail)) = (&shell.downloads, &shell.detail) {
+                            let groups = chapter_groups(&detail.chapters);
+                            let selected = groups.get(shell.chapter_group).copied().flatten();
+                            manager.enqueue_chapters(
+                                &detail.summary,
+                                detail
+                                    .chapters
+                                    .iter()
+                                    .filter(|c| c.group.as_deref() == selected),
+                            );
+                        }
+                    }),
                 )
-            });
+                .h(CONTROL_HEIGHT)
+                .px(px(12.))
+                .child("下载全部"),
+            );
         let summary = div()
             .flex()
             .items_center()
@@ -556,12 +539,10 @@ impl AppShell {
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let online = detail.summary.id.source_id.0 != SourceId::LOCAL;
-        let downloaded = !online
-            || self
-                .downloads
-                .as_ref()
-                .is_some_and(|m| m.is_downloaded(&detail.summary.id, &chapter.id));
+        let downloaded = self
+            .downloads
+            .as_ref()
+            .is_some_and(|m| m.is_downloaded(&detail.summary.id, &chapter.id));
         let progress = self.reading_progress.get(&detail.summary.id);
         let route = chapter_route(&detail.summary.id, &chapter.id);
         let chapter_id = chapter.id.clone();
@@ -580,9 +561,6 @@ impl AppShell {
             };
             let comic = &detail.summary.id;
             let menu = ContextMenu::new(position);
-            if !online {
-                return menu;
-            }
             if let Some(task) = shell
                 .downloads
                 .as_ref()
@@ -629,7 +607,7 @@ impl AppShell {
                     },
                 ),
         )
-        .when(online && downloaded, |el| {
+        .when(downloaded, |el| {
             el.child(
                 div()
                     .flex_none()

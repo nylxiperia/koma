@@ -10,7 +10,15 @@ mod theme;
 mod ui;
 mod views;
 
-use std::{cell::Cell, io, process::ExitCode, rc::Rc};
+use std::{
+    cell::Cell,
+    fs::OpenOptions,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    rc::Rc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Result, anyhow};
 use gpui::{
@@ -21,11 +29,85 @@ use koma_core::WindowState;
 use koma_storage::{AppPaths, ConfigStore, StorageError};
 use views::AppShell;
 
+const MAX_DIAGNOSTIC_LOG_BYTES: u64 = 64 * 1024;
+
+fn diagnostic_log_path(paths: &AppPaths) -> PathBuf {
+    paths.data_dir.join("koma.log")
+}
+
+fn append_diagnostic_log(path: &Path, kind: &str, message: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let truncate = std::fs::metadata(path).is_ok_and(|meta| meta.len() >= MAX_DIAGNOSTIC_LOG_BYTES);
+    let mut options = OpenOptions::new();
+    options.create(true).write(true);
+    if truncate {
+        options.truncate(true);
+    } else {
+        options.append(true);
+    }
+    if let Ok(mut file) = options.open(path) {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = writeln!(file, "[{secs}] {kind}: {message}");
+    }
+}
+
+fn install_panic_hook(log_path: PathBuf) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info.location().map_or_else(
+            || "<unknown>".to_owned(),
+            |loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()),
+        );
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        append_diagnostic_log(&log_path, "PANIC", &format!("{location}: {payload}"));
+        previous(info);
+    }));
+}
+
+#[cfg(all(windows, not(debug_assertions)))]
+#[allow(unsafe_code)]
+fn show_startup_error(message: &str) {
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+        core::PCWSTR,
+    };
+    let title: Vec<u16> = "Koma 启动失败\0".encode_utf16().collect();
+    let body: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `title` and `body` are valid NUL-terminated UTF-16 buffers alive across the call.
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR::from_raw(body.as_ptr()),
+            PCWSTR::from_raw(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 fn main() -> ExitCode {
-    match run() {
+    let smoke = std::env::args_os().skip(1).any(|arg| arg == "--smoke");
+    match run(smoke) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error:#}");
+            let formatted = format!("{error:#}");
+            if let Ok(paths) = AppPaths::discover() {
+                append_diagnostic_log(&diagnostic_log_path(&paths), "STARTUP_ERROR", &formatted);
+            }
+            eprintln!("{formatted}");
+            #[cfg(all(windows, not(debug_assertions)))]
+            if !smoke {
+                show_startup_error(&formatted);
+            }
             ExitCode::FAILURE
         }
     }
@@ -52,8 +134,7 @@ fn initial_bounds(saved: Option<WindowState>, cx: &App) -> WindowBounds {
     }
 }
 
-fn run() -> Result<()> {
-    let smoke = std::env::args_os().skip(1).any(|arg| arg == "--smoke");
+fn run(smoke: bool) -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let screenshots = if smoke && args.any(|arg| arg == "--screenshot") {
         let path = std::path::PathBuf::from(
@@ -66,15 +147,16 @@ fn run() -> Result<()> {
         None
     };
     let paths = AppPaths::discover()?;
-    let process_lock = paths.lock_data_root().map_err(|error| match &error {
-        StorageError::Io { path, source } if source.kind() == io::ErrorKind::WouldBlock => {
-            anyhow!(
-                "另一个 Koma 实例正在使用当前数据目录（{}），请关闭已有实例后再试。",
-                path.display()
-            )
+    let process_lock = match paths.lock_data_root() {
+        Ok(lock) => lock,
+        // Disallow multiple instances silently: if another Koma instance already
+        // holds the data-root lock, exit immediately without UI or error output.
+        Err(StorageError::Io { source, .. }) if source.kind() == io::ErrorKind::WouldBlock => {
+            return Ok(());
         }
-        _ => anyhow!("无法锁定 Koma 数据目录：{error}"),
-    })?;
+        Err(error) => return Err(anyhow!("无法锁定 Koma 数据目录：{error}")),
+    };
+    install_panic_hook(diagnostic_log_path(&paths));
     let store = ConfigStore::new(paths.config_file());
     let config = store.load()?;
     let result = Rc::new(Cell::new(None));
@@ -101,7 +183,7 @@ fn run() -> Result<()> {
                     let mut shell = AppShell::new(config, store, &paths, cx);
                     if smoke {
                         // A concurrent source restore may save config during a smoke run.
-                        shell.preview_route(router::Route::Library, cx);
+                        shell.preview_route(router::Route::Explore, cx);
                     } else {
                         cx.observe_window_bounds(window, |shell, window, _| {
                             shell.remember_window(window);
@@ -153,7 +235,7 @@ fn smoke_frame(
             #[cfg(windows)]
             let capture = screenshot::save(
                 window,
-                &dir.join(["01-library.png", "02-downloads.png", "03-settings.png"][step]),
+                &dir.join(["01-explore.png", "02-downloads.png", "03-settings.png"][step]),
             );
             #[cfg(not(windows))]
             let capture: Result<()> =

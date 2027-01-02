@@ -152,7 +152,7 @@ impl AppShell {
                 .explore
                 .installed
                 .iter()
-                .filter(|r| r.id != SourceId::local() && self.explore.loaded.contains_key(&r.id))
+                .filter(|r| self.explore.loaded.contains_key(&r.id))
                 .map(|r| (Choice::Source(Some(r.id.clone())), r.name.clone()))
                 .collect(),
             Choice::Folder(source, _) => self

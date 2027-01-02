@@ -71,7 +71,6 @@ pub struct SourceInfo {
 fn uses_local_favorites(descriptor: &SourceDescriptor) -> bool {
     let caps = descriptor.capabilities;
     descriptor.kind == koma_core::SourceKind::VeneraJs
-        && descriptor.id.0 != SourceId::LOCAL
         && !(caps.favorites_unconfirmed
             || caps.favorites
             || caps.favorites_modifiable

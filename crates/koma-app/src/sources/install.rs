@@ -151,7 +151,6 @@ pub(super) fn script_filename(key: &str) -> Result<String> {
     ensure!(
         !key.is_empty()
             && key.len() <= 200
-            && !key.eq_ignore_ascii_case(SourceId::LOCAL)
             && !key.starts_with('.')
             && !key.ends_with('.')
             && !key.contains("..")

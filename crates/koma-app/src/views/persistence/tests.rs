@@ -8,7 +8,7 @@ fn progress(book: &str, page_index: usize) -> ReadingProgress {
         cover: None,
         total_pages: None,
         comic_id: ComicId {
-            source_id: SourceId::local(),
+            source_id: SourceId("demo".into()),
             raw_id: book.into(),
         },
         chapter_id: ChapterId("chapter".into()),
@@ -86,6 +86,68 @@ fn exercise_pending_history(cx: &mut gpui::TestAppContext) -> anyhow::Result<()>
     Ok(())
 }
 
+fn seed_offline_chapter(
+    paths: &AppPaths,
+    db: &LibraryDb,
+    comic_id: &ComicId,
+    comic_title: &str,
+    chapter_id: &str,
+    order: usize,
+    page_count: usize,
+) -> anyhow::Result<()> {
+    use koma_core::{Chapter, DownloadStatus, DownloadTask, PageRef};
+    use koma_storage::downloads::DownloadStore;
+
+    let mut png = Vec::new();
+    image::RgbaImage::new(4, 6)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    let store = DownloadStore::open(&paths.downloads_dir())?;
+    let chapter = Chapter {
+        id: ChapterId(chapter_id.into()),
+        title: chapter_id.into(),
+        group: None,
+        order,
+        page_count: Some(page_count),
+    };
+    let mut task = DownloadTask {
+        comic_id: comic_id.clone(),
+        chapter_id: chapter.id.clone(),
+        comic_title: comic_title.into(),
+        chapter_title: chapter.title.clone(),
+        total_pages: page_count,
+        completed_pages: 0,
+        status: DownloadStatus::Queued,
+        local_dir: String::new(),
+        error: None,
+        updated_at_unix: 1,
+    };
+    task.local_dir = store
+        .chapter_dir(&task.comic_id, &task.chapter_id)
+        .to_string_lossy()
+        .into_owned();
+    store.record_chapter(&task, &chapter)?;
+    let pages: Vec<PageRef> = (0..page_count)
+        .map(|index| PageRef {
+            index,
+            location: PageLocation::RemoteUrl {
+                source_id: comic_id.source_id.clone(),
+                url: format!("https://example.invalid/{chapter_id}/{index}.png"),
+            },
+            width: None,
+            height: None,
+        })
+        .collect();
+    let mut files = store.prepare(&mut task, &pages)?;
+    for index in 0..page_count {
+        store.save_page(&task, &mut files, index, &png)?;
+    }
+    assert!(files.is_completed());
+    task.completed_pages = page_count;
+    task.status = DownloadStatus::Completed;
+    db.upsert_download_task(&task)?;
+    Ok(())
+}
+
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn history_opens_detail_and_resumes_with_manual_chapter_navigation(cx: &mut gpui::TestAppContext) {
@@ -96,7 +158,7 @@ fn history_opens_detail_and_resumes_with_manual_chapter_navigation(cx: &mut gpui
 
 #[cfg(debug_assertions)]
 fn exercise_history(cx: &mut gpui::TestAppContext) -> anyhow::Result<()> {
-    use crate::{router::Route, views::dialogs::Dialog};
+    use crate::{downloads::DownloadManager, router::Route, views::dialogs::Dialog};
     use anyhow::Context as _;
     use gpui::{Modifiers, point, px};
     use koma_core::{AppConfig, SidebarTab};
@@ -105,18 +167,19 @@ fn exercise_history(cx: &mut gpui::TestAppContext) -> anyhow::Result<()> {
     let paths = AppPaths::under_root(root.path());
     paths.ensure_all()?;
     let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
-    let book = root.path().join("Book");
-    for (chapter, count) in [("A", 3), ("B", 2), ("C", 1)] {
-        let folder = book.join(chapter);
-        std::fs::create_dir_all(&folder)?;
-        for n in 0..count {
-            image::RgbaImage::new(4, 6).save(folder.join(format!("{n}.png")))?;
-        }
-    }
-    let mut row = progress(&book.to_string_lossy(), 2);
+    let mut row = progress("book", 2);
     row.chapter_id = ChapterId("A".into());
-    db.upsert_reading_progress(&row)?;
+    row.comic_title = Some("Book".into());
+    row.cover = Some(PageLocation::RemoteUrl {
+        source_id: row.comic_id.source_id.clone(),
+        url: "https://example.invalid/book/cover.png".into(),
+    });
     let id = row.comic_id.clone();
+    for (order, (chapter, count)) in [("A", 3), ("B", 2), ("C", 1)].into_iter().enumerate() {
+        seed_offline_chapter(&paths, &db, &id, "Book", chapter, order, count)?;
+    }
+    db.upsert_reading_progress(&row)?;
+    let started = DownloadManager::start(db.clone(), &paths.downloads_dir(), None)?;
     let (shell, cx) = cx.add_window_view(|window, cx| {
         let config = AppConfig {
             last_tab: SidebarTab::History,
@@ -126,6 +189,8 @@ fn exercise_history(cx: &mut gpui::TestAppContext) -> anyhow::Result<()> {
         shell.persistence.pending = None;
         shell.persistence.snapshot_state = SnapshotState::Ready;
         assert!(shell.persistence.db.set(Ok(db.clone())).is_ok());
+        shell.downloads = Some(started.manager);
+        shell.persistence.download_worker = Some(started.worker);
         shell.reading_progress.insert(id.clone(), row);
         window.focus(&shell.focus_handle(), cx);
         shell
@@ -399,7 +464,7 @@ fn earlier_completion_cannot_clear_newer_position() {
 }
 
 #[test]
-fn early_local_browse_during_snapshot_loading_preserves_saved_page_50() -> anyhow::Result<()> {
+fn early_offline_browse_during_snapshot_loading_preserves_saved_page_50() -> anyhow::Result<()> {
     use crate::views::detail::OpenTarget;
     use koma_core::AppConfig;
     use koma_storage::ConfigStore;
@@ -407,19 +472,11 @@ fn early_local_browse_during_snapshot_loading_preserves_saved_page_50() -> anyho
     let root = tempfile::tempdir()?;
     let paths = AppPaths::under_root(root.path());
     paths.ensure_all()?;
-    let book = root.path().join("SingleChapterBook");
-    let chapter_dir = book.join("chapter");
-    std::fs::create_dir_all(&chapter_dir)?;
-    let first_page = chapter_dir.join("000.png");
-    image::RgbaImage::new(2, 2).save(&first_page)?;
-    for i in 1..55 {
-        std::fs::copy(&first_page, chapter_dir.join(format!("{i:03}.png")))?;
-    }
-
-    let saved = progress(&book.to_string_lossy(), 50);
+    let saved = progress("single-chapter-book", 50);
     let id = saved.comic_id.clone();
     {
         let db = LibraryDb::open(paths.library_db(), paths.favorite_images_dir())?;
+        seed_offline_chapter(&paths, &db, &id, "SingleChapterBook", "chapter", 0, 55)?;
         db.upsert_reading_progress(&saved)?;
     }
 
@@ -682,35 +739,19 @@ fn exercise_cover_persistence(cx: &mut gpui::TestAppContext) -> anyhow::Result<(
         Some(stable_cover)
     );
 
-    let local_id = ComicId {
-        source_id: SourceId::local(),
-        raw_id: "local-comic".into(),
+    let offline_id = ComicId {
+        source_id: SourceId("demo".into()),
+        raw_id: "offline-comic".into(),
     };
     let local_cover = PageLocation::LocalFile {
         path: root.path().join("cover.png").to_string_lossy().into_owned(),
     };
-    open_and_flush(cx, &local_id, Some(local_cover.clone()), 0);
+    open_and_flush(cx, &offline_id, Some(local_cover.clone()), 0);
     assert_eq!(
-        db.get_reading_progress(&local_id)?
-            .context("local row")?
+        db.get_reading_progress(&offline_id)?
+            .context("offline cover row")?
             .cover,
         Some(local_cover)
-    );
-
-    let archive_id = ComicId {
-        source_id: SourceId::local(),
-        raw_id: "archive-comic".into(),
-    };
-    let archive_cover = PageLocation::ArchiveEntry {
-        archive_path: root.path().join("book.cbz").to_string_lossy().into_owned(),
-        entry_name: "001.png".into(),
-    };
-    open_and_flush(cx, &archive_id, Some(archive_cover.clone()), 0);
-    assert_eq!(
-        db.get_reading_progress(&archive_id)?
-            .context("archive row")?
-            .cover,
-        Some(archive_cover)
     );
 
     Ok(())

@@ -12,7 +12,7 @@ use koma_storage::{AppPaths, ConfigStore};
 
 use super::{
     detail::OpenTarget, dropdown::DropdownKind, explore::Explore, favorites::Gallery, input::Input,
-    library::Library, mode_picker::ModeMenu, pages, persistence::Persistence, reader::ReaderView,
+    mode_picker::ModeMenu, pages, persistence::Persistence, reader::ReaderView,
 };
 use crate::{
     downloads::DownloadManager,
@@ -55,7 +55,6 @@ pub struct AppShell {
     focus_handle: FocusHandle,
     refresh_spin_gen: u64,
     refresh_spinning: bool,
-    pub(super) library: Library,
     pub(super) sources: Option<SourceManager>,
     pub(super) downloads: Option<DownloadManager>,
     pub(super) explore: Explore,
@@ -124,7 +123,6 @@ impl AppShell {
             zoom_input: Input::new(String::new(), cx),
             refresh_spin_gen: 0,
             refresh_spinning: false,
-            library: Library::default(),
             detail: None,
             detail_cache: super::detail::DetailCache::default(),
             reader: None,
@@ -152,9 +150,6 @@ impl AppShell {
             pending_window: None,
         };
         shell.start_database(paths, cx);
-        if !shell.config.library_roots.is_empty() {
-            shell.refresh(cx);
-        }
         shell
     }
 
@@ -247,7 +242,7 @@ impl AppShell {
 
     pub(super) fn refresh_generation(&self) -> Option<u64> {
         let supported = match self.history.current() {
-            Route::Library | Route::ComicDetail(_) => true,
+            Route::ComicDetail(_) => true,
             Route::Explore => self.explore.can_refresh(),
             Route::Settings => {
                 self.settings.sources.is_catalog() && self.active_remote_catalog().is_some()
@@ -275,7 +270,6 @@ impl AppShell {
             return;
         }
         match self.history.current() {
-            Route::Library => self.refresh(cx),
             Route::Explore => self.refresh_explore(window, cx),
             Route::ComicDetail(_) => self.refresh_detail(cx),
             Route::Settings => self.show_catalog(cx),
@@ -378,10 +372,6 @@ impl AppShell {
             && event.keystroke.key == "escape"
         {
             self.escape_sources(window, cx);
-        } else if event.keystroke.key == "escape" && self.library.managing {
-            self.library.managing = false;
-            cx.stop_propagation();
-            cx.notify();
         } else if self.gallery.lightbox.is_some() {
             self.gallery_key(event, cx);
         } else if matches!(self.history.current(), Route::Reader { .. }) {
@@ -409,7 +399,6 @@ impl AppShell {
     pub(super) fn dismiss_overlays(&mut self) {
         self.refresh_spinning = false;
         self.close_popovers();
-        self.library.managing = false;
         self.settings.clear_tab_section();
         self.dialog.clear();
         self.settings.sources.reset();
@@ -506,8 +495,20 @@ impl Render for AppShell {
                     }
                 }),
                 cx.observe_window_activation(window, |shell, window, cx| {
-                    if !window.is_window_active() && shell.popover.dismiss_mode() {
-                        cx.notify();
+                    if !window.is_window_active() {
+                        let mut changed = shell.popover.dismiss_mode();
+                        if shell.sidebar_drag.take().is_some() {
+                            changed = true;
+                        }
+                        if shell.settings.sources.cancel_drag() {
+                            changed = true;
+                        }
+                        if shell.reader.as_mut().is_some_and(ReaderView::cancel_drag) {
+                            changed = true;
+                        }
+                        if changed {
+                            cx.notify();
+                        }
                     }
                 }),
             ]
@@ -536,7 +537,6 @@ impl Render for AppShell {
             Route::History => self.history_view(palette, window, cx).into_any_element(),
             Route::Favorites => self.favorites_view(palette, window, cx).into_any_element(),
             Route::Explore => self.explore_view(palette, window, cx).into_any_element(),
-            Route::Library => self.library_view(palette, window, cx).into_any_element(),
             Route::ComicDetail(_) => self.detail_view(palette, window, cx).into_any_element(),
             Route::Reader { .. } => self.reader_view(palette, window, cx).into_any_element(),
             Route::Downloads => {
@@ -557,10 +557,7 @@ impl Render for AppShell {
             .overflow_hidden()
             .child(content)
             .when(
-                matches!(
-                    self.history.current(),
-                    Route::Library | Route::Favorites | Route::History
-                ),
+                matches!(self.history.current(), Route::Favorites | Route::History),
                 |el| {
                     el.when_some(self.open_status(), |el, text| {
                         el.child(

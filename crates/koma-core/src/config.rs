@@ -222,10 +222,9 @@ pub struct CatalogSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarTab {
-    #[default]
-    Library,
     Favorites,
     History,
+    #[default]
     Explore,
     Downloads,
     Settings,
@@ -256,8 +255,6 @@ pub struct AppConfig {
     pub sidebar_collapsed: bool,
     /// User-resizable expanded sidebar width in logical pixels (clamped to 136..=320).
     pub sidebar_width_px: f32,
-    /// Local folders watched/scanned for comics.
-    pub library_roots: Vec<String>,
     /// Memory budget for decoded page bitmaps in MiB (clamped to 64..=4096).
     pub decode_cache_mib: u32,
     /// Encoded remote images on disk, in MiB.
@@ -282,7 +279,6 @@ impl Default for AppConfig {
             active_source: None,
             sidebar_collapsed: false,
             sidebar_width_px: Self::DEFAULT_SIDEBAR_WIDTH_PX,
-            library_roots: Vec::new(),
             decode_cache_mib: 512,
             disk_cache_mib: 1024,
             custom_catalogs: Vec::new(),
@@ -310,7 +306,7 @@ impl AppConfig {
         self.active_source = self
             .active_source
             .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty() && s != "local");
+            .filter(|s| !s.is_empty());
         if !self.sidebar_width_px.is_finite() {
             self.sidebar_width_px = Self::DEFAULT_SIDEBAR_WIDTH_PX;
         }
@@ -354,12 +350,6 @@ impl AppConfig {
             .active_catalog
             .map(|id| id.trim().to_owned())
             .filter(|id| id == "local" || ids.contains(id));
-        self.library_roots = self
-            .library_roots
-            .into_iter()
-            .map(|p| p.trim().to_owned())
-            .filter(|p| !p.is_empty())
-            .collect();
         self
     }
 
@@ -399,7 +389,7 @@ mod tests {
     fn source_and_direction_config() -> serde_json::Result<()> {
         let mut config: AppConfig = serde_json::from_str("{}")?;
         assert_eq!(config.default_reading_direction, ReadingDirection::Ltr);
-        for (key, expected) in [(" local ", None), (" ", None), (" demo ", Some("demo"))] {
+        for (key, expected) in [(" ", None), (" demo ", Some("demo"))] {
             config.active_source = Some(key.into());
             config.default_reading_direction = config.default_reading_direction.toggled();
             let saved = serde_json::to_value(&config)?;
@@ -458,7 +448,6 @@ mod tests {
             default_reading_mode: ReadingMode::VerticalContinuous,
             sidebar_collapsed: true,
             sidebar_width_px: 999.0,
-            library_roots: vec!["  ".to_owned(), " D:\\Comics ".to_owned()],
             decode_cache_mib: 8,
             disk_cache_mib: 10,
             source_catalog_url: Some("  https://example.org/index.json  ".into()),
@@ -476,7 +465,6 @@ mod tests {
             cfg.custom_catalogs.first().map(|c| c.url.as_str()),
             Some("https://example.org/index.json")
         );
-        assert_eq!(cfg.library_roots, vec!["D:\\Comics".to_owned()]);
     }
 
     #[test]
@@ -523,13 +511,12 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_tab_round_trip_and_legacy_default() -> serde_json::Result<()> {
+    fn sidebar_tab_round_trip_and_default() -> serde_json::Result<()> {
         assert_eq!(
             serde_json::from_str::<AppConfig>("{}")?.last_tab,
-            SidebarTab::Library
+            SidebarTab::Explore
         );
         for tab in [
-            SidebarTab::Library,
             SidebarTab::Favorites,
             SidebarTab::History,
             SidebarTab::Explore,

@@ -6,7 +6,7 @@ use koma_core::{ChapterId, ComicId, FavoriteImageId, PageLocation};
 use koma_imaging::{
     DecodedImage, ImageCache, ThumbnailSpec, decode_bgra8, decode_thumbnail_bgra8, resize_bgra8,
 };
-use koma_storage::{DiskCache, LocalPageReader, content_hash_hex, read_page_bytes};
+use koma_storage::{DiskCache, content_hash_hex, read_page_bytes};
 use smallvec::smallvec;
 use std::{
     collections::HashMap,
@@ -19,7 +19,6 @@ const MISSING_CONTEXT: &str = "缺少匹配的章节信息。";
 
 #[derive(Default, Clone)]
 pub struct PageReader {
-    local: LocalPageReader,
     pub(super) sources: Option<SourceManager>,
 }
 
@@ -47,9 +46,7 @@ impl PageReader {
                 Some(&chapter.0),
             ))
         } else {
-            self.local
-                .read_page_bytes(location)
-                .map_err(|e| e.to_string())
+            read_page_bytes(location).map_err(|e| e.to_string())
         }
     }
 
@@ -247,10 +244,7 @@ impl Pipeline {
             fetches: Fetches::default(),
             disk_cache,
             limits,
-            reader: PageReader {
-                local: LocalPageReader::new(),
-                sources,
-            },
+            reader: PageReader { sources },
             pages: ImageCache::with_budget_mib(budget),
             covers: ImageCache::with_budget_mib(64),
         }
@@ -567,7 +561,6 @@ impl Kind {
             }
             PageLocation::LocalFile { path } => format!("local/{path}"),
             PageLocation::RemoteUrl { .. } => format!("{epoch}/{self:?}/{location:?}"),
-            PageLocation::ArchiveEntry { .. } => format!("{self:?}/{location:?}"),
         }
     }
 }

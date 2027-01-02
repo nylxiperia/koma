@@ -141,27 +141,27 @@ impl SourceSettings {
 impl AppShell {
     pub(super) fn source_drag_events(&self, cx: &Context<Self>) -> impl IntoElement {
         let dragging = self.settings.sources.drag.is_some();
+        let cancelled = cx.listener(|shell, event: &MouseDownEvent, _, cx| {
+            if event.button == MouseButton::Left && shell.settings.sources.drag.take().is_some() {
+                cx.notify();
+            }
+        });
         let moved = cx.listener(|shell, event: &MouseMoveEvent, _, cx| {
             let state = &mut shell.settings.sources;
-            if state.drag.is_none() {
+            if state.drag.is_none() || !event.dragging() {
                 return;
             }
-            if event.dragging() {
-                let bounds = state.row_bounds.borrow();
-                let target = target_in_bounds(&bounds, event.position.y);
-                if let Some(drag) = &mut state.drag {
-                    drag.pointer_y = event.position.y;
-                    if let Some(slot) = bounds.get(drag.from) {
-                        drag.row_origin_x = slot.origin.x;
-                        drag.row_width = slot.size.width;
-                    }
-                    if let Some(target) = target {
-                        drag.retarget(target, &bounds);
-                    }
-                    cx.notify();
+            let bounds = state.row_bounds.borrow();
+            let target = target_in_bounds(&bounds, event.position.y);
+            if let Some(drag) = &mut state.drag {
+                drag.pointer_y = event.position.y;
+                if let Some(slot) = bounds.get(drag.from) {
+                    drag.row_origin_x = slot.origin.x;
+                    drag.row_width = slot.size.width;
                 }
-            } else {
-                state.drag = None;
+                if let Some(target) = target {
+                    drag.retarget(target, &bounds);
+                }
                 cx.notify();
             }
         });
@@ -183,6 +183,12 @@ impl AppShell {
             move |_, (), window, _| {
                 if dragging {
                     window.set_window_cursor_style(CursorStyle::ClosedHand);
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                        // Clear any drag whose MouseUp was lost outside the window.
+                        if phase.capture() {
+                            cancelled(event, window, cx);
+                        }
+                    });
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase.capture() {
                             moved(event, window, cx);

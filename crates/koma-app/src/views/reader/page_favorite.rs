@@ -9,12 +9,10 @@ use koma_storage::{FavoriteImageMeta, LibraryDb, content_hash_hex};
 use std::{path::Path, time::Duration};
 
 pub(super) fn extension(location: &PageLocation) -> Option<&str> {
-    let name = match location {
-        PageLocation::LocalFile { path } => path,
-        PageLocation::ArchiveEntry { entry_name, .. } => entry_name,
-        PageLocation::RemoteUrl { .. } => return None,
+    let PageLocation::LocalFile { path } = location else {
+        return None;
     };
-    Path::new(name).extension()?.to_str()
+    Path::new(path).extension()?.to_str()
 }
 
 pub(super) enum PageFavoriteAction {

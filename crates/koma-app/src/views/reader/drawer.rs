@@ -138,14 +138,28 @@ impl AppShell {
         let bounds = reader.scrubber_bounds.clone();
         let fraction =
             reader.state.current_page() as f32 / reader.pages.len().saturating_sub(1).max(1) as f32;
+        let cancelled = cx.listener(|shell, event: &MouseDownEvent, _, cx| {
+            if event.button == MouseButton::Left
+                && let Some(reader) = &mut shell.reader
+                && reader.scrubber_dragging
+            {
+                reader.scrubber_dragging = false;
+                cx.notify();
+            }
+        });
         let moved = cx.listener(|shell, event: &MouseMoveEvent, _, cx| {
             shell.scrub(event.position.x, cx);
         });
         let dragging = reader.scrubber_dragging;
         let released = cx.listener(|shell, event: &MouseUpEvent, _, cx| {
-            shell.scrub(event.position.x, cx);
-            if let Some(reader) = &mut shell.reader {
-                reader.scrubber_dragging = false;
+            if let Some(reader) = &mut shell.reader
+                && reader.scrubber_dragging
+            {
+                shell.scrub(event.position.x, cx);
+                if let Some(reader) = &mut shell.reader {
+                    reader.scrubber_dragging = false;
+                }
+                cx.notify();
             }
         });
         div()
@@ -202,6 +216,14 @@ impl AppShell {
                             move |area, _, _| bounds.set(area),
                             move |_, (), window, _| {
                                 if dragging {
+                                    window.on_mouse_event(
+                                        move |event: &MouseDownEvent, phase, window, cx| {
+                                            // Clear any drag whose MouseUp was lost outside the window.
+                                            if phase.capture() {
+                                                cancelled(event, window, cx);
+                                            }
+                                        },
+                                    );
                                     window.on_mouse_event(
                                         move |event: &MouseMoveEvent, phase, window, cx| {
                                             if phase.capture() && event.dragging() {

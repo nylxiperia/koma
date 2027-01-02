@@ -1,16 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-/// Stable identifier of a comic source (e.g. `"local"` or a Venera source key).
+/// Stable identifier of a comic source (e.g. a Venera source key).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SourceId(pub String);
-
-impl SourceId {
-    pub const LOCAL: &'static str = "local";
-
-    pub fn local() -> Self {
-        Self(Self::LOCAL.to_owned())
-    }
-}
 
 /// Source-scoped comic identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -78,13 +70,8 @@ pub struct Chapter {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PageLocation {
-    /// Direct image file on the local filesystem.
+    /// Direct image file on the local filesystem (offline downloads and saved favorite pages).
     LocalFile { path: String },
-    /// Entry inside a local archive (ZIP / CBZ / 7z) read without extracting to disk.
-    ArchiveEntry {
-        archive_path: String,
-        entry_name: String,
-    },
     /// Remote HTTP(S) image managed by a comic source.
     RemoteUrl { source_id: SourceId, url: String },
 }

@@ -5,7 +5,6 @@ use crate::{
 };
 use gpui::{Window, prelude::*};
 use koma_core::{ChapterId, ComicDetail, ComicId, DownloadStatus, ReadingProgress, SourceId};
-use koma_storage::{load_chapter_pages, load_comic_detail};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::views) enum OpenTarget {
@@ -207,9 +206,6 @@ impl AppShell {
 
     pub(in crate::views) fn refresh_detail(&mut self, cx: &mut Context<Self>) {
         if let Route::ComicDetail(id) = self.history.current().clone() {
-            if id.source_id.0 == SourceId::LOCAL {
-                self.media.reset(self.config.decode_cache_mib, cx);
-            }
             self.load_detail(id, OpenTarget::Refresh, cx);
         }
     }
@@ -222,7 +218,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle(), cx);
-        if comic.source_id.0 != SourceId::LOCAL && target == OpenTarget::Detail {
+        if target == OpenTarget::Detail {
             self.navigate(Route::ComicDetail(comic), window, cx);
         } else {
             self.load_detail(comic, target, cx);
@@ -244,9 +240,7 @@ impl AppShell {
 
     fn awaiting_source(&self, id: &SourceId) -> bool {
         self.explore.restoring.contains(id)
-            || (id.0 != SourceId::LOCAL
-                && self.sources.is_none()
-                && self.persistence.snapshot_state == SnapshotState::Loading)
+            || (self.sources.is_none() && self.persistence.snapshot_state == SnapshotState::Loading)
     }
 
     fn required_chapter<'a>(&'a self, target: &'a OpenTarget) -> Option<&'a ChapterId> {
@@ -329,16 +323,12 @@ impl AppShell {
         let task = cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_spawn(async move {
-                    if comic.source_id.0 == SourceId::LOCAL {
-                        Ok(load_comic_detail(&comic)?)
+                    let manager = sources.ok_or_else(|| anyhow::anyhow!("漫画源尚未加载。"))?;
+                    if force_refresh {
+                        manager.invalidate_comic_metadata(&comic);
+                        manager.detail_with_refresh(&comic, true)
                     } else {
-                        let manager = sources.ok_or_else(|| anyhow::anyhow!("漫画源尚未加载。"))?;
-                        if force_refresh {
-                            manager.invalidate_comic_metadata(&comic);
-                            manager.detail_with_refresh(&comic, true)
-                        } else {
-                            manager.detail(&comic)
-                        }
+                        manager.detail(&comic)
                     }
                 })
                 .await;
@@ -442,9 +432,7 @@ impl AppShell {
         let task = cx.spawn(async move |shell, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let pages = if comic.source_id.0 == SourceId::LOCAL {
-                        load_chapter_pages(&comic, &chapter)?
-                    } else if let Some(pages) = offline
+                    let pages = if let Some(pages) = offline
                         .as_ref()
                         .and_then(|(reader, task)| reader.offline_chapter_pages(task))
                     {
@@ -494,9 +482,7 @@ impl AppShell {
                     }
                     Ok(_) => shell.toast.show("本话没有可阅读的页面。".into(), cx),
                     Err(error) => {
-                        if comic_id.source_id.0 != SourceId::LOCAL
-                            && shell.explore.restoring.contains(&comic_id.source_id)
-                        {
+                        if shell.explore.restoring.contains(&comic_id.source_id) {
                             shell.wait_for_chapter(comic_id, chapter_id, start);
                         } else {
                             shell.toast.show(format!("无法打开章节。{error}"), cx);

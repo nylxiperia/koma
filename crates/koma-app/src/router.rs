@@ -2,10 +2,9 @@ use koma_core::{ChapterId, ComicId, SidebarTab};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Route {
-    #[default]
-    Library,
     Favorites,
     History,
+    #[default]
     Explore,
     Downloads,
     Settings,
@@ -20,21 +19,15 @@ impl Route {
     pub const fn is_sidebar_tab(&self) -> bool {
         matches!(
             self,
-            Self::Library
-                | Self::Favorites
-                | Self::History
-                | Self::Explore
-                | Self::Downloads
-                | Self::Settings
+            Self::Favorites | Self::History | Self::Explore | Self::Downloads | Self::Settings
         )
     }
 
     pub const fn label(&self) -> &'static str {
         match self {
-            Self::Library | Self::ComicDetail(_) | Self::Reader { .. } => "本地",
+            Self::Explore | Self::ComicDetail(_) | Self::Reader { .. } => "探索",
             Self::Favorites => "收藏",
             Self::History => "历史",
-            Self::Explore => "探索",
             Self::Downloads => "下载",
             Self::Settings => "设置",
         }
@@ -43,7 +36,6 @@ impl Route {
 
 pub const fn route_for_tab(tab: SidebarTab) -> Route {
     match tab {
-        SidebarTab::Library => Route::Library,
         SidebarTab::Favorites => Route::Favorites,
         SidebarTab::History => Route::History,
         SidebarTab::Explore => Route::Explore,
@@ -56,10 +48,9 @@ pub const fn tab_for_route(route: &Route) -> SidebarTab {
     match route {
         Route::Favorites => SidebarTab::Favorites,
         Route::History => SidebarTab::History,
-        Route::Explore => SidebarTab::Explore,
         Route::Downloads => SidebarTab::Downloads,
         Route::Settings => SidebarTab::Settings,
-        Route::Library | Route::ComicDetail(_) | Route::Reader { .. } => SidebarTab::Library,
+        Route::Explore | Route::ComicDetail(_) | Route::Reader { .. } => SidebarTab::Explore,
     }
 }
 
@@ -76,7 +67,7 @@ impl NavigationHistory {
         let initial_tab = if initial.is_sidebar_tab() {
             initial
         } else {
-            Route::Library
+            Route::Explore
         };
         Self {
             current: initial_tab.clone(),
@@ -146,11 +137,11 @@ mod tests {
     use super::{NavigationHistory, Route};
 
     #[test]
-    fn starts_at_library_and_stops_at_both_ends() {
+    fn starts_at_explore_and_stops_at_both_ends() {
         let mut history = NavigationHistory::default();
         history.back();
         history.forward();
-        assert_eq!(history.current(), &Route::Library);
+        assert_eq!(history.current(), &Route::Explore);
         assert!(!history.can_go_back());
         assert!(!history.can_go_forward());
     }
@@ -160,7 +151,6 @@ mod tests {
         let mut history = NavigationHistory::default();
         let visits = [
             Route::Favorites,
-            Route::Explore,
             Route::History,
             Route::Downloads,
             Route::Settings,
@@ -177,7 +167,7 @@ mod tests {
             assert!(history.can_go_forward());
         }
         history.back();
-        assert_eq!(history.current(), &Route::Library);
+        assert_eq!(history.current(), &Route::Explore);
         assert!(!history.can_go_back());
         for route in &visits {
             history.forward();
@@ -194,7 +184,7 @@ mod tests {
         let mut history = NavigationHistory::default();
         history.navigate(Route::Downloads);
         history.back();
-        history.navigate(Route::Library);
+        history.navigate(Route::Explore);
         assert!(!history.can_go_back());
         assert!(history.can_go_forward());
         history.forward();
@@ -204,7 +194,7 @@ mod tests {
     #[test]
     fn branching_discards_only_the_forward_stack() {
         let mut history = NavigationHistory::default();
-        history.navigate(Route::Explore);
+        history.navigate(Route::History);
         history.navigate(Route::Downloads);
         history.navigate(Route::Settings);
         history.back();
@@ -215,20 +205,20 @@ mod tests {
         history.forward();
         assert_eq!(history.current(), &Route::Favorites);
         history.back();
-        assert_eq!(history.current(), &Route::Explore);
+        assert_eq!(history.current(), &Route::History);
         history.back();
-        assert_eq!(history.current(), &Route::Library);
+        assert_eq!(history.current(), &Route::Explore);
     }
 
     #[test]
     fn revisiting_an_earlier_route_creates_a_new_entry() {
         let mut history = NavigationHistory::default();
         history.navigate(Route::Settings);
-        history.navigate(Route::Library);
+        history.navigate(Route::Explore);
         history.back();
         assert_eq!(history.current(), &Route::Settings);
         history.back();
-        assert_eq!(history.current(), &Route::Library);
+        assert_eq!(history.current(), &Route::Explore);
         assert!(!history.can_go_back());
     }
 
@@ -236,7 +226,7 @@ mod tests {
     fn chapter_changes_replace_the_reader_and_preserve_the_detail_entry() {
         let mut history = NavigationHistory::default();
         let comic_id = koma_core::ComicId {
-            source_id: koma_core::SourceId::local(),
+            source_id: koma_core::SourceId("demo".into()),
             raw_id: "book".into(),
         };
         let detail = Route::ComicDetail(comic_id.clone());
@@ -273,7 +263,6 @@ mod tests {
             Route::Favorites,
             Route::History,
             Route::Downloads,
-            Route::Library,
             Route::Settings,
         ] {
             history.navigate(origin.clone());
@@ -297,9 +286,9 @@ mod tests {
     }
 
     #[test]
-    fn local_routes_preserve_chapter_and_library_selection() {
+    fn default_routes_preserve_chapter_and_explore_selection() {
         let comic_id = koma_core::ComicId {
-            source_id: koma_core::SourceId::local(),
+            source_id: koma_core::SourceId("demo".into()),
             raw_id: "book".into(),
         };
         let detail = Route::ComicDetail(comic_id.clone());
@@ -310,7 +299,7 @@ mod tests {
         let mut history = NavigationHistory::default();
         for route in [&detail, &reader] {
             history.navigate(route.clone());
-            assert_eq!(history.active_sidebar_route(), &Route::Library);
+            assert_eq!(history.active_sidebar_route(), &Route::Explore);
         }
         history.back();
         assert_eq!(history.current(), &detail);
@@ -318,9 +307,9 @@ mod tests {
         assert_eq!(history.current(), &reader);
         history.back();
         history.back();
-        assert_eq!(history.current(), &Route::Library);
+        assert_eq!(history.current(), &Route::Explore);
         history.navigate(reader);
         history.back();
-        assert_eq!(history.current(), &Route::Library);
+        assert_eq!(history.current(), &Route::Explore);
     }
 }

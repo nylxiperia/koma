@@ -1,6 +1,6 @@
 use std::{cell::Cell, ops::Range};
 
-use gpui::{Div, ScrollHandle, div, prelude::*, px, rems};
+use gpui::{Div, ImageSource, ObjectFit, ScrollHandle, div, img, prelude::*, px, rems};
 
 use super::AppShell;
 use crate::theme::{TEXT_BODY, TEXT_CONTROL, ThemePalette};
@@ -16,6 +16,32 @@ pub(super) fn card_metrics(base_size_px: f32) -> (f32, f32) {
 }
 
 impl AppShell {
+    pub(super) fn cover(
+        &self,
+        location: Option<&PageLocation>,
+        width: f32,
+        palette: ThemePalette,
+    ) -> Div {
+        let cover = location
+            .and_then(|key| self.media.get(key))
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|page| page.tiles.first());
+        div()
+            .flex_none()
+            .w(px(width))
+            .h(px(width * 1.4))
+            .rounded(px(10.))
+            .bg(palette.surface)
+            .when_some(cover, |el, image| {
+                el.child(
+                    img(ImageSource::Render(image.clone()))
+                        .size_full()
+                        .rounded(px(10.))
+                        .object_fit(ObjectFit::Cover),
+                )
+            })
+    }
+
     pub(super) fn comic_card(
         &self,
         button: gpui::Stateful<Div>,

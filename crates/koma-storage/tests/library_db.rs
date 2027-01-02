@@ -121,9 +121,8 @@ fn comic_upserts_preserve_source_identity_metadata_and_sort_order() -> TestResul
     first.summary.title = "Z".into();
     first.summary.subtitle = Some("第 1 卷".into());
     first.summary.tags = vec!["one,two".into(), "a \"quote\"".into()];
-    first.summary.cover = Some(PageLocation::ArchiveEntry {
-        archive_path: r"C:\books\漫画.cbz".into(),
-        entry_name: "a/b.png".into(),
+    first.summary.cover = Some(PageLocation::LocalFile {
+        path: r"C:\books\漫画\page.png".into(),
     });
     first.group_name = Some("unread".into());
     first.added_at_unix = 30;

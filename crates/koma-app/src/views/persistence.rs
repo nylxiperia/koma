@@ -87,7 +87,7 @@ fn same_position(old: &ReadingProgress, current: &ReadingProgress) -> bool {
 
 fn persistable_cover(location: &PageLocation) -> bool {
     match location {
-        PageLocation::LocalFile { .. } | PageLocation::ArchiveEntry { .. } => true,
+        PageLocation::LocalFile { .. } => true,
         PageLocation::RemoteUrl { .. } => crate::sources::reusable_location(location),
     }
 }

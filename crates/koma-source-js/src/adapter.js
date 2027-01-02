@@ -203,9 +203,10 @@ function __section(title, comics, more) {
     };
 }
 async function __feed(spec, args) {
-    const cursor = args.pop();
-    const page = args[args.length - 1];
-    if (typeof spec?.load === "function") return __paged(await spec.load(...args), page);
+    const cursor = args[args.length - 1];
+    const loadArgs = args.slice(0, -1);
+    const page = loadArgs[loadArgs.length - 1];
+    if (typeof spec?.load === "function") return __paged(await spec.load(...loadArgs), page);
     if (typeof spec?.loadNext === "function") return __paged(await spec.loadNext(cursor ?? null), page);
     throw new Error("missing feed loader");
 }
@@ -396,7 +397,15 @@ async function __image(s, url, comic, ep) {
             if (!thumbnail && config.modifyImage) body = __modify(body, config.modifyImage);
             return body;
         } catch (e) {
-            if (thumbnail || attempt || !config.onLoadFailed) throw e;
+            if (
+                e?.name === "AbortError" ||
+                __is_login_expired(e) ||
+                thumbnail ||
+                attempt ||
+                !config.onLoadFailed
+            ) {
+                throw e;
+            }
             config = (await config.onLoadFailed()) ?? {};
         }
     }
@@ -408,15 +417,15 @@ async function __koma_call(op, args, cancelled) {
         case "initialize":
             return __initialize(s, args[0]);
         case "explore":
-            return __explore(...args);
+            return __with_relogin(s, () => __explore(...args));
         case "catalog":
-            return __categories(s);
+            return __with_relogin(s, () => __categories(s));
         case "latest":
-            return __feed(s.latest, args);
+            return __with_relogin(s, () => __feed(s.latest, args));
         case "category":
-            return __feed(s.categoryComics, args);
+            return __with_relogin(s, () => __feed(s.categoryComics, args));
         case "search":
-            return __feed(s.search, args);
+            return __with_relogin(s, () => __feed(s.search, args));
         case "detail":
             return __detail(s, ...args);
         case "pages": {
@@ -429,7 +438,7 @@ async function __koma_call(op, args, cancelled) {
             }));
         }
         case "image":
-            return __image(s, ...args);
+            return __with_relogin(s, () => __image(s, ...args));
         case "callback":
             await s.settings[args[0]].callback();
             return null;

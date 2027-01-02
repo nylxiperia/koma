@@ -16,11 +16,8 @@ papaya.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sevenz-rust2.workspace = true
 thiserror.workspace = true
-zip.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
 image.workspace = true
-sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress", "util"] }

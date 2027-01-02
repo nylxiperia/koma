@@ -619,3 +619,76 @@ async fn cancelling_timer_wrapped_logout_releases_auth_guard() -> SourceJsResult
     assert_eq!(source.load_chapter_pages("b", "1").await?.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn compute_runs_nested_string_modify_image() -> SourceJsResult<()> {
+    let script = r#"class NestedCompute extends ComicSource {
+        key = "test";
+        settings = { check: { callback: async () => {
+            const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+            const len = await compute((b64) => {
+                const out = __modify(
+                    Convert.decodeBase64(b64),
+                    "function modifyImage(image) { return image.copyAndRotate90(); }"
+                );
+                return out.byteLength;
+            }, png);
+            if (!(len > 0)) throw "missing modified png";
+        }}};
+    }"#;
+    let source = VeneraSource::load_from_script(
+        SourceId("test".into()),
+        script.into(),
+        Arc::new(EmptyStore),
+        Arc::new(HttpClient::new()?),
+    )
+    .await?;
+    source.run_setting_callback("check").await
+}
+
+#[tokio::test]
+async fn cancelled_image_request_skips_on_load_failed() -> SourceJsResult<()> {
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let script = r#"class CancelImage extends ComicSource {
+        key = "test";
+        failedHookCalled = false;
+        comic = {
+            onImageLoad: () => ({
+                url: "https://example.org/slow",
+                onLoadFailed: () => {
+                    this.failedHookCalled = true;
+                    return { url: "https://example.org/fallback" };
+                }
+            })
+        };
+        settings = { check: { callback: () => {
+            if (this.failedHookCalled) throw "onLoadFailed called after cancellation";
+        }}};
+    }"#;
+    let source = VeneraSource::load_from_script_with_timeout(
+        SourceId("test".into()),
+        script.into(),
+        Arc::new(EmptyStore),
+        Arc::new(HttpClient::for_loopback(listener.local_addr()?)?),
+        Duration::from_millis(200),
+    )
+    .await?;
+    let accept = async {
+        let (stream, _) = listener.accept().await?;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).await? != 0 && line != "\r\n" {
+            line.clear();
+        }
+        std::io::Result::Ok(reader)
+    };
+    let (_socket, fetch_result) =
+        tokio::join!(accept, source.fetch_image("orig", Some("1"), Some("1")),);
+    assert!(matches!(fetch_result, Err(SourceJsError::Timeout("image"))));
+    source.run_setting_callback("check").await
+}

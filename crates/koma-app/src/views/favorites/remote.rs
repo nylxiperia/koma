@@ -28,13 +28,11 @@ struct RemoteFavoritesPayload {
 
 impl AppShell {
     pub(in crate::views) fn can_sync_source_favorites(&self, id: &SourceId) -> bool {
-        id != &SourceId::local()
-            && self.explore.loaded.get(id).is_some_and(|info| {
-                let caps = info.descriptor.capabilities;
-                let needs_login =
-                    caps.account_login || caps.account_cookies || caps.account_webview;
-                caps.favorites && (!needs_login || info.account_status.logged_in)
-            })
+        self.explore.loaded.get(id).is_some_and(|info| {
+            let caps = info.descriptor.capabilities;
+            let needs_login = caps.account_login || caps.account_cookies || caps.account_webview;
+            caps.favorites && (!needs_login || info.account_status.logged_in)
+        })
     }
 
     pub(in crate::views) fn can_modify_remote_favorites(&self, id: &SourceId) -> bool {

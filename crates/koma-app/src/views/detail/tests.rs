@@ -1,7 +1,7 @@
 use super::loader::{destination, explorer_path};
 use super::*;
 use crate::router::Route;
-use koma_core::ReadingProgress;
+use koma_core::{ReadingProgress, SourceId};
 
 #[test]
 fn long_lists_allow_top_alignment_even_for_the_last_chapter() {
@@ -73,7 +73,7 @@ fn groups_preserve_first_appearance_and_ungrouped_chapters() {
 #[test]
 fn explicit_destinations_override_progress_and_missing_chapters_fall_back() {
     let id = ComicId {
-        source_id: SourceId::local(),
+        source_id: SourceId("demo".into()),
         raw_id: "book".into(),
     };
     let mut detail = ComicDetail {
@@ -258,10 +258,6 @@ fn headless_detail_restores_progress_across_groups_and_history() -> anyhow::Resu
             s.chapter_scroll.scroll_to_item(0, ScrollStrategy::Nearest);
             s.load_route(cx);
             assert_scroll(s, 11);
-            let mut local = detail;
-            local.summary.id.source_id = SourceId::local();
-            s.detail = Some(local);
-            let _ = s.detail_content(palette, None, cx);
             s.detail = None;
             s.toast.show("加载失败".into(), cx);
             let _ = s.detail_content(palette, None, cx);

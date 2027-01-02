@@ -260,6 +260,11 @@ fn headless_refresh_appears_only_on_supported_routes_and_spins_on_click() -> any
         let shell = cx.new(|cx| AppShell::new(AppConfig::default(), store, &paths, cx));
         shell.update(cx, |s, cx| {
             let palette = ThemePalette::from(s.config.theme);
+            let comic_id = ComicId {
+                source_id: SourceId("demo".into()),
+                raw_id: "test".into(),
+            };
+            s.history.navigate(Route::ComicDetail(comic_id.clone()));
             assert_eq!(s.refresh_generation(), Some(0));
             let _ = ui::refresh_button(0, palette, cx);
             for generation in 1..=2 {
@@ -267,12 +272,7 @@ fn headless_refresh_appears_only_on_supported_routes_and_spins_on_click() -> any
                 assert_eq!(s.refresh_generation(), Some(generation));
                 let _ = ui::refresh_button(generation, palette, cx);
             }
-            let comic_id = ComicId {
-                source_id: SourceId::local(),
-                raw_id: "test".into(),
-            };
             s.dismiss_overlays();
-            s.history.navigate(Route::ComicDetail(comic_id.clone()));
             assert_eq!(s.refresh_generation(), Some(0));
             for route in [
                 Route::Reader {

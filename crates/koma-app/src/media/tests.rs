@@ -1154,7 +1154,10 @@ impl MediaScenario {
             .map(|(rank, (prio, _, lane, p, render))| (prio as u8, rank, lane, p, render))
             .collect();
         let thumb_recovery = [ProbePage::A, ProbePage::B].map(|p| {
-            match (self.page_ok_thumb_gen[p as usize], self.in_flight_thumb_gen[p as usize]) {
+            match (
+                self.page_ok_thumb_gen[p as usize],
+                self.in_flight_thumb_gen[p as usize],
+            ) {
                 (None, _) => ThumbRecovery::None,
                 (Some(ok_g), Some(cur_g)) if cur_g <= ok_g => ThumbRecovery::OkWithStaleInFlight,
                 (Some(_), _) => ThumbRecovery::OkNoStaleInFlight,
@@ -1271,7 +1274,10 @@ impl MediaScenario {
         for p in [ProbePage::A, ProbePage::B] {
             assert!(
                 !(matches!(self.media.mounted.get(self.loc(p)), Some(Some(Ok(_))))
-                    && matches!(self.media.thumb_mounted.get(self.loc(p)), Some(Some(Err(_))))),
+                    && matches!(
+                        self.media.thumb_mounted.get(self.loc(p)),
+                        Some(Some(Err(_)))
+                    )),
                 "stale thumb error alongside Ok page {p:?} on {trace:?}"
             );
         }
@@ -1427,10 +1433,10 @@ fn stale_thumbnail_interleavings_and_context_boundaries() {
     let ch2 = (ch1.0.clone(), ChapterId("ch2".into()));
     assert!(media.reconcile_reader_thumbnails(Some(ch1), &[(&shared, true)], drop));
     assert_eq!(media.take_jobs().len(), 1);
-    let thumb_ch1 = media.loading[&(Kind::PageThumb(Some(Arc::new((
-        ch2.0.clone(),
-        ChapterId("ch1".into()),
-    )))), shared.clone())]
+    let thumb_ch1 = media.loading[&(
+        Kind::PageThumb(Some(Arc::new((ch2.0.clone(), ChapterId("ch1".into()))))),
+        shared.clone(),
+    )]
         .clone();
     assert!(media.reconcile_pages(Some(ch2.clone()), &[&shared], &[], drop));
     assert_eq!(media.take_jobs().len(), 1);
@@ -1510,7 +1516,12 @@ fn multi_page_saturation_respects_slot_and_priority_limits() {
     let drawer: Vec<_> = pages.iter().enumerate().map(|(i, p)| (p, i < 3)).collect();
     assert!(media.reconcile_reader_thumbnails(None, &drawer, drop));
     let _ = media.take_jobs();
-    assert!(media.reconcile_pages(None, &[&pages[0]], &[&pages[1], &pages[2], &pages[3], &pages[4]], drop));
+    assert!(media.reconcile_pages(
+        None,
+        &[&pages[0]],
+        &[&pages[1], &pages[2], &pages[3], &pages[4]],
+        drop
+    ));
     let _ = media.take_jobs();
 
     let assert_limits = |media: &MediaWindow| {
@@ -1641,8 +1652,12 @@ fn media_state_key_prevents_false_merges_and_matches_unpruned_walk() {
         a1.apply(act);
     }
     assert_ne!(
-        a0.media.loading.contains_key(&(Kind::Page(None), a0.loc_a.clone())),
-        a1.media.loading.contains_key(&(Kind::Page(None), a1.loc_a.clone())),
+        a0.media
+            .loading
+            .contains_key(&(Kind::Page(None), a0.loc_a.clone())),
+        a1.media
+            .loading
+            .contains_key(&(Kind::Page(None), a1.loc_a.clone())),
         "S0 and S1 genuinely diverge on suffix and must never be merged"
     );
 

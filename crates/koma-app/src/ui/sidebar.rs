@@ -36,12 +36,11 @@ impl SidebarDrag {
     }
 }
 
-const MAIN_ROUTES: [Route; 5] = [
+const MAIN_ROUTES: [Route; 4] = [
     Route::Explore,
     Route::Favorites,
     Route::History,
     Route::Downloads,
-    Route::Library,
 ];
 
 pub fn sidebar_rule(color: Rgba) -> Div {
@@ -67,6 +66,11 @@ pub fn divider(
     palette: ThemePalette,
     cx: &Context<AppShell>,
 ) -> impl IntoElement {
+    let cancelled = cx.listener(|shell, event: &MouseDownEvent, _, cx| {
+        if event.button == MouseButton::Left && shell.sidebar_drag.take().is_some() {
+            cx.notify();
+        }
+    });
     let moved = cx.listener(|shell, event: &MouseMoveEvent, _, cx| {
         if let Some(drag) = &mut shell.sidebar_drag {
             drag.width = drag.width_at(event.position.x);
@@ -116,6 +120,12 @@ pub fn divider(
                 move |_, (), window, _| {
                     if dragging {
                         window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                            // Clear any drag whose MouseUp was lost outside the window.
+                            if phase.capture() {
+                                cancelled(event, window, cx);
+                            }
+                        });
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                             if phase.capture() && event.dragging() {
                                 moved(event, window, cx);
@@ -195,11 +205,10 @@ pub fn sidebar(
 
 fn route_icon(route: &Route) -> &'static str {
     match route {
-        Route::Library | Route::ComicDetail(_) | Route::Reader { .. } => {
-            "M3 4h4v16H3z M10 4h3v16h-3z M16 5l4 15 M3 8h4 M10 16h3"
-        }
         Route::Favorites => "M6 3h12q1 0 1 1v17l-7-5-7 5V4q0-1 1-1z",
-        Route::Explore => "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0 M16.5 7.5l-3 6-6 3 3-6z",
+        Route::Explore | Route::ComicDetail(_) | Route::Reader { .. } => {
+            "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0 M16.5 7.5l-3 6-6 3 3-6z"
+        }
         Route::History => "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0 M12 6v6l4 2.5",
         Route::Downloads => "M12 3v12 M7 10l5 5 5-5 M4 15v4q0 1 1 1h14q1 0 1-1v-4",
         Route::Settings => {
@@ -213,10 +222,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn main_navigation_ends_with_local_library() {
+    fn main_navigation_order_matches_expected_tabs() {
         assert_eq!(
             MAIN_ROUTES.map(|route| route.label()),
-            ["探索", "收藏", "历史", "下载", "本地"]
+            ["探索", "收藏", "历史", "下载"]
         );
     }
 

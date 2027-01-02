@@ -9,12 +9,12 @@
 
 A fast, minimalist, Windows-native comic & manga reader built with **Rust** and **GPUI 0.3**.
 
-Quiet editorial typography, GPU-accelerated rendering, and responsive reading across local libraries and Venera-compatible `.js` manga sources — keeping artwork at center stage without visual clutter.
+Quiet editorial typography, GPU-accelerated rendering, and responsive reading across Venera-compatible `.js` manga sources and offline chapter downloads — keeping artwork at center stage without visual clutter.
 
 ## Highlights
 
 - **Editorial UI & Themes**: Rounded-paper layout with **Default (Monochrome)** and **Flexoki** themes (instant Light / Dark switching), live-preview system font selector, and scalable typography.
-- **Fluid Reading**: Paged and Continuous (Horizontal & Vertical) modes, global & per-comic **LTR / RTL** direction, chapter navigation, reading history, jump-to-page thumbnail sidebar, and native decoding for JPEG, PNG, WebP, GIF, BMP, AVIF, and JPEG XL (`.jxl`) from folders, `.zip`/`.cbz`, and `.7z`/`.cb7` archives.
+- **Fluid Reading**: Paged and Continuous (Horizontal & Vertical) modes, global & per-comic **LTR / RTL** direction, chapter navigation, reading history, jump-to-page thumbnail sidebar, and native decoding for JPEG, PNG, WebP, GIF, BMP, AVIF, and JPEG XL (`.jxl`) with EXIF orientation support.
 - **Venera `.js` Source Ecosystem**: Sandboxed QuickJS runtime for remote catalogs and local `.js` source scripts, Windows DPAPI-encrypted credentials/cookies, cloud & per-source local favorites, standalone favorite-page gallery, and offline chapter downloads.
 - **Fast Caching & Polite Networking**: Two-layer RAM + SQLite/BLAKE3 disk cache (1 GiB LRU), priority media scheduler (`Active Page` > `Thumbnails` > `Prefetch`) with instant cancellation, and per-host concurrency limits with `429`/`Retry-After` backoff.
 
@@ -44,7 +44,7 @@ Acyclic Cargo workspace (`koma-app` → `koma-source-js` / `koma-storage` / `kom
 | Crate | Responsibility |
 | --- | --- |
 | `koma-core` | Domain models, configuration, reading state machine, source traits |
-| `koma-storage` | SQLite WAL library & download DB, archive reader, BLAKE3 disk cache |
+| `koma-storage` | SQLite WAL library & download DB, config store, BLAKE3 disk cache |
 | `koma-imaging` | Multi-format BGRA8 image decoding, thumbnail resizing, RAM cache |
 | `koma-source-js` | Sandboxed `rquickjs` Venera JS engine, catalog fetcher, HTTP/cookie bridge |
 | `koma-app` | GPUI 0.3 Windows-native UI, priority media scheduler, DPAPI storage |

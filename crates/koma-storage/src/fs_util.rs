@@ -1,8 +1,25 @@
+use koma_core::PageLocation;
 use std::{
     io::{self, Write},
     path::Path,
 };
 use tempfile::NamedTempFile;
+
+use crate::{StorageError, StorageResult};
+
+pub fn content_hash_hex(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
+pub fn read_page_bytes(location: &PageLocation) -> StorageResult<Vec<u8>> {
+    match location {
+        PageLocation::LocalFile { path } => {
+            let path = Path::new(path);
+            std::fs::read(path).map_err(|err| StorageError::io(path, err))
+        }
+        PageLocation::RemoteUrl { .. } => Err(StorageError::UnsupportedLocation),
+    }
+}
 
 pub(crate) fn file_matches_hash(path: &Path, hash: &str) -> io::Result<bool> {
     let mut hasher = blake3::Hasher::new();

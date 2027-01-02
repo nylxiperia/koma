@@ -58,6 +58,10 @@ impl SourceSettings {
         self.drag.is_some()
     }
 
+    pub(in crate::views) fn cancel_drag(&mut self) -> bool {
+        self.drag.take().is_some()
+    }
+
     pub(in crate::views) fn is_catalog(&self) -> bool {
         matches!(self.panel, Some(Panel::Catalog { .. }))
     }

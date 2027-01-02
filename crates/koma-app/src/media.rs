@@ -543,7 +543,9 @@ impl MediaWindow {
                             // Script errors can also embed the full signed URL.
                             eprintln!("Remote image load failed for source {}", source_id.0);
                         }
-                        _ => eprintln!("Loading local image: {error}"),
+                        PageLocation::LocalFile { .. } => {
+                            eprintln!("Loading local image: {error}");
+                        }
                     }
                 }
                 let succeeded_page = matches!(kind, Kind::Page(_)) && result.is_ok();
@@ -565,9 +567,7 @@ impl MediaWindow {
                 }
             }
         }
-        if !updated
-            && self.kind == kind
-            && self.mounted.get(&location).is_some_and(Option::is_none)
+        if !updated && self.kind == kind && self.mounted.get(&location).is_some_and(Option::is_none)
         {
             // A cancelled load or late prefetch return lost its producer while
             // the slot is still visibly mounted. Reschedule it immediately.

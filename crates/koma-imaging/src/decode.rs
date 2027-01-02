@@ -1,6 +1,6 @@
 use std::io::Cursor;
 
-use image::{DynamicImage, ImageDecoder, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
 use jxl::api::{
     AlphaMode, Event, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
     JxlPixelFormat, JxlSignature, check_signature,
@@ -92,10 +92,118 @@ fn swap_red_blue(mut raw: Vec<u8>) -> Vec<u8> {
     raw
 }
 
+fn orientation_from_exif_chunk(exif: &[u8]) -> Orientation {
+    let tiff = exif.strip_prefix(b"Exif\0\0").unwrap_or(exif);
+    Orientation::from_exif_chunk(tiff).unwrap_or(Orientation::NoTransforms)
+}
+
+fn webp_exif_orientation(bytes: &[u8]) -> Orientation {
+    if !is_webp(bytes) {
+        return Orientation::NoTransforms;
+    }
+    let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let end = riff_size.saturating_add(8).min(bytes.len());
+    let mut offset: usize = 12;
+    while offset.checked_add(8).is_some_and(|hdr_end| hdr_end <= end) {
+        let fourcc = &bytes[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let data_start = offset + 8;
+        let Some(data_end) = data_start.checked_add(chunk_len) else {
+            break;
+        };
+        if data_end > end {
+            break;
+        }
+        if fourcc == b"EXIF" {
+            return orientation_from_exif_chunk(&bytes[data_start..data_end]);
+        }
+        // RIFF chunks are padded to an even byte boundary when chunk_len is odd.
+        let Some(next) = data_end.checked_add(chunk_len & 1) else {
+            break;
+        };
+        offset = next;
+    }
+    Orientation::NoTransforms
+}
+
+fn transpose_bgra8(
+    image: &DecodedImage,
+    map_src: impl Fn(usize, usize, usize, usize) -> (usize, usize),
+) -> DecodedImage {
+    let w = image.width as usize;
+    let h = image.height as usize;
+    let src = image.bgra8.as_chunks::<4>().0;
+    let mut out = vec![0_u8; image.bgra8.len()];
+    let dst = out.as_chunks_mut::<4>().0;
+    for dst_y in 0..w {
+        let dst_row = &mut dst[dst_y * h..(dst_y + 1) * h];
+        for (dst_x, slot) in dst_row.iter_mut().enumerate() {
+            let (src_x, src_y) = map_src(dst_x, dst_y, w, h);
+            *slot = src[src_y * w + src_x];
+        }
+    }
+    DecodedImage {
+        width: image.height,
+        height: image.width,
+        bgra8: out,
+    }
+}
+
+fn apply_orientation_bgra8(mut image: DecodedImage, orientation: Orientation) -> DecodedImage {
+    if orientation == Orientation::NoTransforms {
+        return image;
+    }
+    let w = image.width as usize;
+    let h = image.height as usize;
+    if w == 0 || h == 0 || image.bgra8.len() != w.saturating_mul(h).saturating_mul(4) {
+        return image;
+    }
+
+    match orientation {
+        Orientation::NoTransforms => image,
+        Orientation::FlipHorizontal => {
+            for row in image.bgra8.as_chunks_mut::<4>().0.chunks_exact_mut(w) {
+                row.reverse();
+            }
+            image
+        }
+        Orientation::FlipVertical => {
+            let row_bytes = w * 4;
+            for y in 0..h / 2 {
+                let (top_half, bottom_half) = image.bgra8.split_at_mut((h - 1 - y) * row_bytes);
+                top_half[y * row_bytes..(y + 1) * row_bytes]
+                    .swap_with_slice(&mut bottom_half[..row_bytes]);
+            }
+            image
+        }
+        Orientation::Rotate180 => {
+            image.bgra8.as_chunks_mut::<4>().0.reverse();
+            image
+        }
+        Orientation::Rotate90 => {
+            transpose_bgra8(&image, |dst_x, dst_y, _w, h| (dst_y, h - 1 - dst_x))
+        }
+        Orientation::Rotate270 => {
+            transpose_bgra8(&image, |dst_x, dst_y, w, _h| (w - 1 - dst_y, dst_x))
+        }
+        Orientation::Rotate90FlipH => {
+            transpose_bgra8(&image, |dst_x, dst_y, _w, _h| (dst_y, dst_x))
+        }
+        Orientation::Rotate270FlipH => {
+            transpose_bgra8(&image, |dst_x, dst_y, w, h| (w - 1 - dst_y, h - 1 - dst_x))
+        }
+    }
+}
+
 // Keep native pixels until the caller requests a BGRA buffer.
 enum NativeImage {
     Standard(DynamicImage),
-    WebP(webp::WebPImage),
+    WebP(webp::WebPImage, Orientation),
     Avif(avif_decode::Image, u32, u32),
     Bgra(DecodedImage, bool),
 }
@@ -123,6 +231,9 @@ fn decode_jpeg_direct(bytes: &[u8]) -> ImagingResult<Option<NativeImage>> {
     let Some(input_cs) = probe.input_colorspace() else {
         return Ok(None);
     };
+    let orientation = probe.exif().map_or(Orientation::NoTransforms, |exif| {
+        orientation_from_exif_chunk(exif)
+    });
     let (out_cs, post_swap, expand_rgb) = match input_cs {
         ZuneColorSpace::YCbCr => (ZuneColorSpace::BGRA, false, false),
         ZuneColorSpace::Luma => (ZuneColorSpace::RGBA, false, false),
@@ -150,14 +261,15 @@ fn decode_jpeg_direct(bytes: &[u8]) -> ImagingResult<Option<NativeImage>> {
     } else {
         raw
     };
-    Ok(Some(NativeImage::Bgra(
+    let image = apply_orientation_bgra8(
         DecodedImage {
             width,
             height,
             bgra8,
         },
-        true,
-    )))
+        orientation,
+    );
+    Ok(Some(NativeImage::Bgra(image, true)))
 }
 
 fn decode_webp_static(bytes: &[u8]) -> ImagingResult<Option<NativeImage>> {
@@ -179,7 +291,8 @@ fn decode_webp_static(bytes: &[u8]) -> ImagingResult<Option<NativeImage>> {
             "unexpected WebP decoded buffer length".into(),
         ));
     }
-    Ok(Some(NativeImage::WebP(decoded)))
+    let orientation = webp_exif_orientation(bytes);
+    Ok(Some(NativeImage::WebP(decoded, orientation)))
 }
 
 struct Av1BitReader<'a> {
@@ -485,7 +598,7 @@ fn decode_jxl(bytes: &[u8]) -> ImagingResult<NativeImage> {
                 dimensions = Some((width, height));
             }
             Event::FrameHeader => {}
-            Event::FrameComplete { .. } | Event::Complete => {
+            Event::FrameComplete { .. } => {
                 let (width, height) = dimensions
                     .ok_or_else(|| ImagingError::DecodeFailed("JXL contained no image".into()))?;
                 return Ok(NativeImage::Bgra(
@@ -495,6 +608,11 @@ fn decode_jxl(bytes: &[u8]) -> ImagingResult<NativeImage> {
                         bgra8,
                     },
                     opaque,
+                ));
+            }
+            Event::Complete => {
+                return Err(ImagingError::DecodeFailed(
+                    "JXL stream completed without a decoded frame".into(),
                 ));
             }
             Event::NeedMoreInput { .. } => {
@@ -518,9 +636,13 @@ fn decode_with_image(bytes: &[u8]) -> ImagingResult<NativeImage> {
         .reserve(decoder.total_bytes())
         .and_then(|()| decoder.set_limits(limits))
         .map_err(|err| ImagingError::DecodeFailed(err.to_string()))?;
-    DynamicImage::from_decoder(decoder)
-        .map(NativeImage::Standard)
-        .map_err(|err| ImagingError::DecodeFailed(err.to_string()))
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)
+        .map_err(|err| ImagingError::DecodeFailed(err.to_string()))?;
+    if orientation != Orientation::NoTransforms {
+        image.apply_orientation(orientation);
+    }
+    Ok(NativeImage::Standard(image))
 }
 
 fn decode_native(bytes: &[u8]) -> ImagingResult<NativeImage> {
@@ -624,13 +746,22 @@ pub(crate) fn decode_bgra8_with_opacity(bytes: &[u8]) -> ImagingResult<(DecodedI
             };
             (width, height, bgra, opaque)
         }
-        NativeImage::WebP(i) => {
+        NativeImage::WebP(i, orientation) => {
             let bgra = if i.is_alpha() {
                 expand(i.as_chunks::<4>().0, |&[r, g, b, a]| [b, g, r, a])
             } else {
                 rgb_to_bgra(&i)
             };
-            (i.width(), i.height(), bgra, !i.is_alpha())
+            let opaque = !i.is_alpha();
+            let image = apply_orientation_bgra8(
+                DecodedImage {
+                    width: i.width(),
+                    height: i.height(),
+                    bgra8: bgra,
+                },
+                orientation,
+            );
+            return Ok((image, opaque));
         }
         NativeImage::Avif(i, w, h) => {
             let (bgra, opaque) = avif_to_bgra(i);
@@ -1262,5 +1393,336 @@ mod tests {
         assert!(pixel_count(20_000, 10_000).is_ok());
         assert!(pixel_count(20_000, 10_001).is_err());
         assert!(decode_bgra8(b"broken").is_err());
+    }
+
+    fn exif_tiff_orientation(orientation: Orientation, big_endian: bool) -> Vec<u8> {
+        let value = u16::from(orientation.to_exif());
+        let mut tiff = Vec::with_capacity(26);
+        if big_endian {
+            tiff.extend_from_slice(b"MM");
+            tiff.extend_from_slice(&42_u16.to_be_bytes());
+            tiff.extend_from_slice(&8_u32.to_be_bytes());
+            tiff.extend_from_slice(&1_u16.to_be_bytes());
+            tiff.extend_from_slice(&0x0112_u16.to_be_bytes());
+            tiff.extend_from_slice(&3_u16.to_be_bytes());
+            tiff.extend_from_slice(&1_u32.to_be_bytes());
+            tiff.extend_from_slice(&value.to_be_bytes());
+            tiff.extend_from_slice(&0_u16.to_be_bytes());
+            tiff.extend_from_slice(&0_u32.to_be_bytes());
+        } else {
+            tiff.extend_from_slice(b"II");
+            tiff.extend_from_slice(&42_u16.to_le_bytes());
+            tiff.extend_from_slice(&8_u32.to_le_bytes());
+            tiff.extend_from_slice(&1_u16.to_le_bytes());
+            tiff.extend_from_slice(&0x0112_u16.to_le_bytes());
+            tiff.extend_from_slice(&3_u16.to_le_bytes());
+            tiff.extend_from_slice(&1_u32.to_le_bytes());
+            tiff.extend_from_slice(&value.to_le_bytes());
+            tiff.extend_from_slice(&0_u16.to_le_bytes());
+            tiff.extend_from_slice(&0_u32.to_le_bytes());
+        }
+        tiff
+    }
+
+    fn inject_jpeg_exif(jpeg: &[u8], tiff: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let payload_len = 6 + tiff.len();
+        let segment_len = u16::try_from(payload_len + 2)?;
+        let mut out = Vec::with_capacity(jpeg.len() + 4 + payload_len);
+        out.extend_from_slice(&jpeg[..2]);
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&segment_len.to_be_bytes());
+        out.extend_from_slice(b"Exif\0\0");
+        out.extend_from_slice(tiff);
+        out.extend_from_slice(&jpeg[2..]);
+        Ok(out)
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn inject_png_exif(
+        png_bytes: &[u8],
+        tiff: &[u8],
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        // PNG signature (8 bytes) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25 bytes).
+        const AFTER_IHDR: usize = 33;
+        let len = u32::try_from(tiff.len())?;
+        let mut chunk_body = Vec::with_capacity(4 + tiff.len());
+        chunk_body.extend_from_slice(b"eXIf");
+        chunk_body.extend_from_slice(tiff);
+        let checksum = crc32(&chunk_body);
+
+        let mut out = Vec::with_capacity(png_bytes.len() + 12 + tiff.len());
+        out.extend_from_slice(&png_bytes[..AFTER_IHDR]);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&chunk_body);
+        out.extend_from_slice(&checksum.to_be_bytes());
+        out.extend_from_slice(&png_bytes[AFTER_IHDR..]);
+        Ok(out)
+    }
+
+    fn append_riff_chunk(buf: &mut Vec<u8>, fourcc: [u8; 4], payload: &[u8]) {
+        buf.extend_from_slice(&fourcc);
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            buf.push(0);
+        }
+    }
+
+    fn wrap_webp_with_exif(
+        simple_webp: &[u8],
+        width: u32,
+        height: u32,
+        has_alpha: bool,
+        leading_odd_chunk: Option<([u8; 4], &[u8])>,
+        exif_payload: &[u8],
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WEBP");
+
+        // Extended WebP header (VP8X) with EXIF flag (bit 3) and optional Alpha flag (bit 4).
+        let mut vp8x = [0_u8; 10];
+        vp8x[0] = 0x08 | if has_alpha { 0x10 } else { 0 };
+        let w_m1 = (width - 1).to_le_bytes();
+        let h_m1 = (height - 1).to_le_bytes();
+        vp8x[4..7].copy_from_slice(&w_m1[..3]);
+        vp8x[7..10].copy_from_slice(&h_m1[..3]);
+        append_riff_chunk(&mut body, *b"VP8X", &vp8x);
+
+        // Original VP8/VP8L chunk payload (pad to even byte boundary if needed).
+        body.extend_from_slice(&simple_webp[12..]);
+        if body.len() % 2 == 1 {
+            body.push(0);
+        }
+
+        if let Some((fourcc, payload)) = leading_odd_chunk {
+            append_riff_chunk(&mut body, fourcc, payload);
+        }
+        append_riff_chunk(&mut body, *b"EXIF", exif_payload);
+
+        let mut riff = Vec::with_capacity(8 + body.len());
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&body);
+        riff
+    }
+
+    fn rgba_oriented_to_bgra(src: &RgbaImage, orientation: Orientation) -> DecodedImage {
+        let mut dyn_img = DynamicImage::ImageRgba8(src.clone());
+        dyn_img.apply_orientation(orientation);
+        let rgba = dyn_img.into_rgba8();
+        let (width, height) = rgba.dimensions();
+        DecodedImage {
+            width,
+            height,
+            bgra8: swap_red_blue(rgba.into_raw()),
+        }
+    }
+
+    #[test]
+    fn apply_orientation_bgra8_matches_dynamic_image_for_all_orientations() {
+        let src_rgba = RgbaImage::from_fn(5, 3, |x, y| {
+            Rgba([
+                (x * 40 + 10) as u8,
+                (y * 70 + 20) as u8,
+                ((x + y) * 30 + 5) as u8,
+                (255 - x * 20 - y * 30) as u8,
+            ])
+        });
+        let src_bgra = DecodedImage {
+            width: 5,
+            height: 3,
+            bgra8: swap_red_blue(src_rgba.as_raw().clone()),
+        };
+
+        for orientation in [
+            Orientation::NoTransforms,
+            Orientation::FlipHorizontal,
+            Orientation::Rotate180,
+            Orientation::FlipVertical,
+            Orientation::Rotate90FlipH,
+            Orientation::Rotate90,
+            Orientation::Rotate270FlipH,
+            Orientation::Rotate270,
+        ] {
+            let expected = rgba_oriented_to_bgra(&src_rgba, orientation);
+            let actual = apply_orientation_bgra8(src_bgra.clone(), orientation);
+            assert_eq!(actual, expected, "mismatch for {orientation:?}");
+        }
+    }
+
+    #[test]
+    fn jpeg_exif_orientation_direct_and_thumbnail() -> Result<(), Box<dyn std::error::Error>> {
+        // 32x16 image with 4 solid 16x8 quadrants:
+        // top-left = Red, top-right = Green, bottom-left = Blue, bottom-right = White.
+        let src = RgbImage::from_fn(32, 16, |x, y| match (x < 16, y < 8) {
+            (true, true) => Rgb([255, 0, 0]),
+            (false, true) => Rgb([0, 255, 0]),
+            (true, false) => Rgb([0, 0, 255]),
+            (false, false) => Rgb([255, 255, 255]),
+        });
+        let mut base_jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut base_jpeg, 100).encode_image(&src)?;
+        let base_decoded = decode_bgra8(&base_jpeg)?;
+        assert_eq!((base_decoded.width, base_decoded.height), (32, 16));
+
+        for (orientation, big_endian, expected_dims) in [
+            (Orientation::Rotate90, false, (16, 32)),
+            (Orientation::Rotate180, false, (32, 16)),
+            (Orientation::FlipHorizontal, true, (32, 16)),
+            (Orientation::Rotate270, true, (16, 32)),
+        ] {
+            let tiff = exif_tiff_orientation(orientation, big_endian);
+            let oriented_jpeg = inject_jpeg_exif(&base_jpeg, &tiff)?;
+            validate_image_bytes(&oriented_jpeg)?;
+
+            let decoded = decode_bgra8(&oriented_jpeg)?;
+            assert_eq!((decoded.width, decoded.height), expected_dims);
+            let expected = apply_orientation_bgra8(base_decoded.clone(), orientation);
+            assert_eq!(decoded, expected, "JPEG mismatch for {orientation:?}");
+        }
+
+        // Verify thumbnail inherits rotated portrait dimensions and oriented pixels.
+        let rot90_jpeg = inject_jpeg_exif(
+            &base_jpeg,
+            &exif_tiff_orientation(Orientation::Rotate90, false),
+        )?;
+        let thumb_rot90 = crate::decode_thumbnail_bgra8(
+            &rot90_jpeg,
+            crate::ThumbnailSpec {
+                max_width: 8,
+                max_height: 16,
+            },
+        )?;
+        assert_eq!((thumb_rot90.width, thumb_rot90.height), (8, 16));
+        // After 90° CW: bottom-left (Blue) moves to top-left; top-left (Red) moves to top-right.
+        let tl = &thumb_rot90.bgra8[..4];
+        assert!(tl[0] >= 240 && tl[1] <= 15 && tl[2] <= 15 && tl[3] == 255);
+        let tr_offset = ((thumb_rot90.width as usize) - 1) * 4;
+        let tr = &thumb_rot90.bgra8[tr_offset..tr_offset + 4];
+        assert!(tr[2] >= 240 && tr[1] <= 15 && tr[0] <= 15 && tr[3] == 255);
+
+        let rot180_jpeg = inject_jpeg_exif(
+            &base_jpeg,
+            &exif_tiff_orientation(Orientation::Rotate180, false),
+        )?;
+        let thumb_rot180 = crate::decode_thumbnail_bgra8(
+            &rot180_jpeg,
+            crate::ThumbnailSpec {
+                max_width: 16,
+                max_height: 16,
+            },
+        )?;
+        assert_eq!((thumb_rot180.width, thumb_rot180.height), (16, 8));
+        // After 180°: bottom-right (White) moves to top-left.
+        let tl180 = &thumb_rot180.bgra8[..4];
+        assert!(tl180[0] >= 240 && tl180[1] >= 240 && tl180[2] >= 240 && tl180[3] == 255);
+        Ok(())
+    }
+
+    #[test]
+    fn png_exif_orientation_via_decode_with_image() -> Result<(), Box<dyn std::error::Error>> {
+        let src = RgbaImage::from_fn(3, 2, |x, y| {
+            Rgba([
+                (x * 70 + 15) as u8,
+                (y * 120 + 25) as u8,
+                ((x + y) * 50 + 10) as u8,
+                (200 + x * 15 - y * 40) as u8,
+            ])
+        });
+        let mut base_png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(src.clone()).write_to(&mut base_png, image::ImageFormat::Png)?;
+
+        for (orientation, big_endian) in [
+            (Orientation::Rotate90, false),
+            (Orientation::Rotate180, false),
+            (Orientation::FlipHorizontal, true),
+        ] {
+            let tiff = exif_tiff_orientation(orientation, big_endian);
+            let oriented_png = inject_png_exif(base_png.get_ref(), &tiff)?;
+            let expected = rgba_oriented_to_bgra(&src, orientation);
+            let decoded = decode_bgra8(&oriented_png)?;
+            assert_eq!(decoded, expected, "PNG mismatch for {orientation:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn webp_static_exif_orientation_and_riff_padding() -> Result<(), Box<dyn std::error::Error>> {
+        let src_rgba = RgbaImage::from_fn(3, 2, |x, y| {
+            Rgba([
+                (x * 80 + 10) as u8,
+                (y * 110 + 30) as u8,
+                ((x + y) * 45 + 20) as u8,
+                (180 + x * 20 - y * 50) as u8,
+            ])
+        });
+        let base_webp = webp::Encoder::from_rgba(src_rgba.as_raw(), 3, 2).encode_lossless();
+
+        // 1. Raw TIFF EXIF after an odd-sized leading chunk (verifies RIFF even-byte padding).
+        let tiff_rot90 = exif_tiff_orientation(Orientation::Rotate90, false);
+        let webp_rot90 = wrap_webp_with_exif(
+            &base_webp,
+            3,
+            2,
+            true,
+            Some((*b"XMP ", b"odd")),
+            &tiff_rot90,
+        );
+        validate_image_bytes(&webp_rot90)?;
+        let (decoded_rot90, opaque_rot90) = decode_bgra8_with_opacity(&webp_rot90)?;
+        assert!(!opaque_rot90);
+        assert_eq!(
+            decoded_rot90,
+            rgba_oriented_to_bgra(&src_rgba, Orientation::Rotate90)
+        );
+
+        // 2. EXIF chunk with optional leading "Exif\0\0" header.
+        let mut prefixed_exif = b"Exif\0\0".to_vec();
+        prefixed_exif.extend_from_slice(&exif_tiff_orientation(Orientation::Rotate270, true));
+        let webp_prefixed = wrap_webp_with_exif(&base_webp, 3, 2, true, None, &prefixed_exif);
+        let (decoded_rot270, opaque_rot270) = decode_bgra8_with_opacity(&webp_prefixed)?;
+        assert!(!opaque_rot270);
+        assert_eq!(
+            decoded_rot270,
+            rgba_oriented_to_bgra(&src_rgba, Orientation::Rotate270)
+        );
+
+        // 3. Opaque RGB WebP with odd-sized EXIF chunk at end of container.
+        let src_rgb = RgbImage::from_fn(3, 2, |x, y| {
+            Rgb([
+                (x * 75 + 20) as u8,
+                (y * 100 + 40) as u8,
+                ((x + y) * 55 + 10) as u8,
+            ])
+        });
+        let base_opaque_webp = webp::Encoder::from_rgb(src_rgb.as_raw(), 3, 2).encode_lossless();
+        let mut odd_exif = exif_tiff_orientation(Orientation::FlipHorizontal, false);
+        odd_exif.push(0); // make EXIF payload odd-sized (27 bytes)
+        let webp_opaque = wrap_webp_with_exif(&base_opaque_webp, 3, 2, false, None, &odd_exif);
+        let (decoded_opaque, is_opaque) = decode_bgra8_with_opacity(&webp_opaque)?;
+        assert!(is_opaque);
+        let mut expected_dyn = DynamicImage::ImageRgb8(src_rgb);
+        expected_dyn.apply_orientation(Orientation::FlipHorizontal);
+        let expected_rgb = expected_dyn.into_rgb8();
+        assert_eq!(
+            decoded_opaque,
+            DecodedImage {
+                width: expected_rgb.width(),
+                height: expected_rgb.height(),
+                bgra8: rgb_to_bgra(expected_rgb.as_raw()),
+            }
+        );
+        Ok(())
     }
 }

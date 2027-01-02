@@ -217,7 +217,7 @@ fn shared_source_switch_and_cloud_folder_workflow() -> anyhow::Result<()> {
 fn jump_requires_a_complete_source_and_preserves_page_zero() {
     let page = PageId {
         comic_id: ComicId {
-            source_id: SourceId::local(),
+            source_id: SourceId("demo".into()),
             raw_id: "book".into(),
         },
         chapter_id: ChapterId("part".into()),

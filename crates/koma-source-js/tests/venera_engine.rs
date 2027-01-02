@@ -962,3 +962,295 @@ async fn http_enforces_declared_and_streamed_response_limits() -> Result {
     assert!(err.to_string().contains("size limit"), "{err}");
     Ok(())
 }
+
+#[tokio::test]
+async fn auto_relogin_covers_browse_search_and_image_operations() -> Result {
+    let server = Server::start().await?;
+    let store = Arc::new(Store::default());
+    let http = Arc::new(HttpClient::for_loopback(server.address)?);
+    let script = r#"class ReloginOps extends ComicSource {
+        key = "relogin_ops";
+        active = false;
+        logins = 0;
+        loadFailedCount = 0;
+        account = {
+            login: (u, p) => {
+                if (u !== "user" || p !== "secret") throw "bad credentials";
+                this.logins++;
+                this.active = true;
+            }
+        };
+        requireAuth(message = "Login expired") {
+            if (!this.active) throw new Error(message);
+        }
+        explore = [
+            {
+                type: "singlePageWithMultiPart",
+                title: "Shelf",
+                load: () => {
+                    this.requireAuth();
+                    return { Top: [{ id: "e1", title: "ExploreOne" }] };
+                }
+            },
+            {
+                type: "multiPageComicList",
+                title: "Paged",
+                load: (page) => {
+                    this.requireAuth();
+                    return { comics: [{ id: "e2", title: "ExplorePage-" + page }], maxPage: page + 1 };
+                }
+            }
+        ];
+        category = {
+            title: "Cats",
+            parts: [{
+                name: "All",
+                loader: () => {
+                    this.requireAuth();
+                    return ["Action"];
+                }
+            }]
+        };
+        latest = {
+            load: (page) => {
+                this.requireAuth();
+                return { comics: [{ id: "l1", title: "Latest-" + page }], maxPage: 2 };
+            }
+        };
+        categoryComics = {
+            load: (category, param, options, page) => {
+                this.requireAuth();
+                return {
+                    comics: [{ id: "c1", title: [category, param, options[0], page].join(":") }],
+                    maxPage: 3
+                };
+            }
+        };
+        search = {
+            load: (keyword, options, page) => {
+                this.requireAuth();
+                return {
+                    comics: [{ id: "s1", title: [keyword, options[0], page].join(":") }],
+                    maxPage: 4
+                };
+            }
+        };
+        comic = {
+            onThumbnailLoad: () => {
+                this.requireAuth("Token is expired");
+                return { url: "https://example.org/image" };
+            },
+            onImageLoad: (url, comic, ep) => {
+                if (comic === "hook-expired") {
+                    this.requireAuth();
+                    return { url: "https://example.org/image" };
+                }
+                if (comic === "response-expired") {
+                    return {
+                        url: "https://example.org/image",
+                        onResponse: (body) => {
+                            this.requireAuth();
+                            return body;
+                        },
+                        onLoadFailed: () => {
+                            this.loadFailedCount++;
+                            return { url: "https://example.org/image" };
+                        }
+                    };
+                }
+                if (comic === "fallback-only") {
+                    return {
+                        url: "https://example.org/missing",
+                        onLoadFailed: () => {
+                            this.loadFailedCount++;
+                            return { url: "https://example.org/image" };
+                        }
+                    };
+                }
+                return { url };
+            }
+        };
+        settings = {
+            expire: { type: "callback", callback: () => { this.active = false; } },
+            stats: { type: "callback", callback: () => {
+                this.saveData("logins", this.logins);
+                this.saveData("loadFailedCount", this.loadFailedCount);
+            }}
+        };
+    }"#;
+    let source = VeneraSource::load_from_script(
+        SourceId("relogin_ops".into()),
+        script.into(),
+        store.clone(),
+        http,
+    )
+    .await?;
+    assert!(source.login("user", "secret").await?);
+
+    source.run_setting_callback("expire").await?;
+    let ExploreContent::Sections(sections) = source.load_explore(0, 1, None).await? else {
+        return Err("expected explore sections".into());
+    };
+    assert_eq!(sections[0].comics[0].title, "ExploreOne");
+
+    source.run_setting_callback("expire").await?;
+    let ExploreContent::Paged(explore_page) = source.load_explore(1, 3, None).await? else {
+        return Err("expected explore page".into());
+    };
+    assert_eq!(explore_page.items[0].title, "ExplorePage-3");
+    assert_eq!(explore_page.page, 3);
+
+    source.run_setting_callback("expire").await?;
+    let catalog = source
+        .load_category_catalog()
+        .await?
+        .ok_or("missing catalog")?;
+    assert_eq!(catalog.groups[0].items[0].label, "Action");
+
+    source.run_setting_callback("expire").await?;
+    let latest = source.load_latest(2, None).await?;
+    assert_eq!(latest.items[0].title, "Latest-2");
+    assert_eq!(latest.page, 2);
+
+    source.run_setting_callback("expire").await?;
+    let cat = source
+        .load_category_comics("Action", Some("p1"), vec!["hot".into()], 4, None)
+        .await?;
+    assert_eq!(cat.items[0].title, "Action:p1:hot:4");
+    assert_eq!(cat.page, 4);
+
+    source.run_setting_callback("expire").await?;
+    let found = source.search("koma", vec!["all".into()], 5, None).await?;
+    assert_eq!(found.items[0].title, "koma:all:5");
+    assert_eq!(found.page, 5);
+
+    // Image relogin via onImageLoad
+    source.run_setting_callback("expire").await?;
+    let img = source
+        .fetch_image("orig", Some("hook-expired"), Some("ep1"))
+        .await?;
+    assert_eq!(image::load_from_memory(&img)?.width(), 2);
+
+    // Thumbnail relogin via onThumbnailLoad ("Token is expired")
+    source.run_setting_callback("expire").await?;
+    let thumb = source.fetch_image("thumb", None, None).await?;
+    assert_eq!(image::load_from_memory(&thumb)?.width(), 2);
+
+    // Image relogin via onResponse should bypass onLoadFailed and retry cleanly
+    source.run_setting_callback("expire").await?;
+    let resp_img = source
+        .fetch_image("orig", Some("response-expired"), Some("ep1"))
+        .await?;
+    assert_eq!(image::load_from_memory(&resp_img)?.width(), 2);
+
+    // Regular load failure still uses onLoadFailed without calling login
+    let fallback_img = source
+        .fetch_image("orig", Some("fallback-only"), Some("ep1"))
+        .await?;
+    assert_eq!(image::load_from_memory(&fallback_img)?.width(), 2);
+
+    source.run_setting_callback("stats").await?;
+    // 1 initial login + 9 relogins (explore x2, catalog, latest, category, search, image x3)
+    assert_eq!(store.load_data("relogin_ops", "logins")?, Some(json!(10)));
+    // Only the fallback-only image should have invoked onLoadFailed
+    assert_eq!(
+        store.load_data("relogin_ops", "loadFailedCount")?,
+        Some(json!(1))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_expired_and_unauthenticated_errors_skip_relogin() -> Result {
+    let store = Arc::new(Store::default());
+    let http = Arc::new(HttpClient::new()?);
+
+    // Authenticated source with saved credentials: non-login-expired errors must not invoke login.
+    let auth_script = r#"class NonExpired extends ComicSource {
+        key = "non_expired";
+        logins = 0;
+        account = { login: () => { this.logins++; } };
+        explore = [{ type: "singlePageWithMultiPart", title: "S", load: () => { throw new Error("rate limited"); } }];
+        category = { parts: [{ name: "P", loader: () => { throw new Error("rate limited"); } }] };
+        latest = { load: () => { throw new Error("rate limited"); } };
+        categoryComics = { load: () => { throw new Error("rate limited"); } };
+        search = { load: () => { throw new Error("rate limited"); } };
+        comic = {
+            onImageLoad: () => { throw new Error("rate limited"); },
+            onThumbnailLoad: () => { throw new Error("rate limited"); }
+        };
+        settings = {
+            stats: { type: "callback", callback: () => this.saveData("logins", this.logins) }
+        };
+    }"#;
+    store.save_data("non_expired", "account", &json!(["user", "secret"]))?;
+    let source = VeneraSource::load_from_script(
+        SourceId("non_expired".into()),
+        auth_script.into(),
+        store.clone(),
+        http.clone(),
+    )
+    .await?;
+    for err in [
+        source.load_explore(0, 1, None).await.err(),
+        source.load_category_catalog().await.err(),
+        source.load_latest(1, None).await.err(),
+        source
+            .load_category_comics("a", None, vec![], 1, None)
+            .await
+            .err(),
+        source.search("q", vec![], 1, None).await.err(),
+        source
+            .fetch_image("https://example.org/a", Some("1"), Some("1"))
+            .await
+            .err(),
+        source
+            .fetch_image("https://example.org/a", None, None)
+            .await
+            .err(),
+    ] {
+        let err = err.ok_or("expected error")?;
+        assert!(err.to_string().contains("rate limited"), "{err}");
+    }
+    source.run_setting_callback("stats").await?;
+    assert_eq!(store.load_data("non_expired", "logins")?, Some(json!(0)));
+
+    // Source without account.login or saved credentials: "Login expired" propagates cleanly.
+    for (id, account_decl) in [
+        ("no_login_fn", ""),
+        ("no_creds", "account = { login: () => { this.logins++; } };"),
+    ] {
+        let script = format!(
+            r#"class Unauth extends ComicSource {{
+            key = "{id}";
+            logins = 0;
+            {account_decl}
+            explore = [{{ type: "singlePageWithMultiPart", title: "S", load: () => {{ throw "Login expired"; }} }}];
+            search = {{ load: () => {{ throw "Login expired"; }} }};
+            comic = {{ onImageLoad: () => {{ throw "Login expired"; }} }};
+            settings = {{ stats: {{ type: "callback", callback: () => this.saveData("logins", this.logins) }} }};
+        }}"#
+        );
+        let unauth = VeneraSource::load_from_script(
+            SourceId(id.into()),
+            script,
+            store.clone(),
+            http.clone(),
+        )
+        .await?;
+        for err in [
+            unauth.load_explore(0, 1, None).await.err(),
+            unauth.search("q", vec![], 1, None).await.err(),
+            unauth
+                .fetch_image("https://example.org/a", Some("1"), Some("1"))
+                .await
+                .err(),
+        ] {
+            let err = err.ok_or("expected login expired error")?;
+            assert!(err.to_string().contains("Login expired"), "{err}");
+        }
+        unauth.run_setting_callback("stats").await?;
+        assert_eq!(store.load_data(id, "logins")?, Some(json!(0)));
+    }
+    Ok(())
+}

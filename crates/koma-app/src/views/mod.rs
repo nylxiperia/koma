@@ -7,7 +7,6 @@ mod favorites;
 mod grid;
 mod history;
 mod input;
-mod library;
 mod mode_picker;
 mod pages;
 pub(crate) mod persistence;

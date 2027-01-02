@@ -161,7 +161,7 @@ mod tests {
     fn sample_state(total: usize, initial: usize) -> ReaderState {
         ReaderState::new(
             ComicId {
-                source_id: SourceId::local(),
+                source_id: SourceId("demo".to_owned()),
                 raw_id: "demo".to_owned(),
             },
             ChapterId("ch-1".to_owned()),

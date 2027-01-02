@@ -33,7 +33,7 @@ fn reader(count: usize, mode: ReadingMode) -> ReaderView {
 fn reader_at(count: usize, mode: ReadingMode, position: (usize, f32)) -> ReaderView {
     ReaderView::new(
         ComicId {
-            source_id: SourceId::local(),
+            source_id: SourceId("demo".into()),
             raw_id: "demo".into(),
         },
         ChapterId("volume".into()),
@@ -173,7 +173,7 @@ fn reader_hud_only_renders_available_chapter_buttons(cx: &mut gpui::TestAppConte
     ] {
         shell.update(cx, |s, cx| {
             let id = ComicId {
-                source_id: SourceId::local(),
+                source_id: SourceId("demo".into()),
                 raw_id: "book".into(),
             };
             let chapter_id = ChapterId(current.to_string());
@@ -786,14 +786,33 @@ fn headless_rendered_local_page_save_rejects_file_modified_after_render() -> any
 }
 
 #[test]
-fn archive_image_uses_entry_extension() {
+fn local_file_image_uses_path_extension() {
     assert_eq!(
-        extension(&PageLocation::ArchiveEntry {
-            archive_path: "book.cbz".into(),
-            entry_name: "02/001.WebP".into()
+        extension(&PageLocation::LocalFile {
+            path: "02/001.WebP".into(),
         }),
         Some("WebP")
     );
+    assert_eq!(
+        extension(&PageLocation::RemoteUrl {
+            source_id: SourceId("demo".into()),
+            url: "https://example.invalid/001.png".into(),
+        }),
+        None
+    );
+}
+
+#[test]
+fn paged_zoom_anchors_current_page_for_horizontal_centering() {
+    let mut paged = reader(3, ReadingMode::HorizontalPaged);
+    paged.pending_target = None;
+    paged.command(Command::In);
+    assert_eq!(paged.pending_target, Some(0));
+
+    let mut continuous = reader(3, ReadingMode::VerticalContinuous);
+    continuous.pending_target = None;
+    continuous.command(Command::In);
+    assert_eq!(continuous.pending_target, None);
 }
 
 #[test]

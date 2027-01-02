@@ -1320,8 +1320,8 @@ fn account_login_relogin_and_remote_favorites_sync() -> Result<()> {
 fn managed_scripts_are_single_safe_windows_filenames() -> Result<()> {
     assert_eq!(script_filename("copy_Manga-2.0")?, "copy_Manga-2.0.js");
     for key in [
-        "", " ", "local", "LOCAL", "..", "../x", r"a\b", "C:foo", "a%2fb", "x:ads", "con",
-        "aux.txt", "LPT1", "a.", "a?", "x\0",
+        "", " ", "..", "../x", r"a\b", "C:foo", "a%2fb", "x:ads", "con", "aux.txt", "LPT1", "a.",
+        "a?", "x\0",
     ] {
         assert!(script_filename(key).is_err(), "{key:?}");
     }
