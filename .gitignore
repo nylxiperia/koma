@@ -1,7 +1,22 @@
+# Rust & build artifacts
 /target
 **/*.rs.bk
 *.pdb
+tools/fxc_shim.exe
+
+# Local docs & scratch
+ARCHITECTURE.md
+scratch/
+
+# Editor, OS, env & temp
+.vscode/
+.idea/
 .DS_Store
 Thumbs.db
-tools/fxc_shim.exe
-ARCHITECTURE.md
+desktop.ini
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+*.bak
